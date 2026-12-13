@@ -1,0 +1,346 @@
+"""Linux-only, disposable non-root test account. No external listeners or machine changes."""
+from pathlib import Path
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pwd
+import pty
+import select
+import struct
+import termios
+import fcntl
+import re
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+import zipfile
+from unittest.mock import patch
+K=Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode=True
+if os.geteuid()==0 or not __debug__:
+    raise RuntimeError("Use a non-root disposable Linux test account without -O")
+user=pwd.getpwuid(os.getuid()).pw_name
+
+
+def run(cmd,env=None,cwd=None,check=True):
+    r=sp.run([str(x) for x in cmd],cwd=cwd,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=12,text=True)
+    if check and r.returncode:
+        raise Exception(str(cmd[:3])+' exit '+str(r.returncode)+' '+r.stdout[:800]+' '+r.stderr[:800])
+    return r
+
+
+def load(name,loc):
+    s=importlib.util.spec_from_file_location(name,str(K/loc)); mod=importlib.util.module_from_spec(s);s.loader.exec_module(mod);return mod
+
+
+def capture(fn,*a):
+    out=io.StringIO()
+    with contextlib.redirect_stdout(out): fn(*a)
+    return out.getvalue()
+
+
+def key(path):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    run(['ssh-keygen','-q','-t','ed25519','-N','','-C','local-audit','-f',path])
+    return ' '.join(Path(str(path)+'.pub').read_text().split()[:2])
+
+
+def free(ip):
+    with socket.socket() as s:
+        s.bind((ip,0))
+        return s.getsockname()[1]
+
+
+def stop(p):
+    if p.poll() is None:
+        os.killpg(p.pid,signal.SIGTERM)
+        try:p.wait(2)
+        except sp.TimeoutExpired:
+            os.killpg(p.pid,signal.SIGKILL);p.wait()
+procs=[]
+
+
+def launch(name,cmd):
+    with (W/(name+'.log')).open('a') as log:
+        p=sp.Popen([str(x) for x in cmd],stdin=sp.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+    procs.append(p)
+    time.sleep(.16)
+    if p.poll() is not None: raise Exception(name+' not running')
+    return p
+
+
+def verify(title,cond,detail=''):
+    if not cond: raise AssertionError('FAILED: '+title+' '+str(detail)[:500])
+    print('OK',title,flush=True)
+
+
+def sshstation(name,ip,port,hostkey,clientpk,dest=None):
+    root=W/name;root.mkdir(exist_ok=True)
+    cfg=root/'sshd_config'
+    lines=[f'ListenAddress {ip}',f'Port {port}',f'HostKey {hostkey}',f'PidFile {root}/pid',f'AllowUsers {user}','PasswordAuthentication no','PubkeyAuthentication yes','KbdInteractiveAuthentication no','UsePAM no','UseDNS no','PrintMotd no','PrintLastLog no','PermitRootLogin no','LogLevel VERBOSE','StrictModes yes']
+    if dest:
+        relay=root/'relay.conf'
+        cfg.write_text('\n'.join(lines+['AuthorizedKeysFile none',f'Include {relay}'])+'\n')
+        env={**os.environ,'TP_RELAY_TEST':'1','TP_RELAY_USER':user,'TP_RELAY_KEYDIR':str(root/'tp-relay'),'TP_RELAY_CONF':str(relay),'TP_RELAY_SSHD_CONFIG':str(cfg)}
+        script=['sh',roles[name]/'relay/setup-relay.sh']
+        for args in [['setup','--from','127.0.0.1',dest], ['add','audit',dest,clientpk],['check']]: run(script+args,env=env)
+        r=run(['/usr/sbin/sshd','-T','-f',cfg,'-C','user='+user+',host=local,addr=127.0.0.1'])
+        verify(name+' sshd -T, authorized key',all(x in r.stdout.splitlines() for x in ['maxsessions 0','allowtcpforwarding local','permitopen '+dest,'permitlisten none']) and ('permitopen="'+dest+'"') in (root/'tp-relay/authorized_keys').read_text())
+    else:
+        ak=root/'authorized_keys';ak.write_text(clientpk)
+        params=(roles['gpu']/'container/sshd_config').read_text()
+        for k in ('Port','HostKey','PidFile','AuthorizedKeysFile'):
+            params=re.sub('(?m)^'+k+' .*$', '',params)
+        cfg.write_text('\n'.join(lines+[f'AuthorizedKeysFile {ak}',params])+'\n')
+        settings=run(['/usr/sbin/sshd','-T','-f',cfg]).stdout.splitlines()
+        expected = ['authorizedkeysfile '+str(ak), 'forcecommand none', 'permittty yes', 'disableforwarding yes']
+        verify('interactive endpoint, no forwarding', all(x in settings for x in expected))
+    run(['/usr/sbin/sshd','-t','-f',cfg])
+    return launch(name,['/usr/sbin/sshd','-D','-e','-f',cfg])
+
+
+def interactive(tp, env, cwd):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 99, 0, 0))
+    before = termios.tcgetattr(slave)
+    data = b""
+    try:
+        p = sp.Popen([tp, "sh"], cwd=cwd, env={**env, "TERM":"dumb"},
+                     stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        try:
+            end = time.monotonic() + 14
+            sent = False
+            while p.poll() is None and time.monotonic() < end:
+                if select.select([master], [], [], 0.1)[0]:
+                    data += os.read(master, 16384)
+                if not sent and not termios.tcgetattr(slave)[3] & termios.ICANON:
+                    os.write(master, b"test -t 0 && test -t 1 && printf 'TP_%s_OK ' SHELL && stty size\nexit 0\n")
+                    sent = True
+            while select.select([master], [], [], 0)[0]:
+                data += os.read(master, 16384)
+            verify("tp sh interactive terminal and size",
+                   p.poll() == 0 and b"TP_SHELL_OK 33 99" in data, str(data[-500:]))
+            verify("local terminal restored after exit", termios.tcgetattr(slave) == before)
+        finally:
+            stop(p)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def test():
+    global roles
+    release=W/'zips'
+    run([sys.executable,'-I',K/'build-roles.py','--out',release])
+    roles={}
+    for path in release.glob('*.zip'):
+        role=path.stem.split('-')[1]
+        with zipfile.ZipFile(path) as z:
+            z.extractall(W/role)
+        roles[role]=W/role/'tp-gpu-kit'
+    os.environ.update(HOME=str(W/'client'),TP_SETUP_TEST=str(W/'jump-machine'),TP_RELAY_USER=user)
+    c=load('jump',roles['jump']/'claude-side.py')
+    g=load('gpu',roles['gpu']/'gpu-side.py')
+    u=load('user',roles['claude']/'claude-side/install-tp.py')
+    os.environ['TP_SETUP_TEST']=str(W/'claude-machine')
+    client=load('client',roles['claude']/'claude-side.py')
+    assert c.TEST and client.TEST and not u.SAME_HOME
+    verify('release integrity and role isolation',c.verify_release() and client.verify_release() and
+                                not hasattr(client,'jump_role') and not hasattr(c,'claude_role'))
+    J,S,G,E='127.0.0.2','127.0.0.3','127.0.0.4','127.0.0.5'
+    jp,sp1,ep=free(J),free(S),free(E)
+    gp=next(x for x in range(2222,2300) if available(G,x) and available("127.0.0.1",22000+x))
+    entry=c.ENTRY_OFFSET+gp
+    jpkey=key(W/'key-j'); spkey=key(W/'key-s'); epkey=key(W/'key-e')
+    usrkey=key(Path(u.KEY));tnpath=W/'jump-machine/etc/tp-tunnel/keys/audit'
+    tunkey=key(tnpath)
+    t={'switch':S,'port':sp1,'server':G,'hostkey':spkey,'first':2222,'last':2299}
+    st={'switch':t,'hop1':J,'hop1_key':jpkey,'hop1_port':jp}
+    site=c.site_data(st)
+    grant={'name':'audit','user':user,'port':gp,'hostkey':epkey,'tunnel':tunkey,'key':usrkey,'server':G}
+    sample={'SWITCH':t,'GRANT':grant,'SITE':site,'USER':dict(name='audit',key=usrkey),'APPLY':dict(name='audit',key=usrkey,tunnel=tunkey),'JUMP':{'from':'127.0.0.1'}}
+    def access(p):
+        text=capture(c.show_access,'audit',{**grant,'entry':c.ENTRY_OFFSET+p})
+        code=re.search('TPGPU1-ACCESS-[A-Z2-7]+-[0-9A-F]{8}',text).group()
+        return u.code_decode(code,'ACCESS')[1]
+    acc=access(gp)
+    sample['ACCESS']=acc
+    for kind,d in sample.items():
+        code=c.code_encode(kind,d)
+        assert u.code_decode(code,kind)[1]==d==g.code_decode(code,kind)[1]
+    verify('7 codes: consistency and separation',set(site)=={'hop1','hop1_key','hop1_port','user'} and set(acc)=={'name','key','port','hostkey','user'} and acc['hostkey']==epkey)
+    stable=[S,G,spkey.split()[1],tunkey.split()[1],c.fingerprint(spkey),c.fingerprint(tunkey)]
+    def clean(text):return not any(s in text for s in stable)
+    for p in range(2222,2300):
+        a=access(p)
+        assert clean(json.dumps([site,a])+u.ssh_conf_text(site,a)) and a['port']==22000+p
+    verify('78 ACCESS ports and SSH templates',True)
+    for kind,other in [('SITE','SWITCH'),('ACCESS','GRANT')]:
+        try: u.code_decode(c.code_encode(other,sample[other]),kind)
+        except u.CodeError:pass
+        else:raise Exception('unexpected code accepted')
+    verify('wrong code types rejected',True)
+    etc=tnpath.parent.parent
+    (etc/'ssh_config').write_text(c.tunnel_conf_text(t))
+    (etc/'known_hosts').write_text('tp-switch '+spkey+'\n')
+    fwd=c.tunnel_env_text('audit',entry,t,gp).split('TP_FORWARD=')[1].strip()
+    jump=sshstation('jump',J,jp,W/'key-j',usrkey,f'127.0.0.1:{entry}')
+    switch=sshstation('switch',S,sp1,W/'key-s',tunkey,f'{G}:{gp}')
+    auth=g.key_line({'name':'audit','key':usrkey,'active':True})
+    end=sshstation('endpoint',E,ep,W/'key-e',auth)
+    proxy=launch('proxy',['/usr/bin/systemd-socket-activate','-l',f'{G}:{gp}','/usr/lib/systemd/systemd-socket-proxyd',f'{E}:{ep}'])
+    tunnel=launch('tunnel',['ssh','-F',etc/'ssh_config','-i',tnpath,'-N','-L',fwd,'tp-switch'])
+    for _ in range(50):
+        if not available('127.0.0.1',entry):break
+        time.sleep(.05)
+    def invoke(mod,fn,inputs):
+        buf=io.StringIO()
+        with patch('builtins.input',side_effect=inputs),contextlib.redirect_stdout(buf):
+            status=fn()
+        if status:print(buf.getvalue()[-700:])
+        verify('installer returned success',status==0 and clean(buf.getvalue()))
+    (W/'claude-machine/var/log').mkdir(parents=True)
+    with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(client,'cl_tools',lambda st:None)):
+        invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
+    u.HERE=str(W/'claude-machine/opt/tp-gpu')
+    verify('only three client files installed',sorted(x.name for x in Path(u.HERE).iterdir())==['install-tp.py','site.code','tp'])
+    Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
+    Path(u.CLAUDE_MD).write_text('UNRELATED_USER_TEXT\n')
+    u.save_state(dict(name='audit',profile=u.CODE_VER))
+    with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
+        invoke(u,lambda:u.main(['install-tp.py']),[c.code_encode('ACCESS',acc)])
+        invoke(u,lambda:u.main(['install-tp.py']),[])
+    verify('user content retained, no new history copies',Path(u.CLAUDE_MD).read_text().startswith('UNRELATED_USER_TEXT\n') and not list((W/'client').rglob('*.bak*')))
+    sshbase=['ssh','-F',u.CONF,'-o','ControlMaster=no','-o','ControlPath=none']
+    for alias,h,pt in [('tp-hop1',J,jp),('tp-gpu','127.0.0.1',entry)]:
+        r=run(sshbase+['-G',alias])
+        verify('ssh -G '+alias,clean(r.stdout) and ('hostname '+h) in r.stdout.splitlines() and 'port '+str(pt) in r.stdout.splitlines() and (alias!='tp-gpu' or 'proxyjump tp-hop1' in r.stdout.splitlines()))
+    verify('generated client files exclude backend identities',all(clean(x.read_text()) for tree in [W/'client',W/'claude-machine'] for x in tree.rglob('*') if x.is_file() and not x.is_socket()))
+    result=run(sshbase+['-vvv','tp-gpu','true'],check=False)
+    verify('sshd relays + independent tunnel + socket-proxyd + endpoint',result.returncode==0 and clean(result.stdout+result.stderr))
+    rt=run(sshbase+['tp-hop1','true'],check=False)
+    verify('relay denies session',rt.returncode!=0 and 'no more sessions' in (W/'jump.log').read_text())
+    oldkn=Path(u.KNOWN).read_text()
+    badkey=key(W/'unrelated-key')
+    Path(u.KNOWN).write_text(oldkn.replace(epkey,badkey))
+    change=run(sshbase+['tp-gpu','true'],check=False)
+    verify('changed host key rejected',change.returncode!=0 and 'Host key verification failed' in change.stderr and clean(change.stderr))
+    Path(u.KNOWN).write_text(oldkn)
+    local=W/'client/lab';local.mkdir()
+    tp=Path(u.BIN_DIR)/'tp'
+    remote=W/'endpoint/space/lab'; (remote/'.tp/logs').mkdir(parents=True)
+    (remote/'.tp/origin').write_text(str(local)+'\n')
+    tag='LAB_COMMAND_OUTPUT'
+    (remote/'fixture.txt').write_text(tag+'\n')
+    (remote/'.tp/logs/audit.log').write_text(tag+'\n')
+    env={**os.environ,'TP_SSH':' '.join(sshbase),'TP_BASE':str(remote.parent)}
+    for args in [['sh','cat fixture.txt'],['log','audit'],['sh','cat fixture.txt 1>&2']]:
+        z=run([tp,*args],env=env,cwd=local)
+        verify('tp '+args[0],tag in z.stdout+z.stderr)
+    interactive(tp, env, local)
+    arbitrary = run([tp, 'sh', """python3 -c 'print(7 * 9)'"""], env=env, cwd=local)
+    verify("user Python command", arbitrary.stdout.strip() == "63")
+    failure = run([tp, 'sh', 'exit 7'], env=env, cwd=local, check=False)
+    verify("program exit status", failure.returncode == 7)
+    # This proves actual bytes can travel over SFTP. Test rsync independently below.
+    payload = local / 'sample.bin'
+    payload.write_bytes(bytes(range(256)) * 32)
+    result = local / 'returned.bin'
+    staged = remote / 'temporary.bin'
+    batch = W / 'sftp-batch'
+    batch.write_text(f'put "{payload}" "{staged}"\nget "{staged}" "{result}"\n')
+    run(['sftp', '-b', batch, '-F', u.CONF, '-o', 'ControlMaster=no', '-o', 'ControlPath=none', 'tp-gpu'])
+    verify('direct SFTP upload and download', payload.read_bytes() == staged.read_bytes() == result.read_bytes())
+    # Real tp dispatch and SSH on both paths. A no-copy test double is only used
+    # for runs with files already present when this test host has no rsync.
+    if not shutil.which('rsync'):
+        print('SKIP rsync data transfer: no rsync. Use already staged files for run, bg and wait.')
+        bindir=W/'bin';bindir.mkdir()
+        stub=bindir/'rsync'
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TP_LAB_ARGS"\n')
+        stub.chmod(0o700)
+        env['PATH']=str(bindir)+os.pathsep+env['PATH']
+        args_file = W / "rsync-args"
+        env["TP_LAB_ARGS"] = str(args_file)
+        def record(*tokens):
+            args_file.unlink(missing_ok=True)
+            run([tp, *tokens], env=env, cwd=local)
+            values = args_file.read_text().splitlines()
+            assert values[values.index("-e")+1] == env["TP_SSH"]
+            return values
+        args = record("sync")
+        verify("sync arguments and exclusions only",
+               args[-1] == "tp-gpu:" + str(remote) + "/" and
+               {"--exclude=.env", "--exclude=.ssh", "--exclude=/.tp"} <= set(args))
+        args = record("push", "sample.bin")
+        verify("push arguments only", args[-2] == str(payload) and args[-1].startswith("tp-gpu:"))
+        (remote/"outputs").mkdir()
+        (remote/"outputs/report.txt").write_text("RESULT-OK")
+        args = record("pull", "outputs/report.txt")
+        verify("pull arguments and exclusions only",
+               args[-2].startswith("tp-gpu:") and "--safe-links" in args and "--exclude=.claude" in args)
+    else:
+        (local/'input.txt').write_text('DATA-OK')
+        (local/'.env').write_text('LOCAL-ONLY')
+        run([tp,'sync'],env=env,cwd=local)
+        verify('actual sync and exclusions',(remote/'input.txt').read_text()=='DATA-OK' and not (remote/'.env').exists())
+        (local/"data").mkdir()
+        (local/"data"/"item").write_text("PUSH-OK")
+        run([tp,"push","data"],env=env,cwd=local)
+        verify("actual push",(remote/"data/item").read_text()=="PUSH-OK")
+        (remote/'outputs').mkdir()
+        (remote/'outputs/report.txt').write_text('RESULT-OK')
+        run([tp,'pull','outputs/report.txt'],env=env,cwd=local)
+        verify('actual pull',(local/'outputs/report.txt').read_text()=='RESULT-OK')
+    r=run([tp,'run','printf FOREGROUND'],env=env,cwd=local)
+    verify('foreground execution','FOREGROUND' in r.stdout)
+    sample = run([tp,'run',"""python3 -c 'print(sum([1., 1., 1., 1.]))'"""],env=env,cwd=local)
+    verify("tp run with nested quotes (CPU only)", "4.0" in sample.stdout)
+    run([tp,'bg','smoke','printf BACKGROUND'],env=env,cwd=local)
+    r=run([tp,'wait','smoke','1'],env=env,cwd=local)
+    verify('background completion','BACKGROUND' in r.stdout)
+    r=run([tp,'ps'],env=env,cwd=local)
+    verify('resource summary','GPU' in r.stdout)
+    run([tp,'down'],cwd=local,check=False)
+    try:
+        with socket.socket(socket.AF_UNIX):pass
+    except PermissionError:
+        print('SKIP SSH multiplexing: AF_UNIX unavailable. Test-only config uses ControlPath none.')
+        conf=Path(u.CONF)
+        conf.write_text(re.sub(r"(?m)^  ControlPath .*$","  ControlPath none",conf.read_text().replace("ControlMaster auto","ControlMaster no")))
+    verify('dedicated SSH config' ,tag in run([tp,'sh','cat fixture.txt'],env={**os.environ,'TP_BASE':str(remote.parent)},cwd=local).stdout)
+    run([tp,'down'],cwd=local,check=False)
+    for label,pr in [('backend stopped',end),('jump entry stopped',tunnel)]:
+        stop(pr)
+        out=capture(u.connection_test,site,acc)
+        verify(label+' installer failure',clean(out) and ('✗' in out or '無法連線' in out))
+        r=run([tp,'up'],cwd=local,check=False)
+        verify(label+' tp up',r.returncode!=0 and clean(r.stderr+r.stdout))
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert u.main(['install-tp.py','--remove','--yes'])==0
+    verify('removal keeps personal text',not tp.exists() and 'UNRELATED_USER_TEXT' in Path(u.CLAUDE_MD).read_text())
+
+
+def available(ip,port):
+    try:
+        with socket.socket() as s:s.bind((ip,port))
+        return True
+    except OSError:return False
+
+
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
+        W=Path(name)
+        try:test()
+        except Exception:
+            for f in W.glob('*.log'): print(f.name, f.read_text()[-420:])
+            raise
+        finally:
+            for p in reversed(procs):stop(p)
+            procs.clear()

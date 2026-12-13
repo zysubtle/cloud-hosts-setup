@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Reproducible role releases. Run only on the trusted build machine, without sudo."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parent
+RELAY = ["relay/setup-relay.sh"]
+HOST = ["host/" + s for s in (
+    "tp-gpu-vm", "vm-firewall.sh", "tp-vm-check.py", "tp-vm-network.xml",
+    "cloud-init/meta-data.yaml", "cloud-init/network-config.yaml", "cloud-init/user-data.yaml",
+    "systemd/tp-vm-guard.service", "systemd/tp-vm-guard.timer", "systemd/tp-vm-proxy@.service",
+    "systemd/tp-vm-proxy@.socket")]
+BASE = ["container/" + s for s in ("Dockerfile.base", "entrypoint.sh", "sshd_config",
+                                    "requirements.txt", "requirements-extra.txt")]
+VM = BASE + ["container/" + s for s in (
+    "Dockerfile", "compose.yaml", "check-containers.py", "firewall.sh",
+    "systemd/tp-gpu-firewall.timer", "systemd/tp-gpu-firewall.service", "systemd/tp-gpu.service")]
+ROLES = {
+    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp"],
+    "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service"] + RELAY,
+    "switch": ["gpu-side.py"] + RELAY,
+    "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
+    "build": ["gpu-side.py"] + BASE,
+}
+COMMANDS = {
+    "claude": "sudo python3 -I claude-side.py claude",
+    "jump": "sudo python3 -I claude-side.py jump",
+    "switch": "sudo python3 -I gpu-side.py switch",
+    "gpu": "sudo python3 -I gpu-side.py gpu",
+    "build": "python3 -I gpu-side.py build",
+}
+
+
+CARDS = {
+    "jump": """## 第一次交接
+
+1. 先填這台跳板看到的 Claude 伺服器來源，再填 Switch 看到的跳板出口。兩項都要向網管核對。把 `JUMP` 單獨交給 Switch 管理員。等候期間可按 Enter 離開，重跑同一指令會再顯示原碼。
+2. 收到 `SWITCH` 後，向對方核對主機指紋。接著填 Claude 伺服器連到本跳板要用的位址和 SSH 埠。確認無誤後只把 `SITE` 交給 Claude 管理員。進入選單後，7 重印 `JUMP`，8 重印 `SITE`。
+3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
+
+選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
+""",
+    "switch": """## 第一次交接
+
+1. 和 GPU 管理員核對 GPU 宿主機的 VPN 私網 IPv4，宿主機、VM 和本機要填同一個值。收到跳板管理員的 `JUMP` 後依提示登記。填跳板能連到本機的位址和 SSH 埠，把 `SWITCH` 回交跳板管理員。選 6 可重印。
+2. 和 GPU 宿主機管理員約定測試時間。對方啟動「現在偵測」並看到等待訊息後，請在 3 分鐘內選 5。此時目的埠可能還沒啟動，請對方確認收到的來源正確。逾時時，等對方重開偵測後再選 5。
+3. 每位同事各做一次。收到 VM 管理員的 `GRANT` 後選 1 登記，成功後把同一份 `GRANT` 單獨轉交跳板管理員。若代碼有誤請退回核對，不要手改。
+""",
+    "build": """## 首次建置
+
+1. 先確認 Linux amd64 Docker 引擎、執行權限、軟體來源和磁碟空間。第一次選 1 建置完整共用映像，選 2 只處理額外套件。可在聯合部署前完成。
+2. 等腳本成功結束。將此次的 `tp-gpu-base.tar.gz` 另交 GPU 管理員，經獨立可信管道傳送本次 SHA-256。建置失敗時，舊檔可能仍在，不能僅因檔名存在就交付。
+3. 保留本機映像、輸出檔和摘要，直到 VM 完成驗收。無需交付本機憑證、整個安裝目錄或其他角色包。
+""",
+    "gpu": """## 宿主機、VM 與首位同事
+
+1. 開始前核對可用主控台、GPU 作業停機時段、磁碟、KVM、IOMMU 和 VM 管理公鑰。和 Switch 管理員確認同一個 GPU 宿主機 VPN 私網 IPv4，VM 也填此值。把構建機的 `tp-gpu-base.tar.gz` 放在管理帳號家目錄，和安裝目錄分開，核對 SHA-256。
+2. 若選「現在偵測」，等出現等待訊息，通知 Switch 管理員在 3 分鐘內選 5。核對實際來源才確認。宿主機重啟後回到本目錄重跑原指令。宿主機選單 2 可再看進入 VM 的指令。
+3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
+4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
+5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+""",
+    "claude": r"""## 管理員與第一位使用者
+
+管理員先確認此機沒有其他角色的管理憑證或舊資料，安裝時只接收跳板管理員提供的 `SITE`。不要把完整管理資料放到本機。
+
+每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
+
+## 最小驗收
+
+先在新建的空白測試目錄中準備這個小程式。使用新的終端，整段執行。若有錯誤請停止。
+
+```bash
+work=$(mktemp -d "$HOME/tp-check.XXXXXXXX") && cd "$work" && (
+  unset TP_PROJECT
+  basename "$work" > .tp-project &&
+  cat > verify_gpu.py <<'PY'
+from pathlib import Path
+import torch
+out = Path("outputs")
+out.mkdir(exist_ok=True)
+value = torch.ones(4, device="cuda").sum().item()
+(out / "verify.txt").write_text(str(value) + "\n")
+print(value)
+PY
+  tp info
+)
+```
+
+確認目前目錄為上述新目錄，且同步範圍只包含測試檔案，再執行下列指令。若原先設過 `TP_PROJECT`，測試時請取消該設定。
+
+```bash
+unset TP_PROJECT
+tp sync &&
+tp run "python3 verify_gpu.py" &&
+tp pull outputs/verify.txt &&
+grep -Fx '4.0' outputs/verify.txt
+```
+
+最後一行應為 `4.0`。連線失敗時先用 `tp up`。回報時只提供失敗步驟和必要錯誤類型。確認可用後再測 `tp sh` 和正式專案。
+""",
+}
+
+
+def cut(text, start, end):
+    i = text.index(start)
+    return text[:i] + text[text.index(end, i + len(start)):]
+
+
+def once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError("Unexpected release template, refusing to publish")
+    return text.replace(old, new)
+
+
+def render(rel, role):
+    p = ROOT / rel
+    if p.is_symlink() or p.resolve() != p:
+        raise ValueError("Symlinks are not allowed")
+    text = p.read_text(encoding="utf-8")
+    if rel in ("claude-side.py", "gpu-side.py"):
+        text = once(text, 'DEPLOY_ROLE = "source"', f'DEPLOY_ROLE = "{role}"')
+    if rel == "claude-side.py":
+        # Omit entire functions on the opposite side. Markers are checked by index().
+        text = cut(text, "def detect_role(", "def main(argv):")
+        text = once(text, 'roles = {"jump": jump_role, "claude": claude_role}',
+                    'roles = {"%s": %s_role}' % (role, role))
+        text = once(text, 'removers = {"jump": jump_remove, "claude": claude_remove}',
+                    'removers = {"%s": %s_remove}' % (role, role))
+        if role == "claude":
+            text = cut(text, "# ==== 轉送帳號 tp-relay", "# ==== 舊版 GPU 偵錯工具")
+            text = cut(text, "# 跳板機的通道：", "TOOLS = ")
+            text = cut(text, "def tunnel_names(", "def user_text(")
+        else:
+            text = cut(text, "TOOLS = ", "def tunnel_names(")
+            text = cut(text, "def user_text(", "def main(argv):")
+        header = '"""單一角色發佈包\n\n用法 ' + COMMANDS[role] + '\n移除時在角色前加 remove。"""\n'
+        text = text[:text.index('"""')] + header + text[text.index("import base64"):]
+    if rel.endswith(".py"):
+        compile(text, rel, "exec")
+    return text.encode("utf-8")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def build(dest):
+    if dest.exists():
+        raise FileExistsError("Output path exists. Choose a fresh directory.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    protocol = "TPGPU1"
+    sums = []
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        for role, wanted in ROLES.items():
+            files = {name: render(name, role) for name in sorted(wanted)}
+            if role == "claude":
+                if any(b"def jp_" in src or b"def tunnel_start(" in src for src in files.values()):
+                    raise ValueError("Unexpected admin functions")
+            note = f"# {role} / R2.1.2 / {protocol}\n\n請先從獨立渠道核對整包雜湊值。只展開到新的受控目錄，不要合併舊版。\n\n"
+            note += "在本目錄執行 " + chr(96) + COMMANDS[role] + chr(96) + "。\n\n"
+            if role in ("gpu", "switch"):
+                note += "第一次使用時輸入受信任的 VPN 私網位址。變更時在角色後面加 --set-server，依提示套用。不要編輯發佈包。\n\n"
+            note += CARDS[role]
+            files["START.md"] = note.encode()
+            manifest = {"role": role, "protocol": protocol, "release": "R2.1.2",
+                        "files": {name: sha(data) for name, data in files.items()}}
+            files["release.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+            archive = Path(temp) / f"tp-{role}.zip"
+            with ZipFile(archive, mode="x") as z:
+                for name, data in sorted(files.items()):
+                    info = ZipInfo("tp-gpu-kit/" + name, (2026, 12, 12, 0, 0, 0))
+                    info.create_system = 3
+                    perm = 0o755 if name in ("claude-side/tp", "host/tp-gpu-vm") or name.endswith(".sh") else 0o644
+                    info.external_attr = (0o100000 | perm) << 16
+                    z.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
+            sums.append(f"{sha(archive.read_bytes())}  {archive.name}\n")
+        Path(temp, "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+        Path(temp).rename(dest)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    build(args.out.resolve())
+    print(f"Created {len(ROLES)} independent archives (R2.1.2). Verify SHA256SUMS via a trusted channel.")

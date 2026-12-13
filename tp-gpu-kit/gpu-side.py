@@ -1,0 +1,4577 @@
+#!/usr/bin/env python3
+"""GPU 端的設定腳本：Switch、GPU 伺服器、VM、建置用的電腦都用這一支，它會做這台機器的步驟。
+Switch 的管理員照「手冊-Switch伺服器.md」、GPU 伺服器的管理員照「手冊-GPU伺服器.md」，各自在自己的機器上執行。
+
+用法（只把發佈好的對應角色包複製到相應機器上，在那個資料夾執行）：
+  sudo python3 -I gpu-side.py                Switch、GPU 伺服器、VM。第一次會問這台是哪一台
+  sudo python3 -I gpu-side.py switch|gpu|vm  直接指定這台是哪一台
+  python3 -I gpu-side.py build               建置用的電腦：建置共用映像 tp-gpu-base，或打包加裝的 Python 套件
+                                              （不用 sudo，要能執行 docker）
+  sudo python3 -I gpu-side.py remove [switch|gpu|vm]
+                                              移除這台的 tp 設定（也清掉舊版 GPU 偵錯工具 dbg-* 留下的）
+
+每一步執行前，會先說明要改什麼並詢問；執行的指令和結果記在 /var/log/tp-gpu-setup.log。
+需要別人的資料（跳板碼、申請碼）或要重新開機時，腳本會先停下來。進度存在 /var/lib/tp-gpu-setup/，
+之後再執行一次，就從停下來的地方繼續。每一步在做什麼、為什麼，見 README-IT.md 的手動步驟。
+
+只用 Python 標準函式庫（Ubuntu 22.04 的 Python 3.10 以上）。
+"""
+import base64
+import binascii
+import calendar
+import fcntl
+import gzip
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+
+# VPN 位址只在後端的本機受保護狀態檔保存，不寫入原始碼或發佈包。
+SERVER = ""
+SET_SERVER = False
+PORT_FIRST, PORT_LAST = 2222, 2299   # 每位同事一個埠；Switch 只能轉送到這個範圍
+
+
+# ==== 代碼：gpu-side.py、claude-side.py、claude-side/install-tp.py 共用這一段（三個檔案的這一段要完全相同）====
+# 要交給別人的資料包成一行代碼：TPGPU1-<種類>-<內容>-<核對碼>。
+# 內容是 JSON 經 base32 編碼，只有大寫英文、數字和 -，聊天軟體和 Email 不會改動它；
+# 核對碼是 SHA-256 的前 8 碼，少複製或改動任何一個字元都會被發現（只防複製錯誤：有心人可以湊出同樣的 8 碼）。
+# 電話核對碼是內容的 SHA-256 前 16 碼（64 位元），湊不出來：擔心代碼在傳送途中被換掉時，打電話唸這一組核對。
+# 代碼裡只有 IP、埠、名稱和公開金鑰，沒有密碼或私鑰。
+CODE_VER = "TPGPU1"
+# 新增同事時代碼的順序：同事碼（同事 → 跳板機的管理員）→ 申請碼（→ GPU 伺服器的管理員）
+# → 開通碼（在 VM 產生 → Switch 的管理員登記 → 跳板機的管理員）→ 連線碼（→ 同事）。
+CODE_NAMES = {"JUMP": "跳板碼", "SWITCH": "Switch 碼", "SITE": "設定碼", "USER": "同事碼", "APPLY": "申請碼",
+              "GRANT": "開通碼", "ACCESS": "連線碼"}
+CODE_FROM = {
+    "JUMP": "跳板機的管理員用 claude-side.py 產生",
+    "SWITCH": "Switch 的管理員用 gpu-side.py 產生",
+    "SITE": "跳板機的管理員用 claude-side.py 產生",
+    "USER": "同事用 install-tp.py 產生",
+    "APPLY": "跳板機的管理員用 claude-side.py 產生",
+    "GRANT": "GPU 伺服器的管理員在 VM 裡用 gpu-side.py 產生",
+    "ACCESS": "跳板機的管理員用 claude-side.py 產生",
+}
+HOSTKEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
+
+
+class CodeError(Exception):
+    def __init__(self, msg, partial=False):
+        super().__init__(msg)
+        self.partial = partial          # 看起來是代碼的一部分：可能還有下一行
+
+
+def cjk_gap(word):
+    """接在中文後面的詞以英文開頭時，前面加一個空格（「這是 Switch 碼」「連到 Switch」）。"""
+    return f" {word}" if word[:1].isascii() else word
+
+
+def ssh_key(text, types=("ssh-ed25519",)):
+    """「類型 金鑰 [註解]」→「類型 金鑰」。格式不對時丟出 ValueError。"""
+    parts = str(text).split()
+    if len(parts) < 2:
+        raise ValueError("公開金鑰要寫成「類型 金鑰」，例如 ssh-ed25519 AAAA...")
+    kind, blob = parts[0], parts[1]
+    if kind not in types:
+        raise ValueError(f"只接受 {'、'.join(types)} 的金鑰，這把是 {kind}")
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("公開金鑰的內容不是正確的 base64") from None
+    n = int.from_bytes(raw[:4], "big")
+    if len(raw) < 4 or raw[4:4 + n] != kind.encode():
+        raise ValueError("公開金鑰的內容和類型不符")
+    if kind == "ssh-ed25519" and (len(raw) != 51 or raw[15:19] != b"\0\0\0\x20"):
+        raise ValueError("ssh-ed25519 公開金鑰的長度不對")
+    return f"{kind} {blob}"
+
+
+def fingerprint(key):
+    blob = base64.b64decode(key.split()[1])
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def valid_ipv4(s):
+    try:
+        return str(ipaddress.IPv4Address(s)) == s
+    except ValueError:
+        return False
+
+
+def valid_host(s):
+    """IPv4 位址或主機名稱。ssh 和 sshd 的 PermitOpen 都用字串比對，所以每個地方要寫得一模一樣；
+    主機名稱只收小寫，因為 ssh 會把主機名稱轉成小寫再連線，PermitOpen 卻照字面比對。"""
+    if not isinstance(s, str) or not 0 < len(s) <= 253:
+        return False
+    if re.fullmatch(r"[0-9.]+", s):
+        return valid_ipv4(s)
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    return re.fullmatch(rf"{label}(?:\.{label})*", s) is not None
+
+
+def valid_port(p):
+    return isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535
+
+
+def valid_name(s):
+    """同事的名稱：跳板機上也拿來當檔名和 systemd 服務名稱（tp-tunnel@<名稱>），所以不能以 . 或 - 開頭。"""
+    return isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}", s) is not None
+
+
+def valid_from(s):
+    """IPv4 位址或網段（前綴 8–32，要寫網路位址），多個用逗號分開：和 setup-relay.sh 的 --from 規則相同。"""
+    if not isinstance(s, str) or not s:
+        return False
+    for item in s.split(","):
+        if not re.fullmatch(r"[0-9.]+(/[1-9][0-9]?)?", item):
+            return False
+        try:
+            net = ipaddress.IPv4Network(item)
+        except ValueError:
+            return False
+        if str(net.network_address) != item.split("/")[0] or not 8 <= net.prefixlen <= 32:
+            return False
+    return True
+
+
+def _key_field(types):
+    def check(v):
+        try:
+            return ssh_key(v, types) == v
+        except ValueError:
+            return False
+    return check
+
+
+_ED25519 = _key_field(("ssh-ed25519",))
+# Switch 碼：Switch 的位址、主機金鑰，GPU 伺服器的 VPN 私網 IP 和容器埠的範圍。只交給跳板機。
+# 設定碼、連線碼裡沒有 Switch 和 GPU 伺服器的位址：Claude Code 伺服器只知道跳板機和自己的入口埠。
+CODE_FIELDS = {
+    "JUMP": {"from": valid_from},
+    "SWITCH": {"switch": valid_host, "port": valid_port, "hostkey": _key_field(HOSTKEY_TYPES),
+               "server": valid_host, "first": valid_port, "last": valid_port},
+    "SITE": {"hop1": valid_host, "hop1_port": valid_port, "hop1_key": _key_field(HOSTKEY_TYPES), "user": valid_name},
+    "USER": {"name": valid_name, "key": _ED25519},
+    "APPLY": {"name": valid_name, "key": _ED25519, "tunnel": _ED25519},
+    "GRANT": {"name": valid_name, "key": _ED25519, "tunnel": _ED25519, "server": valid_host,
+              "port": valid_port, "hostkey": _ED25519, "user": valid_name},
+    "ACCESS": {"name": valid_name, "key": _ED25519, "port": valid_port, "hostkey": _ED25519, "user": valid_name},
+}
+
+
+def _code_check(kind, payload):
+    return hashlib.sha256(f"{CODE_VER}-{kind}-".encode() + payload).hexdigest()[:8].upper()
+
+
+def code_encode(kind, data):
+    fields = CODE_FIELDS[kind]
+    if set(data) != set(fields) or not all(fields[k](data[k]) for k in fields):
+        raise ValueError(f"{CODE_NAMES[kind]}的欄位或內容不合規")
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    body = base64.b32encode(payload).decode().rstrip("=")
+    return f"{CODE_VER}-{kind}-{body}-{_code_check(kind, payload)}"
+
+
+def code_decode(text, want):
+    """從貼上的文字找出代碼並驗證，回傳 (種類, 資料, 核對碼)。want 是要的種類（一個，或幾個組成的 tuple）。
+    有問題時丟出 CodeError，訊息可以直接給人看。"""
+    wants = (want,) if isinstance(want, str) else tuple(want)
+    s = unicodedata.normalize("NFKC", text)
+    s = "".join(c for c in s if unicodedata.category(c) != "Cf")    # 看不見的格式字元：零寬空白、方向標記、軟連字號等
+    s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)
+    s = re.sub(r"\s+", "", s).upper()    # 聊天軟體換行時可能插入空白或換行
+    found = set(re.findall(r"TPGPU\d+-[A-Z]+-[A-Z2-7]+-[0-9A-F]{8}", s))
+    if len(found) > 1:
+        raise CodeError("貼上的內容裡有不只一個代碼，請一次貼一個")
+    if not found:
+        if "TPGPU" in s:
+            raise CodeError("代碼不完整（可能少複製了一段），請重新複製整行", partial=True)
+        raise CodeError(f"這不是代碼：代碼以 {CODE_VER}- 開頭")
+    ver, kind, body, check = found.pop().split("-")
+    if ver != CODE_VER:
+        raise CodeError(f"代碼版本不符，這支腳本只認得 {CODE_VER}：請雙方使用同一版的設定包")
+    if kind not in CODE_NAMES:
+        raise CodeError(f"不支援的代碼種類：產生它的設定包和這一份可能不是同一版，請雙方使用同一版的設定包")
+    if kind not in wants:
+        need = "或".join(f"{cjk_gap(CODE_NAMES[w])}（{CODE_FROM[w]}）" for w in wants)
+        raise CodeError(f"這是{cjk_gap(CODE_NAMES[kind])}（{CODE_FROM[kind]}），這裡要貼的是{need}")
+    try:
+        payload = base64.b32decode(body + "=" * (-len(body) % 8))
+    except (binascii.Error, ValueError):
+        raise CodeError("代碼不完整（中間可能少了一段），請重新複製整行") from None
+    if _code_check(kind, payload) != check:
+        raise CodeError("代碼有誤（核對碼不符）：複製時可能少了或改了字元，請重新複製整行")
+    try:
+        data = json.loads(payload.decode())
+    except ValueError:
+        data = None
+    fields = CODE_FIELDS[kind]
+    if not isinstance(data, dict) or set(data) != set(fields) or not all(fields[k](data[k]) for k in fields):
+        raise CodeError(f"{CODE_NAMES[kind]}的內容不對：請對方用同一版的設定包重新產生")
+    if code_encode(kind, data) != f"{ver}-{kind}-{body}-{check}":
+        raise CodeError("代碼不是標準格式，請用同一版的設定包重發")
+    return kind, data, check
+
+
+def code_phone(kind, data):
+    """電話核對碼：內容的 SHA-256 前 16 碼，兩邊各自從內容算出來。"""
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    h = hashlib.sha256(f"{CODE_VER}-{kind}-phone-".encode() + payload).hexdigest()[:16].upper()
+    return "-".join(h[i:i + 4] for i in range(0, 16, 4))
+
+
+def code_summary(kind, d):
+    """代碼的內容，給人核對。"""
+    if kind == "JUMP":
+        return [f"跳板機的出口 IP（Switch 看到的來源）：{d['from']}"]
+    if kind == "SWITCH":
+        return [f"Switch：{d['switch']}，SSH 埠 {d['port']}",
+                f"Switch 的主機金鑰：{d['hostkey'].split()[0]}，指紋 {fingerprint(d['hostkey'])}",
+                f"GPU 伺服器：{d['server']}，容器埠 {d['first']}–{d['last']}"]
+    if kind == "SITE":
+        return [f"跳板機：{d['hop1']}，SSH 埠 {d['hop1_port']}，主機金鑰指紋 {fingerprint(d['hop1_key'])}",
+                f"轉送帳號：{d['user']}"]
+    if kind == "USER":
+        return [f"名稱：{d['name']}", f"公開金鑰指紋：{fingerprint(d['key'])}"]
+    lines = [f"名稱：{d['name']}（同事的公開金鑰指紋 {fingerprint(d['key'])}）"]
+    if kind in ("APPLY", "GRANT"):
+        lines.append(f"通道金鑰指紋：{fingerprint(d['tunnel'])}（跳板機上的通道服務用它登入 Switch）")
+    if kind == "GRANT":
+        lines.append(f"容器：{d['server']} 的 {d['port']} 埠，帳號 {d['user']}")
+    if kind == "ACCESS":
+        lines.append(f"入口：跳板機上的 127.0.0.1:{d['port']}（只通到這位同事的容器），容器帳號 {d['user']}")
+    if kind != "APPLY":
+        lines.append(f"容器的主機金鑰指紋：{fingerprint(d['hostkey'])}")
+    return lines
+
+
+def code_show(kind, data, to):
+    """印出代碼。代碼自成一行，方便整行複製。"""
+    code = code_encode(kind, data)
+    print(f"\n===== {CODE_NAMES[kind]}（交給{cjk_gap(to)}）=====", flush=True)
+    print(code)
+    print("=" * 30)
+    for line in code_summary(kind, data):
+        print("  " + line)
+    print(f"  電話核對碼 {code_phone(kind, data)}：對方貼上後會看到同一組。"
+          "擔心代碼在傳送途中被換掉時，打電話唸這一組核對\n", flush=True)
+    return code
+
+
+def code_read(want, prompt):
+    """讀使用者貼上的代碼（被拆成好幾行也可以）。want 同 code_decode。直接按 Enter 或沒有輸入時回傳 None。"""
+    buf = ""
+    while True:
+        try:
+            line = input(prompt if not buf else "（接著貼上剩下的部分；直接按 Enter 重來）：")
+        except EOFError:
+            print()
+            return None
+        if not line.strip():
+            if not buf:
+                return None
+            print("✗ 代碼不完整，請重新複製整行")
+            buf = ""
+            continue
+        buf += line
+        try:
+            kind, data, _ = code_decode(buf, want)
+        except CodeError as e:
+            if e.partial and len(buf) < 4000:
+                continue
+            print(f"✗ {e}")
+            buf = ""
+            continue
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)    # 丟掉一起貼上的多餘文字，免得被當成下一個回答
+        print(f"{CODE_NAMES[kind]}的內容（電話核對碼 {code_phone(kind, data)}）：")
+        for s in code_summary(kind, data):
+            print("  " + s)
+        return data
+# ==== 代碼（結束）====
+
+
+# ==== 介面、執行指令、狀態檔：gpu-side.py、claude-side.py 共用這一段（兩個檔案的這一段要完全相同）====
+TEST = os.environ.get("TP_SETUP_TEST") if os.getuid() != 0 else None   # 測試用：系統路徑都改到這個目錄底下
+KIT = os.path.dirname(os.path.realpath(__file__))
+DEPLOY_ROLE = "source"  # 由 build-roles.py 產生各角色入口
+LOG_FILE = "/var/log/tp-gpu-setup.log"
+STATE_DIR = "/var/lib/tp-gpu-setup"
+# 測試時，會改動系統的指令都要有假的（放在 $TP_SETUP_TEST/bin）；只有這些可以用真的
+TEST_REAL = {"sh", "python3", "ssh-keyscan", "ssh-keygen", "sshd", "dpkg-query", "ip"}
+ROLE = ""
+STATE_NAME = ""
+_LOCK = None
+LOCK_FILE = "/run/tp-gpu-setup.lock"   # /run 只有 root 能寫（/run/lock 誰都能建檔，別人可以先佔住）
+APT_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock")
+
+
+class Stop(Exception):
+    """先停在這裡：等別人的代碼、要重新開機，或選擇先不做。進度已儲存，之後再執行一次就從這裡繼續。"""
+
+
+class Fail(Exception):
+    """這一步失敗：修正後再執行一次，會從這一步重新開始。"""
+
+
+def P(path):
+    """系統路徑（測試時改到 TP_SETUP_TEST 底下）。"""
+    return os.path.join(TEST, path.lstrip("/")) if TEST else path
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def ok(msg):
+    say("✓ " + msg)
+
+
+def warn(msg):
+    say("！" + msg)
+
+
+def log(msg):
+    try:
+        fd = os.open(P(LOG_FILE), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"[{ROLE}] {msg}\n")
+    except OSError:
+        pass
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def ask(prompt, default=None, check=None, empty_ok=False):
+    """問一個值。check(值) 回傳錯誤訊息或 None。沒有輸入（EOF）時停下來。"""
+    while True:
+        shown = f"{prompt} [{default}]：" if default not in (None, "") else f"{prompt}："
+        try:
+            v = input(shown).strip()
+        except EOFError:
+            say()
+            raise Stop("沒有輸入") from None
+        if not v and default not in (None, ""):
+            v = str(default)
+        if not v:
+            if empty_ok:
+                return ""
+            say("  不能是空的")
+            continue
+        err = check(v) if check else None
+        if err:
+            say("  " + err)
+            continue
+        return v
+
+
+def yes(prompt, default=True):
+    while True:
+        try:
+            v = input(f"{prompt} [{'Y/n' if default else 'y/N'}]：").strip().lower()
+        except EOFError:
+            say()
+            raise Stop("沒有輸入") from None
+        if not v:
+            return default
+        if v in ("y", "yes"):
+            return True
+        if v in ("n", "no"):
+            return False
+        say("  請輸入 y 或 n")
+
+
+def choose(title, options):
+    """options 是 [(鍵, 說明)]，回傳選到的鍵。直接按 Enter 或沒有輸入時回傳 q。"""
+    say()
+    say(title)
+    for k, text in options:
+        say(f"  {k}. {text}")
+    keys = [k for k, _ in options]
+    while True:
+        try:
+            v = input("請選擇：").strip().lower()
+        except EOFError:
+            say()
+            return "q"
+        if not v:
+            return "q"
+        if v in keys:
+            return v
+        say("  請輸入 " + "、".join(keys))
+
+
+def check_host(v):
+    return None if valid_host(v) else "要是 IPv4 位址或主機名稱（主機名稱用小寫），例如 203.0.113.10"
+
+
+def check_port(v):
+    return None if v.isdigit() and valid_port(int(v)) else "要是 1–65535 的數字"
+
+
+def check_from(v):
+    return None if valid_from(v) else "要是 IPv4 位址或網段（例如 203.0.113.5 或 198.51.100.0/28），多個用逗號分開"
+
+
+def is_private(v):
+    try:
+        return any(ipaddress.IPv4Network(x.strip(), strict=False).is_private for x in v.split(","))
+    except ValueError:
+        return False
+
+
+def run(cmd, check=True, capture=False, input=None, cwd=None, env=None, show=True, timeout=None):
+    """執行指令；show 時先印出指令。check 時失敗就丟出 Fail。"""
+    cmd = [str(c) for c in cmd]
+    if TEST:
+        if cmd[0] in ("sh", "python3"):        # 測試時，被呼叫的腳本有假的就用假的
+            script = next((a for a in cmd[1:] if a.startswith("/")), None)
+            fake = script and os.path.join(TEST, "bin", os.path.basename(script))
+            if fake and os.path.exists(fake):
+                cmd = [fake] + cmd[cmd.index(script) + 1:]
+        name = os.path.basename(cmd[0])
+        if not (os.path.exists(os.path.join(TEST, "bin", name)) or name in TEST_REAL or cmd[0].startswith(TEST)):
+            raise Fail(f"測試模式：沒有假的 {cmd[0]}，不執行")
+    text = " ".join(shlex.quote(c) for c in cmd)
+    if show:
+        say("  $ " + text)
+    try:
+        r = subprocess.run(cmd, input=input, text=True, capture_output=capture, cwd=cwd, env=env, timeout=timeout)
+    except FileNotFoundError:
+        log(f"$ {text} → 找不到指令")
+        raise Fail(f"找不到指令 {cmd[0]}") from None
+    except subprocess.TimeoutExpired:
+        log(f"$ {text} → 逾時")
+        raise Fail(f"指令超過 {timeout} 秒沒有結束：{text}") from None
+    log(f"$ {text} → {r.returncode}")
+    if check and r.returncode != 0:
+        tail = ""
+        if capture:
+            lines = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()[-8:]
+            tail = "".join("\n    " + x for x in lines)
+        raise Fail(f"指令失敗（結束碼 {r.returncode}）：{text}{tail}")
+    return r
+
+
+def state_file(name):
+    return P(os.path.join(STATE_DIR, name + ".json"))
+
+
+def old_state_files(name):
+    """舊版設定包的進度紀錄，檔名前面多一段「名稱-」（例如 x-jump.json）：回傳找到的檔案。"""
+    try:
+        names = sorted(os.listdir(P(STATE_DIR)))
+    except FileNotFoundError:
+        return []
+    return [f"{STATE_DIR}/{n}" for n in names if re.fullmatch(r"[a-z]+-" + re.escape(name) + r"\.json", n)]
+
+
+def has_state(name):
+    """這台有沒有這個角色的進度紀錄（舊版的檔名也算）。"""
+    return os.path.exists(state_file(name)) or bool(old_state_files(name))
+
+
+def adopt_old_state(name):
+    """舊版的進度紀錄改用這一版的檔名，內容不變。在 begin() 取得鎖之後做。"""
+    olds = old_state_files(name)
+    if not olds:
+        return
+    new = f"{STATE_DIR}/{name}.json"
+    if os.path.exists(P(new)):
+        warn(f"這台還有舊版設定包留下的進度紀錄 {'、'.join(olds)}；這一版用的是 {new}，舊的不再使用。")
+        if yes("刪掉舊的進度紀錄？"):
+            for o in olds:
+                rm_path(o)
+        return
+    if len(olds) > 1:
+        raise Fail(f"找到好幾份舊版的進度紀錄（{'、'.join(olds)}），不知道這台用的是哪一份："
+                   f"請只留下這台用的那一份（或把它改名為 {new}）再執行")
+    os.replace(P(olds[0]), P(new))
+    say("已轉換舊版進度紀錄檔名，未變更內容")
+    log("已轉換舊版進度紀錄檔名")
+
+
+def load_state():
+    try:
+        with open(state_file(STATE_NAME), encoding="utf-8") as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        st = {}
+    st.setdefault("done", [])
+    return st
+
+
+def save_state(st):
+    path = state_file(STATE_NAME)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _put(dst, data, mode, uid=0, gid=0, backup=False):
+    p = P(dst)
+    try:
+        with open(p, "rb") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = None
+    if old == data:
+        os.chmod(p, mode)
+        if not TEST:
+            os.chown(p, uid, gid)
+        return False
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if old is not None and backup and not os.path.exists(p + ".tp-bak"):
+        shutil.copy2(p, p + ".tp-bak")
+    tmp = p + ".tp-new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    if not TEST:
+        os.chown(tmp, uid, gid)
+    os.replace(tmp, p)
+    say(f"  寫入 {dst}")
+    log(f"寫入 {dst}")
+    return True
+
+
+def write_file(dst, text, mode=0o644, backup=False):
+    """寫入系統檔案（屬於 root）。內容沒變就不動。backup：第一次改別人的檔案時留一份 .tp-bak。"""
+    return _put(dst, text.encode(), mode, backup=backup)
+
+
+def install_file(src, dst, mode=0o644, replace=()):
+    with open(src, "rb") as f:
+        data = f.read()
+    for a, b in replace:
+        data = data.replace(a.encode(), b.encode())
+    return _put(dst, data, mode)
+
+
+def mkdir(path, mode=0o755, uid=0, gid=0):
+    p = P(path)
+    os.makedirs(p, exist_ok=True)
+    os.chmod(p, mode)
+    if not TEST:
+        os.chown(p, uid, gid)
+
+
+def rm_path(path):
+    """刪掉 path（檔案、連結或整個資料夾）；本來就沒有時不動。回傳有沒有刪。"""
+    p = P(path)
+    if os.path.islink(p) or os.path.isfile(p):
+        os.remove(p)
+    elif os.path.isdir(p):
+        shutil.rmtree(p)
+    else:
+        return False
+    say(f"  刪除 {path}")
+    log(f"刪除 {path}")
+    return True
+
+
+def rmdir_empty(path):
+    """path 是空的資料夾時刪掉它。"""
+    try:
+        os.rmdir(P(path))
+    except OSError:
+        return False
+    log(f"刪除空的資料夾 {path}")
+    return True
+
+
+def user_exists(name):
+    return run(["getent", "passwd", name], check=False, capture=True, show=False).returncode == 0
+
+
+def drop_user(name):
+    """停掉帳號 name 的程式（包括它的 SSH 連線），再刪除帳號（沒有家目錄要刪）。"""
+    if user_exists(name):
+        run(["pkill", "-u", name], check=False)
+        time.sleep(0 if TEST else 1)
+        run(["userdel", name])
+
+
+def unit_wants(prefixes):
+    """/etc/systemd/system/*.wants/ 裡名稱以 prefixes 開頭的連結（啟用的痕跡）。"""
+    base, out = P("/etc/systemd/system"), []
+    try:
+        dirs = sorted(d for d in os.listdir(base) if d.endswith((".wants", ".requires")))
+    except OSError:
+        return out
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(os.path.join(base, d)))
+        except OSError:
+            continue
+        out += [f"/etc/systemd/system/{d}/{n}" for n in names if n.startswith(tuple(prefixes))]
+    return out
+
+
+def remove_all(what, items, notes=()):
+    """移除這台的 tp 設定：列出找到的（items：[(說明, 動作, 另外問的問題或 None)]），確認後依序執行。
+    notes：不會動、要自己處理的事。回傳有沒有執行。"""
+    if items:
+        say(f"這台找到的 tp 設定（{what}），會依序移除：")
+        for i, (label, _, q) in enumerate(items, 1):
+            say(f"  {i}. {label}" + ("（會另外問要不要刪）" if q else ""))
+    else:
+        ok(f"這台沒有找到 tp 的設定（{what}）")
+    if notes:
+        say("不會動、要自己處理的：")
+        for n in notes:
+            say(f"  - {n}")
+    if not items:
+        return False
+    if not yes("移除上面這些？", False):
+        say("沒有移除任何東西。")
+        return False
+    todo = [(label, fn) for label, fn, q in items if not q or yes(q, False)]
+    log(f"移除（{what}）：開始")
+    for label, fn in todo:
+        say(f"- {label}")
+        fn()
+    log(f"移除（{what}）：完成")
+    ok(f"移除完成。執行過的指令記在 {LOG_FILE}")
+    return True
+
+
+def removed_state(name):
+    """進度紀錄：最後才刪（移除到一半停下來時，再執行一次還認得這台）。"""
+    paths = [f"{STATE_DIR}/{name}.json"] + old_state_files(name)
+    return [(f"進度紀錄 {p}（{LOG_FILE} 留著）", lambda p=p: rm_path(p), None) for p in paths if os.path.exists(P(p))]
+
+
+def no_notes(text, extra=None):
+    """設定檔去掉說明以後的內容：# 開頭的行、行尾的「空白 # 說明」，還有符合 extra 的行（例如 unit 的 Description=）。
+    用來判斷新舊兩版是不是只差在說明文字。"""
+    out = []
+    for line in (text or "").splitlines():
+        if extra and re.match(extra, line):
+            continue
+        line = re.sub(r"(^|\s)#.*$", "", line).rstrip()
+        if line:
+            out.append(line)
+    return out
+
+
+def refresh_notes(dst, new, mode=0o644, uid=0, gid=0, extra=None):
+    """dst 和這一版的內容 new 只差在說明文字時，換成 new（設定沒變，不用重新載入或重新啟動）。回傳有沒有換。"""
+    cur = read_text(P(dst))
+    if cur is None or cur == new or no_notes(cur, extra) != no_notes(new, extra):
+        return False
+    return _put(dst, new.encode(), mode, uid, gid)
+
+
+KIT_MARKS = ("host/tp-vm-check.py", "container/Dockerfile", "relay/setup-relay.sh")
+
+
+def other_kits():
+    """和這份設定包放在同一層、也是設定包的資料夾（例如換新版以前的那一份）。"""
+    parent = os.path.dirname(KIT)
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return []
+    return [d for d in (os.path.join(parent, n) for n in names)
+            if d != KIT and os.path.isdir(d) and not os.path.islink(d)
+            and all(os.path.isfile(os.path.join(d, m)) for m in KIT_MARKS)]
+
+
+def offer_remove_other_kits():
+    if other_kits():
+        if ROLE == "claude":
+            raise Fail("同層有完整舊版設定包。請由管理員先在獨立環境保全及隔離舊資料，再啟用。")
+        warn("同層有舊版設定包，請核實發佈版本。安裝程式不會移除其他資料夾。")
+
+
+def os_release():
+    out = {}
+    for line in (read_text(P("/etc/os-release")) or "").splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k] = v.strip().strip('"')
+    return out
+
+
+def pkg_installed(name):
+    r = run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}", name], check=False, capture=True, show=False)
+    return r.returncode == 0 and r.stdout.startswith("ii")
+
+
+def apt_busy():
+    """正在安裝或更新套件的程式（拿著 apt、dpkg 的鎖）的 PID；沒有時是 None。"""
+    for path in APT_LOCKS:
+        for pid in lock_holders(P(path)):
+            return pid
+    return None
+
+
+def wait_apt():
+    """別的程式（例如 Ubuntu 每天的自動更新 unattended-upgrades）正在安裝套件時，等它做完，最多 10 分鐘。"""
+    pid = apt_busy()
+    if pid is None:
+        return
+    what = _show(_pcmd(pid))
+    say(f"另一個程式正在安裝或更新套件（PID {pid}：{what}），等它做完（最多 10 分鐘）…")
+    deadline = time.time() + (2 if TEST else 600)
+    while apt_busy() is not None:
+        if time.time() > deadline:
+            raise Fail(f"等了 10 分鐘，PID {pid}（{what}）還在安裝套件。等它做完再執行一次"
+                       f"（ps -fp {pid} 可以看它還在不在）")
+        time.sleep(0.2 if TEST else 5)
+    ok("它做完了，繼續")
+
+
+def apt_get(*args):
+    wait_apt()
+    run(["apt-get", "-o", "DPkg::Lock::Timeout=600", *args], env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+
+
+def apt_install(pkgs):
+    apt_get("update")
+    apt_get("install", "-y", *pkgs)
+
+
+def local_ipv4s():
+    r = run(["ip", "-4", "-o", "addr", "show", "scope", "global"], check=False, capture=True, show=False)
+    return re.findall(r"\binet (\d+\.\d+\.\d+\.\d+)/", r.stdout or "")
+
+
+def boot_id():
+    return (read_text(P("/proc/sys/kernel/random/boot_id")) or "").strip()
+
+
+def service_active(unit):
+    return run(["systemctl", "is-active", "--quiet", unit], check=False, show=False).returncode == 0
+
+
+def reboot_now(again):
+    say("重新開機前請確認兩件事：這台上沒有別人正在用的服務；開不起來時有辦法處理"
+        "（實體機要有人能用 BMC 或機房螢幕，VM 可以在 GPU 伺服器上用 sudo virsh console tp-gpu-vm）。")
+    if yes("現在重新開機？", False):
+        log("重新開機")
+        run(["systemctl", "reboot"])
+        raise Stop(f"重新開機中。開機後再執行一次 {again}")
+    raise Stop(f"請重新開機後再執行一次 {again}")
+
+
+def keyscan(host, port, kind):
+    """用 ssh-keyscan 取得對方的主機金鑰（只取 kind 這一種），回傳 [「類型 金鑰」...]。"""
+    t = {"ssh-ed25519": "ed25519", "ssh-rsa": "rsa"}.get(kind, "ecdsa")
+    r = run(["ssh-keyscan", "-T", "10", "-p", str(port), "-t", t, host], check=False, capture=True, show=False)
+    keys = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and not line.startswith("#"):
+            keys.append(f"{parts[1]} {parts[2]}")
+    return keys
+
+
+def verify_hostkey(host, port, key, what, hint):
+    """連到對方，核對主機金鑰和代碼裡的相同。無法核對時暫停設定。"""
+    say(f"從這台連到{cjk_gap(what)}（{host} 的 {port} 埠），核對主機金鑰…")
+    got = keyscan(host, port, key.split()[0])
+    if key in got:
+        ok(f"{what}{' ' if what[-1:].isascii() else ''}的主機金鑰和代碼裡的相同（指紋 {fingerprint(key)}）")
+        return True
+    if got:
+        raise Fail(f"{what}（{host}:{port}）回傳的主機金鑰和代碼裡的不同（收到的指紋 "
+                   f"{'、'.join(fingerprint(k) for k in got)}）。可能位址或埠寫錯，或連到了別台機器。"
+                   "請先和對方電話核對指紋，不要繼續")
+    warn(f"連不到{cjk_gap(what)}（{host}:{port}）的 SSH。{hint}")
+    raise Stop(f"等連得到{cjk_gap(what)}並完成主機金鑰核對後，再執行一次。")
+
+
+# ---- 另一個設定腳本正在執行時：說明是誰、在做什麼，可以在這裡停止它 ----
+# 看的是真的 /proc（鎖和程式都是真的，測試時也一樣）。
+
+def _read_proc(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _pstat(pid):
+    """(狀態, 父程式的 PID, 開機後第幾個 tick 開始)；程式已經不在時是 None。"""
+    t = _read_proc(f"/proc/{pid}/stat")
+    f = t[t.rfind(")") + 2:].split()
+    return (f[0], int(f[1]), int(f[19])) if len(f) > 19 else None
+
+
+def _pcmd(pid):
+    return [a for a in _read_proc(f"/proc/{pid}/cmdline").split("\0") if a]
+
+
+def _show(argv, n=120):
+    """指令的簡短樣子：sh、python3 執行的腳本只顯示腳本；太長的截斷。"""
+    if len(argv) > 1 and os.path.basename(argv[0]) in ("sh", "bash", "dash", "python3") and argv[1].startswith("/"):
+        argv = argv[1:]
+    t = " ".join(argv) or "?"
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def lock_holders(path):
+    """拿著 path 這個檔案鎖（flock 或 fcntl）的程式的 PID（不知道是誰時是 -1），從 /proc/locks 找。"""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return []
+    ident = f"{os.major(s.st_dev):02x}:{os.minor(s.st_dev):02x}:{s.st_ino}"
+    out = []
+    for line in _read_proc("/proc/locks").splitlines():
+        f = line.split()             # 「1: FLOCK  ADVISORY  WRITE 1234 00:1a:5678 0 EOF」；有「->」的是在等鎖的
+        if len(f) > 5 and f[1] != "->" and f[5] == ident:
+            out.append(int(f[4]) if re.fullmatch(r"\d+", f[4]) else -1)
+    return out
+
+
+def _descendants(pid):
+    kids = {}
+    for d in os.listdir("/proc"):
+        s = _pstat(d) if d.isdigit() else None
+        if s:
+            kids.setdefault(s[1], []).append(int(d))
+    out, todo = [], [pid]
+    while todo:
+        for c in kids.get(todo.pop(0), []):
+            out.append(c)
+            todo.append(c)
+    return out
+
+
+def _since(pid):
+    """(「12-11 14:03」, 「2 小時 5 分鐘」)；查不到時是兩個空字串。"""
+    s = _pstat(pid)
+    m = re.search(r"^btime (\d+)$", _read_proc("/proc/stat"), re.M)
+    if not s or not m:
+        return "", ""
+    t = int(m.group(1)) + s[2] / os.sysconf("SC_CLK_TCK")
+    mins = max(0, int(time.time() - t) // 60)
+    return (time.strftime("%m-%d %H:%M", time.localtime(t)),
+            f"{mins // 60} 小時 {mins % 60} 分鐘" if mins >= 60 else f"{mins} 分鐘" if mins else "不到 1 分鐘")
+
+
+def _tty(pid=None):
+    """程式的終端機（例如 pts/3）；pid 是 None 時是這個程式自己的。"""
+    try:
+        t = os.readlink(f"/proc/{pid}/fd/0") if pid else os.ttyname(0)
+    except OSError:
+        return ""
+    return t[5:] if re.fullmatch(r"/dev/(pts/\d+|tty\w*)", t) else ""
+
+
+def _where(pid):
+    """(程式是從哪裡執行的, 怎麼回到它)：tmux、screen、mosh、SSH。"""
+    for _ in range(40):
+        s = _pstat(pid)
+        if not s or s[1] <= 1:
+            break
+        pid = s[1]
+        name, cmd = _read_proc(f"/proc/{pid}/comm").strip(), " ".join(_pcmd(pid))
+        if name.startswith("tmux"):
+            return "在 tmux 裡", "用執行的人登入，執行 tmux attach"
+        if name.lower() == "screen":
+            return "在 screen 裡", "用執行的人登入，執行 screen -r"
+        if name == "mosh-server":
+            return "從 mosh 登入", ""
+        if name in ("sshd", "sshd-session") and "@" in cmd:
+            return f"從 SSH 登入（{cmd}）", ""
+    return "", ""
+
+
+WAIT_FOR = {"apt": "安裝套件", "apt-get": "安裝套件", "dpkg": "安裝套件", "ubuntu-drivers": "安裝套件",
+            "update-initramfs": "更新開機設定", "mkinitramfs": "更新開機設定", "update-grub": "更新開機設定",
+            "grub-mkconfig": "更新開機設定", "grub-install": "更新開機設定"}   # 正在做這些時，不要中途停止它
+
+
+def _take_lock():
+    try:
+        fcntl.flock(_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def other_setup(lock):
+    """另一個設定腳本拿著鎖：說明是誰、在做什麼、怎麼處理，問要不要在這裡停止它。停止成功時鎖已經拿到。"""
+    pids = [p for p in lock_holders(lock) if p > 0]
+    if not pids:
+        time.sleep(1)
+        if _take_lock():                # 剛好結束了
+            return
+        raise Stop("另一個 tp-gpu 設定腳本正在這台執行，但查不到是哪一個程式。可以用 "
+                   "ps -eo pid,user,stat,lstart,args | grep -E '[g]pu-side[.]py|[c]laude-side[.]py' 找出來")
+    pid = pids[0]
+    s = _pstat(pid) or ("?", 0, 0)
+    env = dict(x.split("=", 1) for x in _read_proc(f"/proc/{pid}/environ").split("\0") if "=" in x)
+    try:
+        who = env.get("SUDO_USER") or pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
+    except (OSError, KeyError):
+        who = "?"
+    since, took = _since(pid)
+    tty, mine = _tty(pid), _tty()
+    where, back = _where(pid)
+    kids = [c for c in _descendants(pid) if _pstat(c)]
+    wait_for = next((WAIT_FOR[n] for c in kids
+                     for n in [_read_proc(f"/proc/{c}/comm").strip()] + [os.path.basename(a) for a in _pcmd(c)[:2]]
+                     if n in WAIT_FOR), "")
+    stopped = s[0] == "T"
+    say("另一個 tp-gpu 設定腳本正在這台執行（同一台一次只能執行一個，以免兩個同時改同一個設定）：")
+    say(f"  程式      PID {pid}：{_show(_pcmd(pid))}")
+    say(f"  執行的人  {who}" + ("（用 sudo）" if env.get("SUDO_USER") else ""))
+    if since:
+        say(f"  開始      {since}（{'' if took.startswith('不到') else '已經 '}{took}）")
+    if tty or where:
+        say("  終端機    " + "，".join(x for x in (tty, where) if x)
+            + ("（就是你現在用的這個）" if tty and tty == mine else f"（你現在用的是 {mine}）" if mine else ""))
+    if stopped:
+        say("  狀態      被暫停了（在它的終端機按了 Ctrl-Z）")
+    elif kids:
+        took = _since(kids[0])[1]
+        extra = "，".join(x for x in (wait_for, took and ("" if took.startswith("不到") else "已經 ") + took) if x)
+        say(f"  狀態      正在執行 {_show(_pcmd(kids[0]))}" + (f"（{extra}）" if extra else ""))
+    else:
+        say("  狀態      在等人輸入（例如在問「執行？」）")
+    say("處理方法：")
+    if wait_for:
+        say(f"  它正在{wait_for}：請等它做完再執行一次（通常幾分鐘）。中途停止的話，"
+            + ("套件可能只裝了一半。" if wait_for == "安裝套件" else "下次開機可能會有問題。"))
+        if stopped:
+            say("  它被暫停了：" + ("就在這個終端機" if tty and tty == mine else "在它的終端機") + "輸入 fg，讓它做完。")
+        say("  超過 30 分鐘還沒做完：照手冊「另一個設定腳本正在執行」那一節處理。")
+        raise Stop(f"等另一個設定腳本（PID {pid}）{wait_for}做完")
+    if stopped:
+        say("  - " + ("就在這個終端機" if tty and tty == mine else "在它的終端機") + "輸入 fg 回到它，做完或按 Ctrl-C 結束它")
+    else:
+        say("  - 回到它的視窗" + (f"（{back}）" if back else "") + "，做完或按 Ctrl-C 結束它")
+    say("  - 找不到它的視窗（例如 SSH 已經斷線）：在這裡停止它，等於在它的視窗按 Ctrl-C。"
+        "已經完成的步驟不受影響，做到一半的那一步下次會從頭再做")
+    if not yes(f"在這裡停止它（PID {pid}）？", False):
+        raise Stop(f"另一個設定腳本（PID {pid}）還在執行")
+    log(f"停止另一個設定腳本（PID {pid}）")
+    os.kill(pid, signal.SIGINT)                        # 等於在它的視窗按 Ctrl-C
+    for p in (pid, s[1]):
+        if p > 1 and (_pstat(p) or "?")[0] == "T":
+            os.kill(p, signal.SIGCONT)                 # 被 Ctrl-Z 暫停的要先繼續，才會處理 Ctrl-C
+    say(f"已經送出 Ctrl-C（SIGINT）給 PID {pid}，等它結束…")
+    for _ in range(30):
+        time.sleep(0.5)
+        if _take_lock():
+            ok(f"PID {pid} 已經結束，繼續")
+            return
+    raise Fail(f"PID {pid} 15 秒內沒有結束。可以等一下再執行一次；還是不行，就強制結束它"
+               f"（它正在執行的指令會直接中斷）：sudo kill -KILL {pid}")
+
+
+def deployment_state(name):
+    """Setup lock held. Preserve compatible progress and reject mixed roles or protocols."""
+    if any(has_state(r) for r in ("switch", "gpu", "vm", "jump", "claude") if r != name):
+        raise Fail("這台已有其他角色的紀錄，不允許同機混用。")
+    if name == "claude" and old_state_files(name):
+        raise Fail("偵測到舊版進度檔。先隔離歷史環境，再部署。舊檔未修改。")
+    if old_state_files(name) and (len(old_state_files(name)) != 1 or os.path.exists(state_file(name))):
+        raise Fail("需要由管理員核對多份進度紀錄。未刪除或顯示舊檔名。")
+    adopt_old_state(name)
+    st = load_state()
+    version = st.get("profile")
+    if version is not None and version != CODE_VER:
+        raise Fail("既有部署使用其他通訊協定。未轉換原授權，請由管理員獨立核實。")
+    if version is None:
+        st["profile"] = CODE_VER
+        save_state(st)
+
+
+def verify_release():
+    """Checks integrity against accidental mix-ups. Authenticate the archive separately."""
+    try:
+        def validate():
+            with open(os.path.join(KIT, "release.json"), encoding="utf-8") as f:
+                release = json.load(f)
+            if (release["role"] != DEPLOY_ROLE or release["protocol"] != CODE_VER
+                    or release["release"] != "R2.1.2"):
+                return False
+            listed = release["files"]
+            actual = set()
+            def walk_error(exc):
+                raise exc
+            for base, dirs, files in os.walk(KIT, onerror=walk_error):
+                if any(os.path.islink(os.path.join(base, d)) for d in dirs):
+                    return False
+                for name in files:
+                    path = os.path.join(base, name)
+                    rel = os.path.relpath(path, KIT)
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        return False
+                    if rel == "release.json" or (DEPLOY_ROLE == "build" and rel in ("tp-gpu-base.tar.gz", "tp-gpu-extra.tar.gz")):
+                        continue
+                    if rel not in listed:
+                        return False
+                    with open(path, "rb") as f:
+                        if hashlib.sha256(f.read()).hexdigest() != listed[rel]:
+                            return False
+                    actual.add(rel)
+            return actual == set(listed) and os.path.basename(__file__) in actual
+        return validate()
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def begin(name, title, removing=False):
+    global ROLE, STATE_NAME, _LOCK
+    ROLE = STATE_NAME = name
+    lock = P(LOCK_FILE)
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    _LOCK = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    if not _take_lock():
+        other_setup(lock)
+    say(f"==== {title} ====")
+    if not removing:
+        deployment_state(name)
+    log("開始")
+
+
+def run_steps(st, steps):
+    """依序做還沒完成的步驟；每完成一步就存檔。步驟可以丟出 Stop（先停下來）或 Fail（失敗）。"""
+    say("進度：")
+    for key, text, _ in steps:
+        say(f"  {'✓' if key in st['done'] else '·'} {text}")
+    for key, text, fn in steps:
+        if key in st["done"]:
+            continue
+        say()
+        say(f"── {text}")
+        fn(st)
+        st["done"].append(key)
+        save_state(st)
+        log(f"完成：{text}")
+    say()
+    ok("這台的設定步驟都完成了")
+
+
+def menu_loop(title, items):
+    """設定完成後的選單：items 是 [(鍵, 說明, 函式)]。"""
+    while True:
+        c = choose(f"{title}：要做什麼？（直接按 Enter 離開）", [(k, t) for k, t, _ in items] + [("q", "離開")])
+        if c == "q":
+            return
+        try:
+            next(f for k, _, f in items if k == c)()
+        except Fail as e:
+            say(f"✗ {e}")
+            log(f"失敗：{e}")
+
+
+def prepare_env():
+    os.umask(0o022)
+    os.environ["LC_ALL"] = "C.UTF-8"
+    if TEST:
+        os.environ["PATH"] = os.path.join(TEST, "bin") + os.pathsep + os.environ.get("PATH", "")
+    elif os.geteuid() == 0:
+        os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def wrap(fn):
+    try:
+        fn()
+        return 0
+    except Stop as e:
+        say()
+        say(f"先停在這裡{'：' + str(e) if str(e) else ''}。進度已儲存，之後再執行一次就從這裡繼續。")
+        log(f"暫停：{e}")
+        return 3
+    except Fail as e:
+        say()
+        say(f"✗ {e}")
+        say(f"修正後再執行一次，會從這一步重新開始。執行過的指令記在 {LOG_FILE}。")
+        log(f"失敗：{e}")
+        return 1
+    except KeyboardInterrupt:
+        say()
+        say("已中斷。進度已儲存，之後再執行一次就從中斷的那一步繼續。")
+        return 130
+# ==== 介面（結束）====
+
+
+# ==== 轉送帳號 tp-relay：gpu-side.py、claude-side.py 共用這一段（兩個檔案的這一段要完全相同）====
+RELAY = os.path.join(KIT, "relay", "setup-relay.sh")
+
+
+def relay_paths():
+    """(sshd 設定檔, tp-relay 的 sshd 設定, 金鑰清單)。測試時用 setup-relay.sh 的 TP_RELAY_ 環境變數。"""
+    env = os.environ if TEST else {}
+    return (env.get("TP_RELAY_SSHD_CONFIG", "/etc/ssh/sshd_config"),
+            env.get("TP_RELAY_CONF", "/etc/ssh/sshd_config.d/00-tp-relay.conf"),
+            os.path.join(env.get("TP_RELAY_KEYDIR", "/etc/ssh/tp-relay"), "authorized_keys"))
+
+
+def relay_user():
+    return os.environ.get("TP_RELAY_USER", "tp-relay") if TEST else "tp-relay"
+
+
+def relay(*args, check=True):
+    if not os.path.exists(RELAY):
+        raise Fail(f"找不到 {RELAY}：請只使用對應角色的完整發佈包")
+    return run(["sh", RELAY, *args], check=check)
+
+
+def relay_current():
+    """setup 寫好的設定：(來源, [目的地...])；還沒 setup 時是 (None, [])。"""
+    text = read_text(relay_paths()[1])
+    if text is None:
+        return None, []
+    frm = re.search(r"^# tp-relay-from: (\S+)$", text, re.M)
+    dst = re.search(r"^\s*PermitOpen (.+)$", text, re.M)
+    return (frm.group(1) if frm else None), (dst.group(1).split() if dst else [])
+
+
+def relay_keys():
+    """已登記的金鑰：[{name, key, dest, from}]（沒有來源限制時 from 是 any）。"""
+    out = []
+    for line in (read_text(relay_paths()[2]) or "").splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[3].startswith("tp:"):
+            m = re.search(r'permitopen="([^"]*)"', parts[0])
+            f = re.search(r'from="([^"]*)"', parts[0])
+            out.append({"name": parts[3][3:], "key": f"{parts[1]} {parts[2]}", "dest": m.group(1) if m else "",
+                        "from": f.group(1) if f else "any"})
+    return out
+
+
+def expand_dest(dest):
+    host, _, ports = dest.rpartition(":")
+    lo, _, hi = ports.partition("-")
+    return [f"{host}:{p}" for p in range(int(lo), int(hi or lo) + 1)]
+
+
+def relay_setup(frm, dests, retarget=None):
+    """建立或更新 tp-relay。已登記的金鑰的來源限制和 frm 不同（來源改了，或上次做到一半中斷）時要重新 add；
+    retarget：下一站改了，已登記的金鑰都改成轉送到這個目的地。"""
+    relay("setup", "--from", frm, *dests)
+    allowed = [d for x in dests for d in expand_dest(x)]
+    redo = [k for k in relay_keys() if (retarget and k["dest"] != retarget) or k["from"] != frm]
+    if redo:
+        say("已登記的同事要重新登記，才會套用新的設定（上面如果有「不一致」的注意事項，指的就是他們）：")
+    for k in redo:
+        dest = retarget or k["dest"]
+        if dest in allowed:
+            relay("add", k["name"], dest, k["key"])
+        else:
+            warn(f"{k['name']} 登記的目的地 {k['dest']} 不在新的設定裡，請重新登記")
+    relay("check")
+
+
+def relay_register(name, key, dest):
+    """登記一把金鑰。同名的已經有別的金鑰或目的地時，先問再取代。回傳登記是否完成。"""
+    keys = relay_keys()
+    for k in keys:
+        if k["key"] == key and k["name"] != name:
+            raise Fail(f"這把公開金鑰已經登記在 {k['name']} 名下：同一把金鑰不能登記兩個名稱，請確認沒有貼錯")
+    cur = next((k for k in keys if k["name"] == name), None)
+    if cur and cur["key"] == key and cur["dest"] == dest:
+        if cur["from"] == relay_current()[0]:
+            ok(f"{name} 已經登記過了（只能轉送到 {dest}）")
+            return True
+        say(f"{name} 登記時的來源限制（{cur['from']}）和目前的設定不同，重新登記：")
+    elif cur and cur["key"] != key:
+        warn(f"{name} 已經登記了另一把金鑰（指紋 {fingerprint(cur['key'])}）。")
+        if not yes(f"換成這把新的（指紋 {fingerprint(key)}）？同一個人換金鑰時才選 y；不同的人請用另一個名稱", False):
+            say("沒有變更。")
+            return False
+    elif cur:
+        warn(f"{name} 目前登記的目的地是 {cur['dest']}。")
+        if not yes(f"改成 {dest}？"):
+            say("沒有變更。")
+            return False
+    relay("add", name, dest, key)
+    return True
+
+
+def relay_remove():
+    keys = relay_keys()
+    if not keys:
+        say("（還沒有登記任何人）")
+        return
+    names = [k["name"] for k in keys]
+    say("已登記：" + "、".join(names))
+    name = ask("要移除誰（直接按 Enter 取消）", "", empty_ok=True,
+               check=lambda v: None if v in names else "沒有這個名稱")
+    if not name or not yes(f"移除 {name}？之後這位同事就不能經過這一站"):
+        return
+    relay("remove", name)
+    say("已經連上的連線不會因此中斷。跳板機的管理員已經在跳板機移除這位同事的話，他的連線已經斷了，不用再中斷。")
+    if yes("立刻中斷已經連上的連線？這會中斷所有經過這一站的連線（跳板機的通道約 10 秒後自動重連，"
+           "其他人下一次執行 tp 時也會自動重連）", False):
+        if TEST:
+            say(f"  （測試模式：不執行 pkill -u {relay_user()}）")
+        else:
+            run(["pkill", "-u", relay_user()], check=False)
+
+
+def sshd_settings():
+    sshd = "/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else "sshd"
+    r = run([sshd, "-T", "-f", relay_paths()[0], "-C", "user=root,host=tp-check,addr=192.0.2.1"],
+            check=False, capture=True, show=False)
+    if r.returncode != 0:
+        raise Fail("sshd -T 失敗：" + (r.stderr or "").strip())
+    out = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.partition(" ")
+        out.setdefault(k, []).append(v)
+    return out
+
+
+def local_ssh_port():
+    return int(sshd_settings().get("port", ["22"])[0])
+
+
+def local_hostkey():
+    """這台 sshd 的主機公開金鑰（有 ed25519 就用 ed25519）。"""
+    keys = []
+    for f in sshd_settings().get("hostkey", []):
+        parts = (read_text(f + ".pub") or "").split()
+        if len(parts) >= 2:
+            try:
+                keys.append(ssh_key(" ".join(parts[:2]), HOSTKEY_TYPES))
+            except ValueError:
+                pass
+    keys.sort(key=lambda k: not k.startswith("ssh-ed25519 "))
+    if not keys:
+        raise Fail("讀不到這台 sshd 的主機金鑰（sshd -T 列出的 hostkey 沒有對應的 .pub 檔）")
+    return keys[0]
+# ==== 轉送帳號（結束）====
+
+
+# ==== 舊版 GPU 偵錯工具（dbg-*）：gpu-side.py、claude-side.py 共用這一段（兩個檔案的這一段要完全相同）====
+# 更早的設定包 setup-gpu-server（01_gpu_server.py、02_jumper.py、03_model_server.py）在 GPU 伺服器上直接跑容器，
+# 經跳板反向連到跑 Claude Code 的伺服器。它的機器名稱和現在不同（gpu_server、jumper、model_server），
+# 哪一台裝過哪一部分不一定，所以每台移除時都檢查全部，只動找到的。
+DBG_UNITS = ("dbg-gpu-uplink.service", "dbg-gpu-sshd.service")
+DBG_FILES = ("/etc/systemd/system/dbg-gpu-uplink.service", "/etc/systemd/system/dbg-gpu-sshd.service",
+             "/etc/sudoers.d/dbg-gpu", "/usr/local/sbin/dbg-container-exec", "/usr/local/libexec/dbg-ssh-command")
+DBG_DIRS = ("/etc/dbg-gpu", "/etc/dbg-uplink", "/var/lib/dbg-uplink", "/var/lib/dbg-run")
+DBG_USERS = ("dbg-uplink", "dbg-run", "dbg-hop", "dbg-relay")
+DBG_KEYS = "/etc/ssh/dbg-keys"
+DBG_ALLOW = "/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf"     # 舊版的說明請管理員自己建立的
+DBG_LABEL = "local.gpu-debug.setup"                             # 舊版建立的容器都有這個標籤
+SSHD_MAIN = "/etc/ssh/sshd_config"
+
+
+def dbg_blocks(text):
+    """sshd_config 裡舊版加的區塊（# BEGIN gpu-debug dbg-hop … # END gpu-debug dbg-hop，dbg-relay 也一樣）。"""
+    return re.findall(r"^# BEGIN gpu-debug (dbg-hop|dbg-relay)$", text or "", re.M)
+
+
+def dbg_strip(text):
+    for who in ("dbg-hop", "dbg-relay"):
+        text = re.sub(rf"^# BEGIN gpu-debug {who}\n(?:.*\n)*?# END gpu-debug {who}(?:\n|\Z)", "", text, flags=re.M)
+    return text
+
+
+def dbg_sudoers_tmp():
+    """舊版寫 /etc/sudoers.d/dbg-gpu 寫到一半中斷時留下的暫存檔（sudo 也會讀它們）。"""
+    try:
+        names = sorted(os.listdir(P("/etc/sudoers.d")))
+    except OSError:
+        return []
+    return [f"/etc/sudoers.d/{n}" for n in names
+            if re.fullmatch(r"tmp\w{6,}", n) and "dbg-container-exec" in (read_text(P(f"/etc/sudoers.d/{n}")) or "")]
+
+
+def dbg_sshd():
+    """拿掉 sshd_config 裡舊版的區塊和 10-gpu-debug-allow.conf；sshd -t 不通過就還原。"""
+    path = P(SSHD_MAIN)
+    old = read_text(path)
+    allow = read_text(P(DBG_ALLOW))
+    new = dbg_strip(old or "")
+    if old is not None and new != old:
+        write_file(SSHD_MAIN, new, os.stat(path).st_mode & 0o7777)
+    if allow is not None:
+        rm_path(DBG_ALLOW)
+    r = run(["sshd", "-t", "-f", path], check=False, capture=True, show=False)
+    if r.returncode != 0:
+        if old is not None and new != old:
+            write_file(SSHD_MAIN, old, os.stat(path).st_mode & 0o7777)
+        if allow is not None:
+            write_file(DBG_ALLOW, allow)
+        raise Fail("拿掉舊版的 sshd 設定後，sshd -t 不通過（已經還原）：" + ((r.stderr or "") + (r.stdout or "")).strip())
+    run(["systemctl", "try-reload-or-restart", "ssh.service"], check=False)
+    if dbg_blocks(new):
+        warn(f"{SSHD_MAIN} 裡還有舊版的區塊（少了 # END gpu-debug … 那一行）：請手動刪掉那個 Match User 區塊")
+
+
+def dbg_found():
+    """這台上舊版 GPU 偵錯工具留下的東西：([(說明, 動作, None)], [不會動的說明])。"""
+    items, notes = [], []
+    units = [u for u in DBG_UNITS if os.path.exists(P(f"/etc/systemd/system/{u}"))]
+    if units:
+        items.append(("舊版的服務 " + "、".join(units) + "（反向通道、容器入口的 sshd）",
+                      lambda: run(["systemctl", "disable", "--now", *units], check=False), None))
+    names = []
+    if shutil.which("docker"):
+        r = run(["docker", "ps", "-a", "--filter", f"label={DBG_LABEL}", "--format", "{{.Names}}"],
+                check=False, capture=True, show=False)
+        names = sorted((r.stdout or "").split()) if r.returncode == 0 else []
+    if names:
+        items.append((f"舊版建立的容器：{'、'.join(names)}（裡面在跑的程式會停掉；掛進去的專案資料夾不會動）",
+                      lambda: run(["docker", "rm", "-f", *names]), None))
+    blocks = dbg_blocks(read_text(P(SSHD_MAIN)))
+    if blocks or os.path.exists(P(DBG_ALLOW)):
+        what = [f"{SSHD_MAIN} 裡的 Match User {b} 區塊" for b in blocks]
+        what += [DBG_ALLOW] if os.path.exists(P(DBG_ALLOW)) else []
+        items.append(("舊版的 sshd 設定：" + "、".join(what) + "（改完先用 sshd -t 檢查，不通過就還原）", dbg_sshd, None))
+    users = [u for u in DBG_USERS if user_exists(u)]
+    keys = [f"{DBG_KEYS}/{u}" for u in ("dbg-hop", "dbg-relay") if os.path.exists(P(f"{DBG_KEYS}/{u}"))]
+    if users or keys:
+        def drop():
+            for u in users:
+                drop_user(u)
+            for k in keys:
+                rm_path(k)
+            rmdir_empty(DBG_KEYS)
+        items.append(("舊版的帳號和金鑰：" + "、".join(users + keys) + "（它們的連線會中斷）", drop, None))
+    files = [f for f in DBG_FILES + DBG_DIRS if os.path.exists(P(f))] + dbg_sudoers_tmp()
+    if files:
+        try:
+            work = json.loads(read_text(P("/etc/dbg-gpu/settings.json")) or "{}").get("work")
+        except (ValueError, AttributeError):
+            work = None
+        if work:
+            notes.append(f"舊版的專案資料夾 {work} 和裡面的 debug/ 不會動（舊帳號刪掉以後，那些檔案的擁有者會顯示成數字）")
+
+        def rm_files():
+            for f in files:
+                rm_path(f)
+            run(["systemctl", "daemon-reload"])
+        items.append(("舊版的檔案：" + "、".join(files), rm_files, None))
+    if os.path.exists(P(SSHD_MAIN + ".before-gpu-debug")):
+        notes.append(f"{SSHD_MAIN}.before-gpu-debug 是舊版第一次修改 sshd_config 前的備份，確認不需要以後可以刪掉")
+    return items, notes
+# ==== 舊版 GPU 偵錯工具（結束）====
+
+
+ROLES_NAME = {"switch": "Switch（雲主機）", "gpu": "GPU 伺服器", "vm": "VM（tp-gpu-vm）", "build": "建置用的電腦"}
+AGAIN = "sudo python3 -I gpu-side.py"
+
+if TEST:      # 測試時，GPU 伺服器的位址改成測試環境的
+    SERVER = os.environ.get("TP_TEST_SERVER", SERVER)
+
+
+# ======================================================================
+# Switch（雲主機）
+# ======================================================================
+
+def server_error(value):
+    if valid_ipv4(value):
+        addr = ipaddress.ip_address(value)
+        if any(addr in ipaddress.ip_network(prefix) for prefix in (
+                "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")):
+            if addr not in ipaddress.ip_network("172.31.250.0/23"):
+                return None
+    return "請用 VPN 上 GPU 伺服器的私網 IPv4 位址，避免與 VM 或容器網段重疊"
+
+
+def configure_server(st):
+    global SERVER
+    value = st.get("vpn_server")
+    if TEST and os.environ.get("TP_TEST_SERVER"):
+        SERVER = os.environ["TP_TEST_SERVER"]
+        return
+    if not value or SET_SERVER:
+        first = ask("GPU 伺服器在 VPN 上的私網 IPv4（各後端角色必須相同）", check=server_error)
+        if ROLE == "gpu" and first not in local_ipv4s():
+            raise Fail("這台 GPU 伺服器尚未配置該位址，請先確認 VPN。")
+        if not yes(f"僅在本機管理狀態保存 {first}，已獨立核對？", False):
+            raise Stop("尚未確認地址，未變更設定")
+        st["vpn_server"] = value = first
+        save_state(st)
+        if SET_SERVER:
+            say("請繼續選單套用位址更新。主機選 4、Switch 選 9，VM 請核對新開通碼。")
+    if server_error(value):
+        raise Fail("本機 VPN 位址不合規，請用 --set-server 重新設定")
+    SERVER = value
+
+
+def switch_role():
+    begin("switch", "Switch 伺服器")
+    st = load_state()
+    configure_server(st)
+    offer_remove_other_kits()
+    if "relay" not in st["done"]:
+        st["tunnel"] = 1        # 這一版從頭設定
+        save_state(st)
+    elif not st.get("tunnel"):
+        # 上一版登記的是同事自己的金鑰（Claude Code 伺服器直接登入這台）。這一版只登記跳板機的通道金鑰
+        keys = relay_keys()
+        say("這一版改成：由跳板機上的通道服務登入這台 Switch（用跳板機為每位同事產生的通道金鑰），"
+            "同事自己的金鑰不再登記在這台；Switch 碼也多了 GPU 伺服器和容器埠的範圍，要產生新的 Switch 碼交給跳板機的管理員。")
+        if keys:
+            say("這台目前登記的是上一版的金鑰（同事自己的）：" + "、".join(k["name"] for k in keys))
+            if not yes("全部移除？（之後每位同事會重新開通：GPU 伺服器的管理員送來他的開通碼時，在這裡選「登記同事」重新登記）"):
+                raise Stop("選擇先不移除")
+            for k in keys:
+                relay("remove", k["name"])
+        st["done"] = [k for k in st["done"] if k != "code"]
+        st["tunnel"] = 1
+        save_state(st)
+    now = sorted({d.rpartition(":")[0] for d in relay_current()[1]})
+    to = "、".join(now) if "relay" in st["done"] and now else SERVER    # 做過的話寫實際轉送到的位址
+    run_steps(st, [
+        ("relay", f"貼上跳板碼，建立轉送帳號 tp-relay：只接受跳板機，只能轉到 {to} 的 {PORT_FIRST}–{PORT_LAST} 埠",
+         sw_relay),
+        ("code", "產生 Switch 碼，交給跳板機的管理員", sw_code),
+    ])
+    mismatch = sw_server_mismatch()
+    if mismatch:
+        warn(mismatch + "。")
+    menu_loop("Switch", [
+        ("1", "登記同事（貼上 VM 產生的開通碼）", lambda: sw_grant()),
+        ("2", "移除同事", relay_remove),
+        ("3", "列出已登記的同事", lambda: relay("list", check=False)),
+        ("4", "檢查設定", lambda: relay("check", check=False)),
+        ("5", "送出測試連線給 GPU 伺服器（GPU 伺服器找 SWITCH_IP 時用）", sw_probe),
+        ("6", "再印一次 Switch 碼", lambda: sw_show(st)),
+        ("7", "跳板機的出口 IP 改了（貼上新的跳板碼）", lambda: sw_relay(st, again=True)),
+        ("8", "這台 Switch 的位址或 SSH 埠改了（重新產生 Switch 碼）", lambda: sw_code(st)),
+        ("9", "GPU 伺服器的位址改了（先用 --set-server 更新本機設定）", lambda: sw_server(st)),
+    ])
+
+
+def sw_server_mismatch():
+    """轉送帳號轉送到的位址和本機設定的 VPN 位址 不同時（例如尚未套用更新），回傳說明。"""
+    _, dests = relay_current()
+    olds = sorted({d.rpartition(":")[0] for d in dests})
+    if not olds or olds == [SERVER]:
+        return None
+    return (f"這台的轉送帳號轉送到 {'、'.join(olds)}，本機設定的 VPN 位址卻是 {SERVER}。換了新版的設定包以後，"
+            "請用 --set-server 改回這台用的值；GPU 伺服器真的換了位址，才在用 --set-server 確認後選 9")
+
+
+def sw_relay(st, again=False):
+    mismatch = sw_server_mismatch()
+    if mismatch:
+        raise Fail(mismatch)
+    data = code_read("JUMP", "貼上跳板碼（還沒拿到就直接按 Enter，先離開）：")
+    if not data:
+        if again:
+            return
+        raise Stop("等跳板機的管理員給的跳板碼")
+    dest = f"{SERVER}:{PORT_FIRST}-{PORT_LAST}"
+    say(f"接下來用 setup-relay.sh 建立轉送帳號 tp-relay：只能從 {data['from']} 登入，只能轉送到 {dest}。")
+    say("它只改 tp-relay 這個帳號的 sshd 設定；套用前會比對 root 和其他帳號的有效設定，有任何不同就還原。")
+    if not yes("執行？"):
+        if again:
+            return
+        raise Stop("選擇先不執行")
+    relay_setup(data["from"], [dest])
+    st["from"] = data["from"]
+    save_state(st)
+    if again and st.get("public"):
+        say(f"記得把雲端防火牆的 SSH（{st['port']}/tcp）改成只開放給 {data['from']}。")
+
+
+def sw_code(st):
+    mismatch = sw_server_mismatch()
+    if mismatch:
+        raise Fail(mismatch)
+    public = ask("跳板機連到這台 Switch 用的位址（IPv4 或經核實的主機名稱）", st.get("public"), check=check_host)
+    if public == SERVER:
+        raise Fail("Switch 入口不能與 GPU 宿主機的位址相同。")
+    st["public"] = public
+    if is_private(st["public"]):
+        warn(f"{st['public']} 是私有位址。跳板機要連得到這個位址；一般雲主機要填公開 IP。")
+    st["port"] = int(ask("這台 Switch 的 SSH 埠", st.get("port") or local_ssh_port(), check=check_port))
+    save_state(st)
+    sw_show(st)
+    say(f"還要做：雲端防火牆（安全群組）的 SSH（{st['port']}/tcp）只開放給跳板機的出口 IP（{st['from']}），"
+        "以及你們管理 Switch 用的位址。")
+    say("GPU 伺服器設定到「找出 SWITCH_IP」時，回到這台執行 gpu-side.py，選「送出測試連線」。")
+
+
+def sw_show(st):
+    mismatch = sw_server_mismatch()
+    if mismatch:
+        raise Fail(mismatch)
+    key = local_hostkey()       # 每次重讀：重灌、還原快照或重新產生主機金鑰後，Switch 碼要帶新的
+    if key != st.get("hostkey"):
+        if st.get("hostkey"):
+            warn("這台 Switch 的主機金鑰和上次產生 Switch 碼時不同（重灌、還原快照或重新產生過主機金鑰）。"
+                 "下面的 Switch 碼已經換成目前的金鑰：交給跳板機的管理員重新貼上。在那之前，跳板機的通道會因為"
+                 "主機金鑰不符而拒絕連線（不會自動接受新的金鑰）。同事那邊不用做什麼。")
+        st["hostkey"] = key
+        save_state(st)
+    code_show("SWITCH", {"switch": st["public"], "port": st["port"], "hostkey": st["hostkey"], "server": SERVER,
+                         "first": PORT_FIRST, "last": PORT_LAST}, "跳板機的管理員")
+    say("跳板機的管理員會在跳板機上執行 claude-side.py，貼上 Switch 碼。Switch 碼裡有這台 Switch 的位址，只交給跳板機的管理員，"
+        "請用公司核准的方式傳送。")
+
+
+def sw_server(st):
+    """GPU 伺服器的位址改了：轉送的範圍和已登記的同事都改到 SERVER（來源限制、每個人的容器埠不變），再產生 Switch 碼。"""
+    frm, dests = relay_current()
+    dest = f"{SERVER}:{PORT_FIRST}-{PORT_LAST}"
+    moved = [k for k in relay_keys() if k["dest"].rpartition(":")[0] != SERVER]
+    if dests == expand_dest(dest) and not moved:
+        ok(f"這台已經是轉送到 {SERVER}，不用改。GPU 伺服器換了位址的話，先用 --set-server "
+           "改成新的位址，再選一次。")
+        return
+    old = "、".join(sorted({d.rpartition(":")[0] for d in dests}))
+    say(f"接下來把轉送帳號 tp-relay 能轉送的位址從 {old} 改成 {SERVER}"
+        f"（埠一樣是 {PORT_FIRST}–{PORT_LAST}，一樣只接受跳板機 {frm}），")
+    say(f"已登記的同事改成轉送到 {SERVER} 的同一個容器埠：{'、'.join(k['name'] for k in moved) or '（沒有）'}。")
+    if not yes("執行？"):
+        return
+    relay("setup", "--from", frm, dest)
+    if moved:
+        say("改登記的同事（上面如果有「不一致」的注意事項，指的就是他們）：")
+    for k in moved:
+        relay("add", k["name"], f"{SERVER}:{k['dest'].rpartition(':')[2]}", k["key"])
+    relay("check")
+    sw_show(st)
+    say("請跳板機的管理員在跳板機選「Switch 碼換了」，貼上上面的 Switch 碼。只是換了位址（VM 和容器沒有重建）的話，同事那邊不用做什麼。")
+
+
+def sw_grant():
+    """登記開通碼裡的通道金鑰：跳板機為這位同事產生的金鑰，只能轉送到他的容器（GPU 伺服器 IP:容器埠）。"""
+    data = code_read("GRANT", "貼上開通碼（直接按 Enter 回到選單）：")
+    if not data:
+        return
+    dest = f"{data['server']}:{data['port']}"
+    if dest not in relay_current()[1]:
+        hosts = "、".join(sorted({d.rpartition(":")[0] for d in relay_current()[1]})) or SERVER
+        raise Fail(f"開通碼的目的地 {dest} 不在這台 Switch 能轉送的範圍（{hosts} 的 {PORT_FIRST}–{PORT_LAST} 埠）。"
+                   "請確認 VM 和 Switch 上的 gpu-side.py 是同一版，設定的 VPN 位址 也相同")
+    say(f"登記 {data['name']} 的通道金鑰（指紋 {fingerprint(data['tunnel'])}）：只能從跳板機登入，只能轉送到 {dest}。")
+    if relay_register(data["name"], data["tunnel"], dest):
+        code_show("GRANT", data, "跳板機的管理員")
+        say("把上面的開通碼交給跳板機的管理員：對方在跳板機上選「開通同事」貼上，跳板會核對通道真的連到"
+            f"{data['name']} 的容器，再產生連線碼給 {data['name']}。")
+
+
+def sw_probe():
+    say(f"連 {SERVER} 的 {PORT_FIRST} 埠三次。連不上沒關係，只是讓 GPU 伺服器看到從這台送出的封包。")
+    for i in range(3):
+        try:
+            with socket.create_connection((SERVER, PORT_FIRST), timeout=5):
+                r = "連上了"
+        except ConnectionRefusedError:
+            r = "被拒絕（GPU 伺服器收到了，但那個埠還沒有服務）"
+        except socket.timeout:
+            r = "逾時"
+        except OSError as e:
+            r = e.strerror or str(e)
+        say(f"  第 {i + 1} 次：{r}")
+        if i < 2:
+            time.sleep(2)
+
+
+# ======================================================================
+# GPU 伺服器
+# ======================================================================
+VM_NAME = "tp-gpu-vm"
+VM_IP = "172.31.251.2"
+HOST_VM_IP = "172.31.251.1"
+VIRSH = ["virsh", "-c", "qemu:///system"]
+IMAGES = "/var/lib/libvirt/images"
+DISK = f"{IMAGES}/tp-gpu-vm.qcow2"
+SEED = f"{IMAGES}/tp-gpu-vm-seed.iso"
+IMAGE_URL = "https://cloud-images.ubuntu.com/noble/current/"
+IMAGE_FILE = "noble-server-cloudimg-amd64.img"
+GRUB_DROPIN = "/etc/default/grub.d/90-tp-vfio.cfg"
+MODPROBE_CONF = "/etc/modprobe.d/tp-vfio.conf"
+INITRAMFS_MODULES = "/etc/initramfs-tools/modules"
+APT_SITES = "archive.ubuntu.com:80 security.ubuntu.com:80 download.docker.com:443 nvidia.github.io:443"
+HOST_PKGS = ["qemu-system-x86", "libvirt-daemon-system", "virtinst", "ovmf", "cloud-image-utils",
+             "ubuntu-cloudimage-keyring", "nftables", "tcpdump", "qemu-utils", "libvirt-clients",
+             "pciutils", "curl", "gpgv", "openssh-client"]
+HOST_FILES = ["vm-firewall.sh", "tp-vm-check.py", "tp-gpu-vm", "tp-vm-network.xml",
+              "cloud-init/user-data.yaml", "cloud-init/network-config.yaml", "cloud-init/meta-data.yaml",
+              "systemd/tp-vm-guard.service", "systemd/tp-vm-guard.timer",
+              "systemd/tp-vm-proxy@.service", "systemd/tp-vm-proxy@.socket"]
+ADMIN_KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
+RESERVE_CONF = "/etc/default/tp-vm-reserve"           # 保留給 VM 的 GPU、CPU、大分頁（hook 和 tp-vm-guard 照它檢查）
+HUGEPAGES_CONF = "/etc/sysctl.d/90-tp-hugepages.conf"  # 開機時保留大分頁
+HUGE_DIR = "/sys/kernel/mm/hugepages/hugepages-2048kB"
+SLICES = ("system.slice", "user.slice", "init.scope")  # GPU 伺服器自己的程式都在這三個底下；VM 在 machine.slice
+HOST_MIN_CPUS = 2                                      # GPU 伺服器自己至少留幾個 CPU
+# 這個腳本寫的設定檔開頭的說明。換了新版的設定包時，「套用新版的設定包」只把說明換成這裡的，設定本身不動
+GRUB_NOTE = ("# tp-gpu（gpu-side.py 寫入）：開啟 IOMMU，開機時把要直通給 VM 的 GPU 交給 vfio-pci。\n"
+             "# 要恢復原狀：刪掉這個檔案，執行 sudo update-grub，再重新開機。\n")
+MODPROBE_NOTE = "# tp-gpu（gpu-side.py 寫入）：vfio-pci 比顯示和音效的驅動先載入\n"
+RESERVE_NOTE = (f"# tp-gpu（gpu-side.py 寫入）：保留給 {VM_NAME} 的 GPU、CPU、記憶體（2 MB 大分頁的數目）。\n"
+                "# 要改請執行 sudo python3 -I gpu-side.py，選「VM 的 CPU 和記憶體」\n")
+
+
+def hugepages_note(mem):
+    return f"# tp-gpu（gpu-side.py 寫入）：開機時保留給 {VM_NAME} 的記憶體（{mem} GB）\n"
+
+
+def gpu_role():
+    begin("gpu", "GPU 伺服器")
+    st = load_state()
+    configure_server(st)
+    offer_remove_other_kits()
+    run_steps(st, [
+        ("check", "確認這台是 GPU 伺服器", gpu_check),
+        ("packages", "安裝套件：QEMU、libvirt、OVMF、cloud-image-utils、nftables、tcpdump", gpu_packages),
+        ("vfio", "GPU 直通：開啟 IOMMU，開機時把 4090 交給 vfio-pci", gpu_vfio),
+        ("vfio_ok", "重新開機，確認 4090 已經由 vfio-pci 接管", gpu_vfio_ok),
+        ("network", "建立 VM 專用的隔離網路 tp-vm", gpu_network),
+        ("switch_ip", "找出 SWITCH_IP（GPU 伺服器看到的 Switch 來源 IP）", gpu_switch_ip),
+        ("guard", "防火牆、libvirt hook、每分鐘的檢查、轉送埠", gpu_guard),
+        ("reserve", "保留給 VM 的 GPU、CPU、記憶體（GPU 伺服器其他的程式和其他 VM 都不能用）", gpu_reserve),
+        ("image", "下載 Ubuntu 24.04 雲端映像，驗證後做成 VM 的磁碟", gpu_image),
+        ("vm", f"建立並啟動 VM {VM_NAME}", gpu_vm),
+        ("handoff", "等 VM 開機，印出進 VM 繼續設定的指令", gpu_handoff),
+    ])
+    mismatch = gpu_server_mismatch()
+    if mismatch:
+        warn(mismatch + "。")
+    elif any(gpu_kit_plan(st)):
+        say("這台裝的檔案和這份設定包不同：要換成這一版的話選 6。")
+    menu_loop("GPU 伺服器", [
+        ("1", "檢查（防火牆、VM 的設定、轉送埠）", gpu_status),
+        ("2", "再印一次進 VM 的指令", lambda: gpu_vm_hint(st, again=True)),
+        ("3", "重新找 SWITCH_IP（Switch 的來源 IP 改了）", lambda: gpu_switch_ip(st, again=True)),
+        ("4", "這台的位址改了（先用 --set-server 更新本機設定）", lambda: gpu_server(st)),
+        ("5", "VM 的 CPU 和記憶體（保留給 VM、其他程式不能用的部分）", lambda: gpu_reserve(st, again=True)),
+        ("6", "套用新版的設定包（換了這個資料夾的檔案以後）", lambda: gpu_kit(st)),
+    ])
+
+
+def gpu_check(st):
+    ips = local_ipv4s()
+    if SERVER not in ips:
+        raise Fail(f"這台沒有 {SERVER} 這個位址（目前有 {'、'.join(ips) or '沒有'}）。如果 GPU 伺服器的 IP 不是 {SERVER}，"
+                   "請把各後端的 VPN 位址用 --set-server 改成正確的值")
+    if not re.search(r"^flags\s*:.*\b(vmx|svm)\b", read_text(P("/proc/cpuinfo")) or "", re.M):
+        raise Fail("CPU 的虛擬化功能沒有開：請在 BIOS 開啟 Intel VT-x（AMD 是 SVM），再執行一次")
+    missing = [f for f in HOST_FILES if not os.path.exists(os.path.join(KIT, "host", f))]
+    if missing:
+        raise Fail(f"設定包不完整，少了 host/{'、host/'.join(missing)}。請核對並重新取得本版 GPU 角色包。")
+    osr = os_release()
+    if osr.get("VERSION_ID") != "22.04":
+        warn(f"這份設定是照 Ubuntu 22.04 寫的，這台是 {osr.get('PRETTY_NAME', '不明')}")
+    ok(f"{osr.get('PRETTY_NAME', 'Linux')}，有 {SERVER}，CPU 支援虛擬化")
+
+
+def gpu_packages(st):
+    missing = [p for p in HOST_PKGS if not pkg_installed(p)]
+    if not missing:
+        ok("需要的套件都已安裝")
+        return
+    say("要安裝：" + " ".join(missing))
+    if not yes("執行 apt-get install？"):
+        raise Stop("選擇先不安裝")
+    st["pkgs"] = sorted(set(st.get("pkgs", [])) | set(missing))     # 移除時列出來（不自動移除）
+    save_state(st)
+    apt_install(missing)
+
+
+def pci_devices():
+    base = P("/sys/bus/pci/devices")
+    out = {}
+    for a in sorted(os.listdir(base)):
+        vals = [(read_text(os.path.join(base, a, f)) or "").strip() for f in ("vendor", "device", "class")]
+        if all(vals):
+            out[a] = dict(zip(("vendor", "device", "class"), vals))
+    return out
+
+
+def find_gpus(devs):
+    """NVIDIA 的顯示卡：每張卡是同一個插槽上的所有功能（顯示、音效…）。"""
+    slots = {}
+    for a, d in devs.items():
+        if d["vendor"] == "0x10de":
+            slots.setdefault(a.rsplit(".", 1)[0], []).append(a)
+    return [sorted(fs) for _, fs in sorted(slots.items())
+            if any(devs[f]["class"].startswith(("0x0300", "0x0302")) for f in fs)]
+
+
+def describe(addr):
+    r = run(["lspci", "-nn", "-s", addr], check=False, capture=True, show=False)
+    return (r.stdout or "").strip() or addr
+
+
+def driver_of(addr):
+    link = P(f"/sys/bus/pci/devices/{addr}/driver")
+    return os.path.basename(os.readlink(link)) if os.path.islink(link) else None
+
+
+def pci_id(d):
+    return f"{d['vendor'][2:]}:{d['device'][2:]}"
+
+
+def nvidia_users():
+    """開著 /dev/nvidia* 的程式：[(PID, 名稱)]。"""
+    proc, out = P("/proc"), []
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            fds = os.listdir(f"{proc}/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"{proc}/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("/dev/nvidia"):
+                out.append((int(pid), (read_text(f"{proc}/{pid}/comm") or "?").strip()))
+                break
+    return sorted(out)
+
+
+def gpu_vfio(st):
+    devs = pci_devices()
+    gpus = find_gpus(devs)
+    if not gpus:
+        raise Fail("找不到 NVIDIA 的顯示卡（/sys/bus/pci/devices 裡沒有 vendor 0x10de 的顯示裝置）")
+    funcs = gpus[0]
+    if len(gpus) > 1:
+        c = choose("有不只一張 NVIDIA 顯示卡，要直通哪一張？", [(str(i + 1), describe(g[0])) for i, g in enumerate(gpus)])
+        if c == "q":
+            raise Stop("沒有選要直通的顯示卡")
+        funcs = gpus[int(c) - 1]
+    ids = sorted({pci_id(devs[a]) for a in funcs})
+    say("要直通給 VM 的裝置（同一張卡的所有功能）：")
+    for a in funcs:
+        say("  " + describe(a))
+    st["gpu"] = {"addrs": funcs, "ids": ids}
+    save_state(st)
+    same = [a for a, d in devs.items() if a not in funcs and pci_id(d) in ids]
+    if same:
+        warn(f"這些裝置的 ID 一樣，開機時也會被 vfio-pci 接管：{'、'.join(same)}")
+    if all(driver_of(a) == "vfio-pci" for a in funcs):
+        ok("這些裝置已經由 vfio-pci 接管，不用修改")
+        return
+    if any((read_text(P(f"/sys/bus/pci/devices/{a}/boot_vga")) or "").strip() == "1" for a in funcs):
+        warn("這張卡是開機時的顯示卡（boot_vga=1）：主機的開機畫面會佔住它的一段記憶體，交給 VM 之後，"
+             "VM 可能用不了它（主機的 dmesg 會出現 vfio-pci … BAR … can't reserve）。"
+             "最好在 BIOS 把開機顯示改成主機板內建的顯示或 BMC；做不到時，請看 README-IT.md 的「4090 是開機顯示卡」")
+    now = {a: driver_of(a) for a in funcs}
+    say("目前的驅動：" + "、".join(f"{a} {d or '沒有'}" for a, d in now.items()))
+    if any(d not in (None, "vfio-pci") for d in now.values()):
+        say("重新開機之後，這張卡就只給 VM 用：GPU 伺服器自己（包括上面的程式和其他 VM）都不能再用它。")
+        users = nvidia_users()
+        if users:
+            warn("現在有程式開著 NVIDIA 的裝置檔（/dev/nvidia*）：" + "、".join(f"{n}（PID {p}）" for p, n in users)
+                 + "。請先確認重新開機後它們不再需要這張卡")
+        if not yes("確定要把這張卡只給 VM 用嗎？", False):
+            raise Stop("選擇先不直通這張卡")
+    intel = "GenuineIntel" in (read_text(P("/proc/cpuinfo")) or "")
+    params = (["intel_iommu=on"] if intel else []) + ["iommu=pt", "vfio-pci.ids=" + ",".join(ids)]
+    st["vfio_params"] = params
+    save_state(st)
+    say("BIOS 要先設定好（腳本改不了 BIOS）：")
+    say("  - Intel VT-x 和 VT-d（AMD 是 SVM 和 IOMMU）：開啟")
+    say("  - Above 4G Decoding：開啟；Resizable BAR：關閉")
+    say("  - 開機時的顯示盡量用主機板內建的顯示或 BMC，不要用這張卡")
+    if not yes("BIOS 都設定好了嗎？"):
+        raise Stop("先設定 BIOS")
+    say("接下來會：")
+    say(f"  - 寫入 {GRUB_DROPIN}：開機參數加上 {' '.join(params)}")
+    say(f"  - 寫入 {MODPROBE_CONF}：讓 vfio-pci 比顯示和音效的驅動先載入")
+    say(f"  - 在 {INITRAMFS_MODULES} 加上 vfio、vfio_iommu_type1、vfio_pci")
+    say("  - 執行 update-grub、update-initramfs -u -k all")
+    if not yes("執行？"):
+        raise Stop("選擇先不執行")
+    write_file(GRUB_DROPIN, GRUB_NOTE + f'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT {" ".join(params)}"\n')
+    write_file(MODPROBE_CONF, MODPROBE_NOTE
+               + "softdep nvidia pre: vfio-pci\nsoftdep nouveau pre: vfio-pci\nsoftdep snd_hda_intel pre: vfio-pci\n")
+    mods = read_text(P(INITRAMFS_MODULES)) or ""
+    add = [m for m in ("vfio", "vfio_iommu_type1", "vfio_pci") if not re.search(rf"^{m}\s*$", mods, re.M)]
+    if add:
+        sep = "" if not mods or mods.endswith("\n") else "\n"
+        write_file(INITRAMFS_MODULES, mods + sep + "".join(m + "\n" for m in add), backup=True)
+    run(["update-grub"])
+    cfg = read_text(P("/boot/grub/grub.cfg"))
+    if cfg is not None and not all(p in cfg for p in params):
+        raise Fail(f"update-grub 之後，/boot/grub/grub.cfg 裡沒有 {' '.join(params)}。"
+                   f"可能有其他設定蓋掉了 GRUB_CMDLINE_LINUX_DEFAULT，請檢查 /etc/default/grub 和 /etc/default/grub.d/")
+    run(["update-initramfs", "-u", "-k", "all"])
+    st["vfio_boot"] = boot_id()
+    save_state(st)
+
+
+def gpu_vfio_ok(st):
+    addrs = st["gpu"]["addrs"]
+    drivers = {a: driver_of(a) for a in addrs}
+    if not all(d == "vfio-pci" for d in drivers.values()):
+        if st.get("vfio_boot") and st["vfio_boot"] == boot_id():
+            say("設定已經寫好，要重新開機才會生效。")
+            reboot_now(AGAIN)
+        cmdline = (read_text(P("/proc/cmdline")) or "").split()
+        missing = [p for p in st.get("vfio_params", []) if p not in cmdline]
+        if missing:
+            raise Fail(f"開機參數沒有生效（少了 {' '.join(missing)}）：請看 {GRUB_DROPIN} 和 update-grub 的輸出，"
+                       "再重新開機")
+        groups = P("/sys/kernel/iommu_groups")
+        if not os.path.isdir(groups) or not os.listdir(groups):
+            raise Fail("IOMMU 沒有啟用：請確認 BIOS 的 VT-d（AMD 是 IOMMU）已經開啟")
+        now = "、".join(f"{a} 是 {d or '沒有驅動'}" for a, d in drivers.items())
+        raise Fail(f"顯示卡沒有交給 vfio-pci（{now}）。請看 lspci -nnk -d 10de: 和 sudo dmesg | grep -i vfio")
+    devs = pci_devices()
+    others = set()
+    for a in addrs:
+        grp = os.path.realpath(P(f"/sys/bus/pci/devices/{a}/iommu_group"))
+        for m in os.listdir(os.path.join(grp, "devices")):
+            if m not in addrs and not devs.get(m, {}).get("class", "").startswith("0x0604"):
+                others.add(m)
+    if others:
+        raise Fail("顯示卡所在的 IOMMU 群組還有其他裝置，它們會一起被 VM 控制："
+                   + "；".join(describe(m) for m in sorted(others))
+                   + "。請把顯示卡換到別的插槽（不要用 ACS override 強制拆開群組）")
+    ok("顯示卡由 vfio-pci 接管，它的 IOMMU 群組裡沒有其他裝置")
+
+
+def net_info(name):
+    r = run([*VIRSH, "net-info", name], check=False, capture=True, show=False)
+    if r.returncode != 0:
+        return None
+    return {k: v for k, v in re.findall(r"^(\w+):\s+(\S+)", r.stdout, re.M)}
+
+
+def domains():
+    r = run([*VIRSH, "list", "--all", "--name"], check=False, capture=True, show=False)
+    return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+
+
+def domains_using_net(net):
+    """接到 libvirt 網路 net 的 VM（看現在的設定，也看下次開機的設定）。"""
+    users = []
+    for dom in domains():
+        xml = "".join(run([*VIRSH, "dumpxml", *opt, dom], check=False, capture=True, show=False).stdout or ""
+                      for opt in ([], ["--inactive"]))
+        if re.search(r"<source\s[^>]*\bnetwork=(['\"])" + re.escape(net) + r"\1", xml):
+            users.append(dom)
+    return users
+
+
+def gpu_network(st):
+    d = net_info("default")
+    if d and (d.get("Active") == "yes" or d.get("Autostart") == "yes"):
+        users = [x for x in domains_using_net("default") if x != VM_NAME]
+        if users:
+            warn(f"libvirt 預設的 NAT 網路 default 有別的 VM 在用（{'、'.join(users)}），不停用它。"
+                 f"{VM_NAME} 不會接到它：VM 每次啟動前的檢查和每分鐘的檢查，都只允許 {VM_NAME} 接 tp-vm 網路")
+        else:
+            say("停用 libvirt 預設的 NAT 網路 default（沒有 VM 接到它），免得之後有 VM 不小心接上去。"
+                "要恢復：sudo virsh net-autostart default && sudo virsh net-start default")
+            if d.get("Active") == "yes":
+                run([*VIRSH, "net-destroy", "default"])
+            if d.get("Autostart") == "yes":
+                run([*VIRSH, "net-autostart", "--disable", "default"])
+            st["default_net_off"] = True        # 移除時改回來
+            save_state(st)
+    if net_info("tp-vm") is None:
+        run([*VIRSH, "net-define", os.path.join(KIT, "host", "tp-vm-network.xml")])
+    t = net_info("tp-vm") or {}
+    if t.get("Autostart") != "yes":
+        run([*VIRSH, "net-autostart", "tp-vm"])
+    if t.get("Active") != "yes":
+        run([*VIRSH, "net-start", "tp-vm"])
+    xml = run([*VIRSH, "net-dumpxml", "tp-vm"], capture=True, show=False).stdout
+    run(["python3", "-I", os.path.join(KIT, "host", "tp-vm-check.py"), "check", "-"], input=xml)
+    addr = run(["ip", "-4", "-o", "addr", "show", "dev", "tpvm0"], check=False, capture=True, show=False).stdout
+    if f"{HOST_VM_IP}/30" not in (addr or ""):
+        raise Fail(f"tpvm0 沒有 {HOST_VM_IP}/30：請看 sudo virsh net-dumpxml tp-vm")
+    ok(f"隔離網路 tp-vm：tpvm0 是 {HOST_VM_IP}/30，不轉送、不做 NAT、沒有 DHCP 和 DNS")
+
+
+def check_switch_ip(v):
+    try:
+        net = ipaddress.IPv4Network(v)
+    except ValueError:
+        net = None
+    if net is None or str(net.network_address) != v.split("/")[0] or net.prefixlen < 24 or "/0" in v:
+        return "要是一個 IPv4 位址，或 /24 到 /32 的網段（寫網路位址）"
+    return None
+
+
+def gpu_switch_ip(st, again=False):
+    mismatch = gpu_server_mismatch()
+    if mismatch:
+        raise Fail(mismatch)
+    say("要找出 GPU 伺服器看到的 Switch 來源 IP。VPN 可能會轉換位址，所以實際看一次。")
+    c = choose("怎麼找？", [
+        ("1", f"現在偵測：這裡等 3 分鐘，請同時在 Switch 上執行 gpu-side.py，選「送出測試連線」"),
+        ("2", "已經知道，直接輸入")])
+    if c == "q":
+        if again:
+            return
+        raise Stop("還沒找 SWITCH_IP")
+    ip = None
+    if c == "1":
+        say(f"等從 Switch 連到 {SERVER} 的 {PORT_FIRST} 埠的封包…")
+        flt = f"tcp[tcpflags] & tcp-syn != 0 and dst host {SERVER} and dst port {PORT_FIRST}"
+        try:
+            r = run(["tcpdump", "-ni", "any", "-c", "1", "-l", flt], check=False, capture=True, timeout=180)
+            m = re.search(r"\bIP (\d+\.\d+\.\d+\.\d+)\.\d+ > ", r.stdout or "")
+        except Fail:
+            m = None
+        if not m:
+            raise Fail(f"3 分鐘內沒有收到封包：請確認 Switch 經 VPN 連得到 {SERVER}，中間的防火牆也開了 "
+                       f"{PORT_FIRST}–{PORT_LAST}/tcp")
+        say(f"收到從 {m.group(1)} 送來的連線。")
+        if yes(f"SWITCH_IP 就用 {m.group(1)}？"):
+            ip = m.group(1)
+    if ip is None:
+        ip = ask("SWITCH_IP", st.get("switch_ip"), check=check_switch_ip)
+    old_ip = st.get("switch_ip")
+    st["switch_ip"] = ip
+    save_state(st)
+    say("如果這是 VPN 的共用位址（其他 VPN 使用者連進來也是這個位址），請看 README-IT.md「來源 IP 檢查的限制」。")
+    if again and "guard" in st["done"]:
+        gpu_firewall(st)
+        ufw_allow(st, old_from=old_ip)
+
+
+def gpu_firewall(st):
+    # 設定檔寫入後，每分鐘的 tp-vm-guard 也會套用它，所以這裡直接套用，不再另外詢問
+    write_file("/etc/default/tp-vm-firewall", f"SWITCH_IP={st['switch_ip']}\nPORTS={PORT_FIRST}-{PORT_LAST}\n")
+    run(["sh", P("/srv/tp-vm/vm-firewall.sh"), "apply"])
+    run(["sh", P("/srv/tp-vm/vm-firewall.sh"), "status"])
+
+
+def ufw_allow(st, old_from=None, old_to=None):
+    """ufw 有啟用時，放行 Switch 連到轉送埠。換了位址時（old_from：舊的 SWITCH_IP，old_to：這台舊的位址），
+    也刪掉舊位址的那一條。"""
+    r = run(["ufw", "status"], check=False, capture=True, show=False) if shutil.which("ufw") else None
+    if r and re.search(r"^Status: active", r.stdout or "", re.M):
+        say("這台有啟用 ufw，放行 Switch 連到轉送埠：")
+        run(["ufw", "allow", "proto", "tcp", "from", st["switch_ip"], "to", SERVER, "port",
+             f"{PORT_FIRST}:{PORT_LAST}"])
+        if (old_from or old_to) and (old_from or st["switch_ip"], old_to or SERVER) != (st["switch_ip"], SERVER):
+            run(["ufw", "delete", "allow", "proto", "tcp", "from", old_from or st["switch_ip"], "to", old_to or SERVER,
+                 "port", f"{PORT_FIRST}:{PORT_LAST}"], check=False)
+
+
+def ports_in_use():
+    """PORT_FIRST–PORT_LAST 裡有別的程式在等連線的位址（tp-vm-proxy 自己的不算）：[說明]。"""
+    r = run(["ss", "-Hltnp"], check=False, capture=True, show=False)
+    u = run(["systemctl", "list-units", "--type=socket", "--state=listening", "--no-legend", "tp-vm-proxy@*"],
+            check=False, capture=True, show=False)
+    ours = {f"{SERVER}:{p}" for p in re.findall(r"tp-vm-proxy@(\d+)\.socket", u.stdout or "")}
+    busy = []
+    for line in (r.stdout or "").splitlines():
+        f = line.split()
+        if len(f) < 4:
+            continue
+        port = f[3].rsplit(":", 1)[-1]
+        if port.isdigit() and PORT_FIRST <= int(port) <= PORT_LAST and f[3] not in ours:
+            busy.append(f[3] + (f"（{' '.join(f[5:])}）" if len(f) > 5 else ""))
+    return busy
+
+
+def set_shell_vars(path, values):
+    """在 KEY=VALUE 格式的設定檔裡設定幾個值（有就改，沒有就加在最後）。"""
+    lines = (read_text(P(path)) or "").splitlines()
+    for k, v in values.items():
+        idx = [i for i, line in enumerate(lines) if re.match(rf"\s*{k}=", line)]
+        if idx:
+            lines[idx[-1]] = f"{k}={v}"
+        else:
+            lines.append(f"{k}={v}")
+    write_file(path, "\n".join(lines) + "\n", backup=True)
+
+
+def gpu_guard(st):
+    busy = ports_in_use()
+    if busy:
+        raise Fail(f"{PORT_FIRST}–{PORT_LAST} 埠要留給同事的容器（轉送埠；防火牆也會讓這些埠只接受 Switch 連進來），"
+                   "但已經有別的程式在用：\n    " + "\n    ".join(busy) + "\n  請先停掉這些程式或改用別的埠，再執行一次")
+    others = [x for x in domains() if x != VM_NAME]
+    say("接下來會：")
+    say("  - 把 vm-firewall.sh、tp-vm-check.py 放到 /srv/tp-vm（只有 root 能修改）")
+    say(f"  - 寫入 /etc/default/tp-vm-firewall（SWITCH_IP={st['switch_ip']}），套用 GPU 伺服器的防火牆")
+    say("  - 安裝 libvirt hook：VM 每次啟動前先套用防火牆、檢查設定")
+    say("  - 啟用 tp-vm-guard.timer：每分鐘檢查一次，有問題就關掉 VM")
+    say(f"  - 啟用轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}.socket（之後新增同事就不用再動這台）")
+    say("  - 關機時先正常關閉 VM（/etc/default/libvirt-guests 的 ON_SHUTDOWN=shutdown；直通 GPU 的 VM 不能暫停保存）")
+    if others:
+        warn(f"libvirt-guests 的設定是整台共用的：這台其他的 VM（{'、'.join(others)}）關機時也會改成正常關閉，"
+             "不再是暫停保存")
+    if not yes("執行？"):
+        raise Stop("選擇先不執行")
+    mkdir("/srv/tp-vm")
+    for f in ("vm-firewall.sh", "tp-vm-check.py"):
+        install_file(os.path.join(KIT, "host", f), f"/srv/tp-vm/{f}")
+    gpu_firewall(st)
+    mkdir("/etc/libvirt/hooks")
+    mkdir("/etc/libvirt/hooks/qemu.d")
+    if install_file(os.path.join(KIT, "host", "tp-gpu-vm"), "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755):
+        run(["systemctl", "restart", "libvirtd"])       # 第一次放 hook 後要重新啟動，libvirt 才會用它
+    for u in ("tp-vm-guard.service", "tp-vm-guard.timer", "tp-vm-proxy@.service", "tp-vm-proxy@.socket"):
+        install_file(os.path.join(KIT, "host", "systemd", u), f"/etc/systemd/system/{u}",
+                     replace=[("@TP_VPN_ADDR@", SERVER)])
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "tp-vm-guard.timer"])
+    run(["systemctl", "enable", "--now", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]],
+        show=False)
+    say(f"  $ systemctl enable --now tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    ufw_allow(st)
+    set_shell_vars("/etc/default/libvirt-guests", {"ON_SHUTDOWN": "shutdown", "SHUTDOWN_TIMEOUT": "120"})
+
+
+# ---------- 保留給 VM 的 GPU、CPU、記憶體 ----------
+
+def cpu_list(text):
+    """「0-3,8」→ {0, 1, 2, 3, 8}。格式不對時丟出 ValueError。"""
+    out = set()
+    for part in (text or "").strip().split(","):
+        part = part.strip()
+        if part:
+            a, _, b = part.partition("-")
+            out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def cpu_str(cpus):
+    """{0, 1, 2, 3, 8} → 「0-3,8」。"""
+    cpus, parts, i = sorted(cpus), [], 0
+    while i < len(cpus):
+        j = i
+        while j + 1 < len(cpus) and cpus[j + 1] == cpus[j] + 1:
+            j += 1
+        parts.append(str(cpus[i]) if i == j else f"{cpus[i]}-{cpus[j]}")
+        i = j + 1
+    return ",".join(parts)
+
+
+def cpu_cores():
+    """這台的實體核心：[(種類, [CPU 編號])]。種類是 P（效能核心）、E（節能核心），不分大小核的 CPU 是空字串。
+    同一顆核心的超執行緒（例如 CPU 0 和 1）要一起分給 VM 或一起留給 GPU 伺服器，不然兩邊會互相搶。"""
+    base = "/sys/devices/system/cpu"
+    try:
+        online = cpu_list(read_text(P(f"{base}/online")))
+    except ValueError:
+        online = set()
+    online = online or set(range(cpu_count()))
+    kind = {}
+    for k, path in (("P", "/sys/devices/cpu_core/cpus"), ("E", "/sys/devices/cpu_atom/cpus")):
+        try:
+            kind.update((c, k) for c in cpu_list(read_text(P(path))))
+        except ValueError:
+            pass
+    cores, seen = [], set()
+    for c in sorted(online):
+        if c in seen:
+            continue
+        sib = set()
+        for name in ("core_cpus_list", "thread_siblings_list"):
+            t = read_text(P(f"{base}/cpu{c}/topology/{name}"))
+            if t:
+                try:
+                    sib = cpu_list(t) & online
+                except ValueError:
+                    pass
+                break
+        sib |= {c}
+        seen |= sib
+        cores.append((kind.get(c, ""), sorted(sib)))
+    return cores
+
+
+def split_cpus(n, cores):
+    """n 個 CPU 給 VM：一次分一整顆核心，先分效能核心；同一種的從編號大的開始分（GPU 伺服器盡量留住 CPU 0）。
+    剛好湊到 n 個、而且 GPU 伺服器還留 HOST_MIN_CPUS 個以上時，回傳 (VM 的, GPU 伺服器的)；否則回傳 None。"""
+    vm, left = set(), n
+    for _, cpus in sorted(cores, key=lambda c: (c[0] == "E", -c[1][0])):
+        if len(cpus) <= left:
+            vm |= set(cpus)
+            left -= len(cpus)
+    host = {c for _, cpus in cores for c in cpus} - vm
+    return (vm, host) if n > 0 and not left and len(host) >= HOST_MIN_CPUS else None
+
+
+def describe_cpus(cpus, cores):
+    parts = []
+    for k, what in (("P", "效能核心"), ("E", "節能核心"), ("", "核心")):
+        mine = [c for kk, c in cores if kk == k and set(c) <= cpus]
+        if mine:
+            threads = sum(map(len, mine))
+            parts.append(f"{len(mine)} 個{what}" + (f"（{threads} 個執行緒）" if threads != len(mine) else ""))
+    return f"CPU {cpu_str(cpus)}，共 {len(cpus)} 個：" + "、".join(parts)
+
+
+def vm_xml(inactive=True, name=VM_NAME):
+    r = run([*VIRSH, "dumpxml", *(["--inactive"] if inactive else []), name], check=False, capture=True, show=False)
+    return r.stdout if r.returncode == 0 else None
+
+
+def dom_running(name=VM_NAME):
+    r = run([*VIRSH, "domstate", name], check=False, capture=True, show=False)
+    return r.returncode == 0 and (r.stdout or "").strip() not in ("shut off", "crashed")
+
+
+def xml_sizes(text):
+    """VM 設定裡的 vCPU 數和記憶體（GB，virsh dumpxml 一律用 KiB）。讀不到的是 None。"""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None, None
+    v, m = (root.findtext("vcpu") or "").strip(), root.find("memory")
+    mem = (m.text or "").strip() if m is not None and m.get("unit", "KiB") == "KiB" else ""
+    return (int(v) if v.isdigit() else None), (int(mem) // 2 ** 20 if mem.isdigit() else None)
+
+
+def reserved_live(text, n, vm_cpus, mem):
+    """執行中的 VM 是否已經用上保留的設定（vCPU 只跑在 vm_cpus、記憶體用大分頁）。"""
+    root = ET.fromstring(text)
+    v = root.find("vcpu")
+    try:
+        pinned = v is not None and cpu_list(v.get("cpuset", "")) == vm_cpus
+    except ValueError:
+        pinned = False
+    return (pinned and (v.text or "").strip() == str(n) and v.get("placement", "static") == "static"
+            and root.find("cputune/vcpupin") is None and root.find("cputune/emulatorpin") is None
+            and root.find("cputune/iothreadpin") is None and root.find("memoryBacking/hugepages") is not None
+            and xml_sizes(text)[1] == mem)
+
+
+def reserve_xml(text, n, vm_cpus, mem):
+    """VM 的設定改成：n 個 vCPU 只跑在 vm_cpus（模擬器、I/O 執行緒也跟著），mem GB 記憶體用 2 MB 大分頁。"""
+    ET.register_namespace("libosinfo", "http://libosinfo.org/xmlns/libvirt/domain/1.0")
+    root = ET.fromstring(text)
+    for tag in ("memory", "currentMemory"):
+        e = root.find(tag)
+        if e is None:
+            e = ET.SubElement(root, tag)
+        e.attrib.clear()
+        e.set("unit", "KiB")
+        e.text = str(mem * 2 ** 20)
+    v = root.find("vcpu")
+    if v is None:
+        v = ET.SubElement(root, "vcpu")
+    v.attrib.clear()
+    v.set("placement", "static")
+    v.set("cpuset", cpu_str(vm_cpus))
+    v.text = str(n)
+    for e in root.findall("vcpus"):                 # 個別 vCPU 的開關：數目改了就對不上
+        root.remove(e)
+    ct = root.find("cputune")
+    if ct is not None:
+        for tag in ("vcpupin", "emulatorpin", "iothreadpin"):
+            for e in ct.findall(tag):
+                ct.remove(e)
+        if not len(ct) and not ct.attrib:
+            root.remove(ct)
+    cpu = root.find("cpu")
+    if cpu is not None:
+        if cpu.find("numa") is not None:
+            raise Fail(f"{VM_NAME} 的 <cpu> 裡有 <numa>（自訂的 NUMA 節點），沒辦法自動改："
+                       f"請先用 sudo virsh edit {VM_NAME} 拿掉，再執行一次")
+        topo = cpu.find("topology")
+        if topo is not None:
+            product = 1
+            for k in ("sockets", "dies", "clusters", "cores", "threads"):
+                product *= int(topo.get(k, "1"))
+            if product != n:
+                clusters = "clusters" in topo.attrib
+                topo.attrib.clear()
+                for k, val in (("sockets", 1), ("dies", 1), ("clusters", 1), ("cores", n), ("threads", 1)):
+                    if k != "clusters" or clusters:
+                        topo.set(k, str(val))
+    mb = root.find("memoryBacking")
+    if mb is None:
+        mb = ET.SubElement(root, "memoryBacking")
+    for e in mb.findall("hugepages"):
+        mb.remove(e)
+    ET.SubElement(mb, "hugepages")
+    return ET.tostring(root, encoding="unicode")
+
+
+def huge_pages_now():
+    return int((read_text(P(f"{HUGE_DIR}/nr_hugepages")) or "0").strip() or 0)
+
+
+def alloc_pool(pages):
+    """現在就配置 pages 個 2 MB 大分頁；不夠時整理一次記憶體再試。回傳是否配足。"""
+    for again in (False, True):
+        if again:
+            run(["sysctl", "-w", "vm.compact_memory=1"], check=False)
+        run(["sysctl", "-w", f"vm.nr_hugepages={pages}"])
+        got = huge_pages_now()
+        if got >= pages:
+            ok(f"大分頁配置好了：{got} 個（{got // 512} GB）")
+            return True
+    warn(f"大分頁只配到 {got} 個（要 {pages} 個）：記憶體不夠或太零碎")
+    return False
+
+
+def confine_host(host_cpus):
+    """GPU 伺服器上的程式（system.slice、user.slice、init.scope）只能用 host_cpus；重新開機後也有效。"""
+    host = cpu_str(host_cpus)
+    bad = []
+    for s in SLICES:
+        run(["systemctl", "set-property", s, f"AllowedCPUs={host}"])
+        try:
+            eff = cpu_list(read_text(P(f"/sys/fs/cgroup/{s}/cpuset.cpus.effective")))
+        except ValueError:
+            eff = set()
+        if not eff or not eff <= host_cpus:
+            bad.append(f"{s}（目前 {cpu_str(eff) or '沒有限制'}）")
+    if bad:
+        raise Fail(f"沒有限制成功：{'、'.join(bad)}。請看 systemctl show -p AllowedCPUs {SLICES[0]}，"
+                   "和 /sys/fs/cgroup/cgroup.subtree_control 裡有沒有 cpuset")
+    ok(f"GPU 伺服器上的程式只能用 CPU {host}")
+
+
+def pin_other_live(name, host):
+    """執行中的其他 VM：馬上把它的 vCPU、模擬器、I/O 執行緒改到 host（設定檔另外用 virt-xml 改）。"""
+    root = ET.fromstring(vm_xml(inactive=False, name=name) or "<domain/>")
+    n = int((root.findtext("vcpu") or "1").strip() or 1)
+    for i in range(n):
+        run([*VIRSH, "vcpupin", name, str(i), host, "--live"], check=False, show=False)
+    run([*VIRSH, "emulatorpin", name, host, "--live"], check=False, show=False)
+    for io in root.findall("iothreadids/iothread"):
+        run([*VIRSH, "iothreadpin", name, io.get("id", "1"), host, "--live"], check=False, show=False)
+    say(f"  $ virsh vcpupin {name} 0..{n - 1} {host} --live；virsh emulatorpin {name} {host} --live")
+
+
+def other_vm_problems():
+    """其他 VM 裡會用到保留資源的：{名稱: 檢查程式的說明}。"""
+    bad = {}
+    for d in domains():
+        if d == VM_NAME:
+            continue
+        r = run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "other", "-"], input=vm_xml(name=d) or "",
+                check=False, capture=True, show=False)
+        if r.returncode:
+            bad[d] = [x.replace("tp-vm-check: ", "", 1) for x in (r.stderr or "").splitlines()
+                      if x.startswith("tp-vm-check: ✗")]
+    return bad
+
+
+def fix_other_vms(st, host_cpus):
+    bad = other_vm_problems()
+    if not bad:
+        return
+    host = cpu_str(host_cpus)
+    warn("這台其他的 VM 會用到保留給 tp-gpu-vm 的資源，下次啟動時 libvirt hook 會擋下它們：")
+    for d, msgs in bad.items():
+        say(f"  {d}：")
+        for m in msgs:
+            say(f"    {m}")
+    say(f"可以把它們的 CPU 限制在 {host}：sudo virt-xml <名稱> --edit --vcpus cpuset={host}（改設定檔），"
+        "執行中的也用 virsh vcpupin、emulatorpin 馬上改。大分頁、直通的裝置要用 sudo virsh edit <名稱> 自己拿掉。")
+    if yes(f"把 {'、'.join(bad)} 的 CPU 限制在 {host}？"):
+        orig = st.setdefault("other_vms", {})       # 原來的 cpuset（沒有是空字串）：移除時改回去
+        for d in bad:
+            if d not in orig:
+                v = ET.fromstring(vm_xml(name=d) or "<domain/>").find("vcpu")
+                orig[d] = v.get("cpuset", "") if v is not None else ""
+        save_state(st)
+        for d in bad:
+            run(["virt-xml", d, "--edit", "--vcpus", f"cpuset={host}"], check=False)
+            if dom_running(d):
+                pin_other_live(d, host)
+        left = other_vm_problems()
+        for d, msgs in left.items():
+            warn(f"{d} 還有要自己處理的：" + "；".join(m.lstrip("✗ ") for m in msgs))
+        if not left:
+            ok("其他 VM 都不會用到保留的資源了")
+
+
+def restart_vm(pages):
+    """關掉 VM（正常關機，最多等 3 分鐘），配置大分頁，再開機。"""
+    run([*VIRSH, "shutdown", VM_NAME])
+    say(f"等 {VM_NAME} 關機（最多 3 分鐘）…")
+    deadline = time.time() + (3 if TEST else 180)
+    while dom_running():
+        if time.time() > deadline:
+            raise Fail(f"{VM_NAME} 3 分鐘內沒有關機。可以再等一下；或強制關機（像拔電源，容器裡沒存的資料會不見）："
+                       f"sudo virsh destroy {VM_NAME}，再選一次「VM 的 CPU 和記憶體」")
+        time.sleep(0.2 if TEST else 5)
+    if not alloc_pool(pages):
+        warn("VM 啟動時 libvirt hook 會再試一次；還是不夠時 VM 不會啟動，要重新開機 GPU 伺服器"
+             "（開機時就會保留好，VM 也會自動啟動）")
+    run([*VIRSH, "start", VM_NAME])
+    ok(f"{VM_NAME} 已經用保留的 CPU 和記憶體重新啟動")
+
+
+def gpu_reserve(st, again=False):
+    meminfo = read_text(P("/proc/meminfo")) or ""
+    if not re.search(r"^Hugepagesize:\s+2048 kB$", meminfo, re.M):
+        raise Fail("這台的大分頁大小（/proc/meminfo 的 Hugepagesize）不是 2048 kB，這個設定包沒辦法替 VM 保留記憶體")
+    if not {"cpuset", "hugetlb"} <= set((read_text(P("/sys/fs/cgroup/cgroup.controllers")) or "").split()):
+        raise Fail("這台沒有 cgroup v2 的 cpuset、hugetlb 控制器（/sys/fs/cgroup/cgroup.controllers），"
+                   "沒辦法限制 GPU 伺服器上其他的程式（Ubuntu 22.04 預設都有）")
+    cores = cpu_cores()
+    cpus = sum(len(c) for _, c in cores)
+    total = meminfo_gib()
+    exists = vm_exists()
+    xml = vm_xml() if exists else None
+    cur_n, cur_mem = xml_sizes(xml) if xml else (None, None)
+    addrs = st["gpu"]["addrs"]
+    say(f"保留給 {VM_NAME} 的 GPU、CPU、記憶體，GPU 伺服器上其他的程式和其他 VM 都不能用：")
+    say(f"  GPU：{'、'.join(addrs)}（已經由 vfio-pci 接管）")
+    say("  CPU：一次分一整顆核心給 VM（同一顆核心的 2 個執行緒不拆開），GPU 伺服器自己用剩下的")
+    say("  記憶體：開機時就保留成 2 MB 的大分頁（hugepages），只有 VM 用得到；VM 關著時也一樣保留")
+    mem = int(ask(f"VM 的記憶體（GB；這台共有 {total} GB，建議至少留 16 GB 給 GPU 伺服器自己）",
+                  max(4, min(cur_mem or st.get("mem_gb") or min(64, total - 16), total - 2)),
+                  check=lambda v: None if v.isdigit() and 4 <= int(v) <= max(4, total - 2)
+                  else f"要是 4 到 {max(4, total - 2)} 之間的整數"))
+    if total - mem < 16:
+        warn(f"只留 {total - mem} GB 給 GPU 伺服器自己用：記憶體不夠時，系統會強制結束 GPU 伺服器上的程式"
+             "（VM 的記憶體是保留的，不會被拿走）")
+    top = cpus - HOST_MIN_CPUS
+    valid = [k for k in range(1, top + 1) if split_cpus(k, cores)]
+    if not valid:
+        raise Fail(f"這台只有 {cpus} 個 CPU，分給 VM 之後 GPU 伺服器自己留不到 {HOST_MIN_CPUS} 個")
+
+    def near(k):
+        return sorted(sorted(valid, key=lambda x: (abs(x - k), x))[:2])
+
+    def check_n(v):
+        if not v.isdigit() or not 1 <= int(v) <= top:
+            return f"要是 1 到 {top} 之間的整數（GPU 伺服器自己至少要留 {HOST_MIN_CPUS} 個）"
+        if int(v) not in valid:
+            return (f"{v} 個沒辦法剛好分成整顆核心（同一顆核心的 2 個執行緒要一起分給 VM 或一起留給 GPU 伺服器），"
+                    f"可以選 {' 或 '.join(map(str, near(int(v))))}")
+        return None
+    n = cur_n or st.get("vcpus") or max(1, min(16, cpus - 2))
+    n = int(ask(f"VM 的 CPU 數（這台共有 {cpus} 個）", n if n in valid else near(n)[-1], check=check_n))
+    vm_cpus, host_cpus = split_cpus(n, cores)
+    pages = mem * 512
+    running = exists and dom_running()
+    live = vm_xml(inactive=False) if running else None
+    live_huge = bool(live) and "<hugepages" in live
+    say()
+    say(f"VM（{VM_NAME}）：")
+    say(f"  GPU    {'、'.join(addrs)}")
+    say(f"  CPU    {describe_cpus(vm_cpus, cores)}")
+    say(f"  記憶體 {mem} GB（{pages} 個 2 MB 大分頁）")
+    say("GPU 伺服器自己（和這台其他的 VM）：")
+    say(f"  CPU    {describe_cpus(host_cpus, cores)}")
+    say(f"  記憶體 約 {total - mem} GB")
+    say("接下來會：")
+    say(f"  - 寫入 {RESERVE_CONF}（libvirt hook 和每分鐘的 tp-vm-guard 照它檢查）、"
+        f"{HUGEPAGES_CONF}（開機時保留大分頁）；更新 /srv/tp-vm 的檢查程式")
+    if exists:
+        say(f"  - 改 {VM_NAME} 的設定（virsh define）：{n} 個 vCPU 只跑在 CPU {cpu_str(vm_cpus)}、記憶體用大分頁"
+            + ("。VM 正在執行，要重新啟動後才生效" if running else ""))
+    say(f"  - GPU 伺服器上的程式只能用 CPU {cpu_str(host_cpus)}："
+        f"systemctl set-property {'、'.join(SLICES)} AllowedCPUs={cpu_str(host_cpus)}（重新開機後也有效）")
+    say("  - GPU 伺服器上的程式不能用大分頁（cgroup 的 hugetlb 上限設成 0），其他 VM 也不能用")
+    if not running or live_huge:
+        say(f"  - 現在就配置 {pages} 個大分頁")
+    else:
+        say("  - VM 正在用一般的記憶體：等它重新啟動時才配置大分頁（不然要多佔一份記憶體）")
+    if not yes("執行？"):
+        if again:
+            return
+        raise Stop("選擇先不執行")
+    st.update(mem_gb=mem, vcpus=n, vm_cpus=cpu_str(vm_cpus), host_cpus=cpu_str(host_cpus))
+    save_state(st)
+    mkdir("/srv/tp-vm")
+    for f in ("vm-firewall.sh", "tp-vm-check.py"):
+        install_file(os.path.join(KIT, "host", f), f"/srv/tp-vm/{f}")
+    install_file(os.path.join(KIT, "host", "tp-gpu-vm"), "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755)
+    if exists:
+        with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-8") as f:
+            f.write(reserve_xml(xml, n, vm_cpus, mem))
+            f.flush()
+            run([*VIRSH, "define", f.name])
+    write_file(RESERVE_CONF, RESERVE_NOTE
+               + f"GPU={','.join(addrs)}\nVM_CPUS={cpu_str(vm_cpus)}\nHOST_CPUS={cpu_str(host_cpus)}\nHUGEPAGES={pages}\n")
+    write_file(HUGEPAGES_CONF, hugepages_note(mem) + f"vm.nr_hugepages = {pages}\n")
+    if exists:
+        run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "check", "-"], input=vm_xml())
+    confine_host(host_cpus)
+    run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "guard"])    # 也會把大分頁的上限（hugetlb）設成 0
+    fix_other_vms(st, host_cpus)
+    if (not running or live_huge) and not alloc_pool(pages):
+        if running:
+            warn("VM 下次啟動時 libvirt hook 會再試；不夠時要重新開機 GPU 伺服器")
+        else:
+            say(f"重新開機後，開機時就會保留好 {pages} 個大分頁（{HUGEPAGES_CONF}），其他的設定都已經做好了。")
+            reboot_now(AGAIN)
+    if running and not reserved_live(vm_xml(inactive=False), n, vm_cpus, mem):
+        warn(f"{VM_NAME} 正在用舊的設定執行：要關機再開機才會用上保留的 CPU 和記憶體。在那之前，"
+             "tp-vm-guard 每分鐘會在記錄裡提醒（journalctl -u tp-vm-guard）")
+        say("重新啟動 VM 時，同事在容器裡跑的程式都會中斷。可以先進 VM 執行 gpu-side.py，"
+            "選「列出同事和容器」看誰有程式在跑，通知他們。")
+        if yes(f"現在就重新啟動 {VM_NAME}？", False):
+            restart_vm(pages)
+
+
+def vm_exists():
+    return run([*VIRSH, "domstate", VM_NAME], check=False, capture=True, show=False).returncode == 0
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(url, dst):
+    tmp = P(dst) + ".part"
+    if shutil.which("wget"):
+        run(["wget", "-q", "-O", tmp, url])
+    else:
+        run(["curl", "-fsSL", "-o", tmp, url])
+    os.replace(tmp, P(dst))
+
+
+def gpu_image(st):
+    if vm_exists() or os.path.exists(P(DISK)):
+        ok(f"已經有 VM 的磁碟 {DISK}")
+        return
+    size = int(ask("VM 的磁碟大小（GB；磁碟檔會隨使用量長大，最多到這個大小）", st.get("disk_gb", 500),
+                   check=lambda v: None if v.isdigit() and 50 <= int(v) <= 100000 else "要是 50 以上的整數"))
+    st["disk_gb"] = size
+    save_state(st)
+    free = shutil.disk_usage(P(IMAGES)).free // 2 ** 30
+    if free < size:
+        warn(f"{IMAGES} 所在的分割區目前只剩 {free} GB，VM 用到 {free} GB 以上時會寫不進去")
+        if not yes("仍然用這個大小？", False):
+            raise Stop("先處理磁碟空間")
+    say(f"從 {IMAGE_URL} 下載 {IMAGE_FILE}、SHA256SUMS、SHA256SUMS.gpg 到 {IMAGES}，驗證 Ubuntu 的簽章和雜湊值。")
+    if not yes("下載？"):
+        raise Stop("選擇先不下載")
+    for name in ("SHA256SUMS", "SHA256SUMS.gpg", IMAGE_FILE):
+        download(IMAGE_URL + name, f"{IMAGES}/{name}")
+    run(["gpgv", "--keyring", P("/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"),
+         P(f"{IMAGES}/SHA256SUMS.gpg"), P(f"{IMAGES}/SHA256SUMS")])
+    sums = read_text(P(f"{IMAGES}/SHA256SUMS")) or ""
+    m = re.search(rf"^([0-9a-f]{{64}}) \*?{re.escape(IMAGE_FILE)}$", sums, re.M)
+    if not m:
+        raise Fail(f"SHA256SUMS 裡沒有 {IMAGE_FILE}")
+    if sha256_file(P(f"{IMAGES}/{IMAGE_FILE}")) != m.group(1):
+        raise Fail(f"{IMAGE_FILE} 的雜湊值不對：下載可能不完整或被改過，請刪掉它再執行一次")
+    ok("Ubuntu 的簽章和映像的雜湊值都正確")
+    run(["qemu-img", "convert", "-O", "qcow2", P(f"{IMAGES}/{IMAGE_FILE}"), P(DISK) + ".tp-new"])
+    run(["qemu-img", "resize", P(DISK) + ".tp-new", f"{size}G"])
+    os.replace(P(DISK) + ".tp-new", P(DISK))
+
+
+def meminfo_gib():
+    m = re.search(r"^MemTotal:\s+(\d+) kB", read_text(P("/proc/meminfo")) or "", re.M)
+    return int(m.group(1)) // 2 ** 20 if m else 0
+
+
+def cpu_count():
+    return len(re.findall(r"^processor\s*:", read_text(P("/proc/cpuinfo")) or "", re.M)) or os.cpu_count() or 1
+
+
+def check_admin_key(v):
+    try:
+        ssh_key(v, ADMIN_KEY_TYPES)
+    except ValueError as e:
+        return str(e)
+    return None
+
+
+def create_vm(st):
+    if not st.get("vm_cpus"):
+        raise Fail("還沒有決定保留給 VM 的 CPU 和記憶體：請先做「保留給 VM 的 GPU、CPU、記憶體」這一步")
+    st["admin_key"] = ssh_key(ask("你登入 VM 用的 SSH 公開金鑰（管理用，整行貼上，例如 ssh-ed25519 AAAA... admin@pc）",
+                                  st.get("admin_key"), check=check_admin_key), ADMIN_KEY_TYPES)
+    save_state(st)
+    mem, vcpus = st["mem_gb"], st["vcpus"]
+    ci = os.path.join(KIT, "host", "cloud-init")
+    placeholder = '"ssh-ed25519 AAAA_REPLACE_WITH_IT_ADMIN_PUBLIC_KEY it-admin"'
+    user_data = read_text(os.path.join(ci, "user-data.yaml")) or ""
+    if placeholder not in user_data:
+        raise Fail(f"{ci}/user-data.yaml 裡找不到要換成你的公開金鑰的那一行：請用設定包原本的檔案")
+    cmd = ["virt-install", "--name", VM_NAME, "--memory", mem * 1024, "--vcpus", f"{vcpus},cpuset={st['vm_cpus']}",
+           "--memorybacking", "hugepages=on", "--cpu", "host-passthrough", "--machine", "q35", "--boot", "uefi", "--os-variant", "ubuntu20.04", "--import",
+           "--disk", f"path={P(DISK)},format=qcow2,bus=virtio,discard=unmap", "--disk", f"path={P(SEED)},device=cdrom",
+           "--network", "network=tp-vm,model=virtio"]
+    for a in st["gpu"]["addrs"]:
+        cmd += ["--hostdev", "pci_" + re.sub(r"[:.]", "_", a)]
+    cmd += ["--memballoon", "none", "--graphics", "none", "--console", "pty,target_type=serial", "--noautoconsole"]
+    say("接下來做 cloud-init 的 seed ISO（只建立管理用的帳號 tpadmin，只能用上面的金鑰登入），再建立並啟動 VM：")
+    say("  " + " ".join(shlex.quote(str(c)) for c in cmd))
+    if not yes("執行？"):
+        raise Stop("選擇先不建立 VM")
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "user-data.yaml"), "w", encoding="utf-8") as f:
+            f.write(user_data.replace(placeholder, json.dumps(st["admin_key"] + " it-admin")))
+        run(["cloud-localds", f"--network-config={os.path.join(ci, 'network-config.yaml')}", P(SEED),
+             os.path.join(tmp, "user-data.yaml"), os.path.join(ci, "meta-data.yaml")])
+    run(cmd)
+
+
+def check_install_vm(st, inactive):
+    # If virt-install or validation was interrupted, a definition can exist without a running VM.
+    # Verify the intended disk, NIC and PCI functions before offering to start an existing VM.
+    xml = vm_xml(inactive=inactive)
+    if not xml:
+        raise Fail("無法讀取 VM 定義。請先檢查 libvirt 和 VM 狀態。")
+    try:
+        root = ET.fromstring(xml)
+        disks = [el.get("file") for el in root.findall("./devices/disk[@device='disk']/source")]
+        networks = [el.get("network") for el in root.findall("./devices/interface/source")]
+        addrs = ["%04x:%02x:%02x.%x" % tuple(int(a.get(k, "0"), 0)
+                 for k in ("domain", "bus", "slot", "function"))
+                 for a in root.findall("./devices/hostdev[@type='pci']/source/address")]
+    except (ET.ParseError, ValueError):
+        raise Fail("無法核對 VM 設定。請先核對 libvirt 的 XML。") from None
+    if (not st.get("admin_key") or root.findtext("name") != VM_NAME or len(disks) != 1 or not disks[0]
+            or os.path.realpath(disks[0]) != os.path.realpath(P(DISK)) or networks != ["tp-vm"]
+            or not addrs or sorted(addrs) != sorted(st.get("gpu", {}).get("addrs", []))):
+        raise Fail("同名 VM 的磁碟、網路、GPU 或安裝紀錄與預期不符。請由管理員核對，未變更自動啟動。")
+    run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "check", "-"], input=xml)
+
+
+def install_vm_state():
+    return run([*VIRSH, "domstate", VM_NAME], capture=True, show=False).stdout.strip()
+
+
+def ensure_install_vm(st):
+    check_install_vm(st, inactive=True)
+    state = install_vm_state()
+    if state == "shut off":
+        if not yes(f"{VM_NAME} 已建立但尚未運行。確認這是本次安裝的 VM 並啟動它？", False):
+            raise Stop("本次未啟動 VM。確認後重新執行 GPU 宿主機安裝命令。")
+        run([*VIRSH, "start", VM_NAME])
+        state = install_vm_state()
+    if state != "running":
+        raise Fail(f"{VM_NAME} 狀態為 {state or '未知'}，請先檢查 VM，尚未交接。")
+    check_install_vm(st, inactive=False)
+    run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "guard"])
+    run([*VIRSH, "autostart", VM_NAME])
+
+
+def gpu_vm(st):
+    if not vm_exists():
+        create_vm(st)
+    ensure_install_vm(st)
+
+
+def vm_ssh_cmd():
+    return (f"ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='{APT_SITES}' tpadmin@{VM_IP}")
+
+
+def gpu_handoff(st):
+    # A shutdown may also happen between the saved VM step and the SSH handoff.
+    if install_vm_state() != "running":
+        ensure_install_vm(st)
+    else:
+        check_install_vm(st, inactive=False)
+    say(f"等 {VM_NAME} 開機（第一次開機 cloud-init 大約要一兩分鐘，最多等 5 分鐘）…")
+    deadline = time.time() + (5 if TEST else 300)
+    keys = []
+    while not keys and time.time() < deadline:
+        keys = keyscan(VM_IP, 22, "ssh-ed25519")
+        if not keys:
+            time.sleep(1 if TEST else 10)
+    if not keys:
+        raise Fail(f"5 分鐘內連不到 VM 的 SSH：請看 sudo virsh console {VM_NAME}，"
+                   f"或 /var/log/libvirt/qemu/{VM_NAME}.log")
+    st["vm_hostkey"] = keys[0]
+    save_state(st)
+    ok(f"VM 開機了。它的 SSH 主機金鑰指紋是 {fingerprint(keys[0])}，第一次登入時請核對")
+    gpu_vm_hint(st)
+
+
+def gpu_vm_hint(st, again=False):
+    if again:
+        mismatch = gpu_server_mismatch()
+        if mismatch:
+            raise Fail(mismatch)    # 印出的指令會把這份設定包連同錯的 SERVER 複製進 VM
+    say("接下來在 VM 裡執行 gpu-side.py。請用你自己的帳號（不要加 sudo），在這台 GPU 伺服器上執行：")
+    say("  若 VM 已有 tp-gpu-kit，先由管理員保留原版後移至獨立位置，不要混用兩份。")
+    say(f"  ssh tpadmin@{VM_IP} 'test ! -e tp-gpu-kit' && scp -r {shlex.quote(KIT)} tpadmin@{VM_IP}:tp-gpu-kit")
+    say("  請先把建置機產生的 tp-gpu-base.tar.gz 傳到這台 GPU 宿主機上目前帳號的家目錄，再執行：")
+    say(f'  scp "$HOME/tp-gpu-base.tar.gz" tpadmin@{VM_IP}:')
+    say(f"  {vm_ssh_cmd()} sudo python3 -I tp-gpu-kit/gpu-side.py vm")
+    say("說明：")
+    say("  - -R 1080 是 VM 的維護連線：VM 只能經由這條連線連到安裝套件的四個網站，連線一關就又連不出去了。")
+    say(f"  - 你的私鑰不在這台時，可以在自己的電腦執行同樣的指令，加上 -J <你在這台的帳號>@{SERVER}。")
+    say("    這時 VM 是經由你的電腦連到那四個網站。")
+    if st.get("vm_hostkey"):
+        say(f"  - VM 的主機金鑰指紋：{fingerprint(st['vm_hostkey'])}")
+
+
+def gpu_status():
+    run(["sh", P("/srv/tp-vm/vm-firewall.sh"), "status"], check=False)
+    run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "guard"], check=False)
+    conf = read_text(P(RESERVE_CONF))
+    if conf:
+        v = dict(re.findall(r"^(\w+)=(.*)$", conf, re.M))
+        pages = int(v.get("HUGEPAGES") or 0)
+        say(f"保留給 {VM_NAME}：GPU {v.get('GPU', '')}；CPU {v.get('VM_CPUS', '')}（GPU 伺服器自己用 {v.get('HOST_CPUS', '')}）；"
+            f"記憶體 {pages // 512} GB（2 MB 大分頁：要 {pages} 個，目前配置了 {huge_pages_now()} 個）")
+    else:
+        warn(f"還沒有保留給 {VM_NAME} 的 CPU 和記憶體：選「VM 的 CPU 和記憶體」設定")
+    run([*VIRSH, "list", "--all"], check=False)
+    r = run(["systemctl", "list-units", "--type=socket", "--state=listening", "--no-legend", "tp-vm-proxy@*"],
+            check=False, capture=True, show=False)
+    n = len([x for x in (r.stdout or "").splitlines() if x.strip()])
+    want = PORT_LAST - PORT_FIRST + 1
+    (ok if n == want else warn)(f"轉送埠：{n} 個在等連線（應該是 {want} 個）")
+    busy = ports_in_use()
+    if busy:
+        warn(f"{PORT_FIRST}–{PORT_LAST} 埠有別的程式在等連線（防火牆只讓 Switch 連進這些埠）：" + "、".join(busy))
+
+
+GPU_UNITS = ("tp-vm-guard.service", "tp-vm-guard.timer", "tp-vm-proxy@.service", "tp-vm-proxy@.socket")
+
+
+def gpu_kit_files():
+    """這台從設定包裝的檔案：[(設定包裡的檔案, 裝在哪裡, 權限, 內容要換的字串)]。"""
+    files = [(f"host/{f}", f"/srv/tp-vm/{f}", 0o644, ()) for f in ("vm-firewall.sh", "tp-vm-check.py")]
+    files.append(("host/tp-gpu-vm", "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755, ()))
+    files += [(f"host/systemd/{u}", f"/etc/systemd/system/{u}", 0o644, [("@TP_VPN_ADDR@", SERVER)]) for u in GPU_UNITS]
+    return files
+
+
+def kit_text(rel, replace=()):
+    text = read_text(os.path.join(KIT, rel)) or ""
+    for a, b in replace:
+        text = text.replace(a, b)
+    return text
+
+
+def renote(text, note):
+    """這個腳本寫的設定檔換上這一版的說明（開頭的 # 行），設定本身不動。"""
+    return note + "".join(line for line in text.splitlines(True) if not line.lstrip().startswith("#"))
+
+
+def gpu_kit_plan(st):
+    """(和這份設定包不同的檔案 [(設定包裡的檔案, 裝在哪裡, 權限, 換的字串)], 說明要換的設定檔 [(檔案, 新的內容)])。"""
+    stale = [x for x in gpu_kit_files() if os.path.exists(P(x[1])) and read_text(P(x[1])) != kit_text(x[0], x[3])]
+    huge = read_text(P(HUGEPAGES_CONF)) or ""
+    m = re.search(r"^vm\.nr_hugepages\s*=\s*(\d+)", huge, re.M)
+    mem = st.get("mem_gb") or (int(m.group(1)) // 512 if m else 0)
+    notes = []
+    for path, note in ((GRUB_DROPIN, GRUB_NOTE), (MODPROBE_CONF, MODPROBE_NOTE), (RESERVE_CONF, RESERVE_NOTE),
+                       (HUGEPAGES_CONF, hugepages_note(mem))):
+        cur = read_text(P(path))
+        if cur is not None and renote(cur, note) != cur:
+            notes.append((path, renote(cur, note)))
+    return stale, notes
+
+
+def proxy_listen():
+    """轉送埠現在在哪個位址等連線（裝好的 tp-vm-proxy@.socket 的 ListenStream）；還沒裝時是 None。"""
+    m = re.search(r"^ListenStream=(\S+):%i$", read_text(P("/etc/systemd/system/tp-vm-proxy@.socket")) or "", re.M)
+    return m.group(1) if m else None
+
+
+def gpu_server_mismatch():
+    """轉送埠等連線的位址和本機設定的 VPN 位址 不同時（例如尚未套用更新），回傳說明。"""
+    listen = proxy_listen()
+    if not listen or listen == SERVER:
+        return None
+    return (f"轉送埠在 {listen} 等連線，本機設定的 VPN 位址卻是 {SERVER}。換了新版的設定包以後，"
+            f"請用 --set-server 改回這台用的 {listen}；這台真的換了位址，才在用 --set-server 確認後選 4")
+
+
+def gpu_kit(st):
+    """換了新版的設定包：這台從設定包裝的檔案換成這一版的；這個腳本寫的設定檔換上這一版的說明文字。"""
+    mismatch = gpu_server_mismatch()
+    if mismatch:
+        raise Fail(mismatch)
+    stale, notes = gpu_kit_plan(st)
+    if not stale and not notes:
+        ok("這台裝的檔案和這份設定包相同，不用做什麼")
+        return
+    code = [x for x in stale if no_notes(read_text(P(x[1]))) != no_notes(kit_text(x[0], x[3]))]
+    proxy = [x[1] for x in code if "tp-vm-proxy@" in x[1]]
+    say("接下來會：")
+    for _, dst, _, _ in stale:
+        say(f"  - {dst} 換成這一版" + ("" if any(dst == x[1] for x in code) else "（只差在說明文字）"))
+    for path, _ in notes:
+        say(f"  - {path}：說明文字換成這一版的（設定本身不動，不用 update-grub，也不用重新開機）")
+    if any(x[1] == "/srv/tp-vm/vm-firewall.sh" for x in code):
+        say("  - 防火牆的規則改了：重新套用")
+    if proxy:
+        say(f"  - 轉送埠的設定改了：重新啟動 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}.socket（正在用的連線會斷一次）")
+    if not yes("執行？"):
+        return
+    changed = [dst for rel, dst, mode, replace in stale if install_file(os.path.join(KIT, rel), dst, mode, replace)]
+    for path, text in notes:
+        write_file(path, text)
+    if any(d.startswith("/etc/systemd/system/") for d in changed):
+        run(["systemctl", "daemon-reload"])
+    if any(x[1] == "/srv/tp-vm/vm-firewall.sh" for x in code):
+        gpu_firewall(st)
+    if any(x[1].endswith("tp-vm-guard.timer") for x in code):
+        run(["systemctl", "restart", "tp-vm-guard.timer"])
+    if proxy:
+        run(["systemctl", "restart", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]], show=False)
+        say(f"  $ systemctl restart tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    ok("這台換成這一版的設定包了")
+    gpu_status()
+
+
+def gpu_server(st):
+    """這台的位址改了：轉送埠改在 SERVER 等連線，ufw 的放行規則也改到 SERVER。防火牆和 VM 都不用動。"""
+    gpu_check(st)       # SERVER 要是這台的位址
+    unit = "/etc/systemd/system/tp-vm-proxy@.socket"
+    old = proxy_listen()
+    if old == SERVER:
+        ok(f"轉送埠已經在 {SERVER} 等連線，不用改。這台換了位址的話，先用 --set-server 改成新的位址，再選一次。")
+        return
+    say(f"接下來把轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}.socket 從 {old} 改到 {SERVER} 等連線"
+        "（正在用的連線會斷一次）；ufw 有啟用的話，放行的規則也從舊的位址改到新的位址。")
+    if not yes("執行？"):
+        return
+    install_file(os.path.join(KIT, "host", "systemd", "tp-vm-proxy@.socket"), unit, replace=[("@TP_VPN_ADDR@", SERVER)])
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "restart", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]], show=False)
+    say(f"  $ systemctl restart tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    ufw_allow(st, old_to=old)
+    gpu_status()
+
+
+# ======================================================================
+# VM（tp-gpu-vm）
+# ======================================================================
+BUILD = "/srv/tp-gpu/build"
+REGISTRY = "/srv/tp-gpu/users.json"
+UID_BASE = 61000
+SOCKS_PORT = int(os.environ.get("TP_TEST_SOCKS", "1080")) if TEST else 1080
+APT_PROXY = "/etc/apt/apt.conf.d/99tp-proxy"
+CONTAINER_FILES = ["Dockerfile.base", "Dockerfile", "compose.yaml", "sshd_config", "entrypoint.sh", "requirements.txt",
+                   "requirements-extra.txt", "firewall.sh", "check-containers.py", "systemd/tp-gpu.service",
+                   "systemd/tp-gpu-firewall.service", "systemd/tp-gpu-firewall.timer"]
+UNITS = ["tp-gpu.service", "tp-gpu-firewall.service", "tp-gpu-firewall.timer"]
+REBUILD_FILES = {"Dockerfile", "entrypoint.sh", "sshd_config"}     # 改了要重建每位同事的映像
+# 加裝的 Python 套件：EXTRA 底下的 site/（套件）和 installed.json（紀錄），以唯讀掛在每個容器的 /opt/tp-extra。
+# 新的一份先解開在 EXTRA_NEW（和 EXTRA 在同一個檔案系統），檢查完再改名換上，容器看到的一直是完整的一份。
+EXTRA = "/srv/tp-gpu/extra"
+EXTRA_NEW = "/srv/tp-gpu/extra-new"
+EXTRA_FILE = "tp-gpu-extra.tar.gz"
+EXTRA_REQ = "requirements-extra.txt"
+VM_AGAIN = "sudo python3 -I tp-gpu-kit/gpu-side.py vm"
+CONTAINER_USER = os.environ.get("TP_TEST_USER", "dev") if TEST else "dev"    # 容器裡的帳號（Dockerfile 建立的）
+
+
+def vm_role():
+    begin("vm", "VM（tp-gpu-vm）")
+    st = load_state()
+    configure_server(st)
+    offer_remove_other_kits()
+    if os.path.exists(P(APT_PROXY)):
+        os.remove(P(APT_PROXY))
+        warn(f"移除上次留下的 {APT_PROXY}")
+    run_steps(st, [
+        ("check", "確認這台是 VM", vm_check),
+        ("driver", "安裝 NVIDIA 驅動（經維護連線）", vm_driver),
+        ("docker", "安裝 Docker、NVIDIA Container Toolkit（經維護連線）", vm_docker),
+        ("versions", "重新開機，確認驅動和各軟體的版本", vm_versions),
+        ("image", "載入共用映像 tp-gpu-base（建置用的電腦產生的檔案）", vm_image),
+        ("build", "安裝設定包、防火牆和 systemd 服務", vm_build),
+    ])
+    if vm_kit_pending():
+        say("這台裝的檔案和這份設定包不同：要換成這一版的話選 12。")
+    say("新增同事：選 1，貼上跳板機的管理員給你的申請碼。")
+    menu_loop("VM", [
+        ("1", "新增同事（貼上申請碼）", vm_add),
+        ("2", "移除同事", vm_remove),
+        ("3", "列出同事和容器", vm_list),
+        ("4", "再印一次某位同事的開通碼", vm_grant_again),
+        ("5", "檢查（防火牆、容器設定）", vm_status),
+        ("6", "換新的共用映像（建置用的電腦完整重建以後）", vm_update_image),
+        ("7", "更新 VM 的套件（經維護連線）", vm_upgrade),
+        ("8", "設定核准給容器的資料目錄（/data，唯讀）", vm_data),
+        ("9", "改每個容器的資源上限（記憶體、CPU）", vm_limits),
+        ("10", "加裝 Python 套件（小檔案：不換映像、不重新啟動容器）", vm_extra),
+        ("11", "重新啟動容器（先列出誰有程式在跑）", vm_restart),
+        ("12", "套用新版的設定包（換了這個資料夾的檔案以後）", vm_kit),
+    ])
+
+
+def vm_check(st):
+    if VM_IP not in local_ipv4s():
+        raise Fail(f"這台沒有 {VM_IP}：這一步要在 VM（{VM_NAME}）裡執行")
+    osr = os_release()
+    if osr.get("VERSION_ID") != "24.04":
+        warn(f"這份設定是照 Ubuntu 24.04 寫的，這台是 {osr.get('PRETTY_NAME', '不明')}")
+    missing = [f for f in CONTAINER_FILES if not os.path.exists(os.path.join(KIT, "container", f))]
+    if missing:
+        raise Fail(f"設定包不完整，少了 container/{'、container/'.join(missing)}")
+    run(["cloud-init", "status", "--wait"], check=False)
+    ok(f"{osr.get('PRETTY_NAME', 'Linux')}，{VM_IP}")
+
+
+def tunnel_open():
+    try:
+        with socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=3):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError as e:
+        raise Fail("無法確認維護連線是否關閉，請先核對 VM 網路。") from e
+
+
+def need_tunnel():
+    if tunnel_open():
+        return
+    say("這一步要連到套件庫，需要維護連線。請離開這個連線，在 GPU 伺服器上用這個指令重新登入，腳本會從這裡繼續：")
+    say(f"  {vm_ssh_cmd()} {VM_AGAIN}")
+    raise Stop("要先開維護連線")
+
+
+class AptProxy:
+    """維護連線開著時，讓 apt 經 127.0.0.1:1080 的 SOCKS（GPU 伺服器那端只放行四個網站）。結束時一定移除。"""
+
+    def __enter__(self):
+        need_tunnel()
+        write_file(APT_PROXY, f'Acquire::http::Proxy "socks5h://127.0.0.1:{SOCKS_PORT}";\n'
+                              f'Acquire::https::Proxy "socks5h://127.0.0.1:{SOCKS_PORT}";\n')
+        return self
+
+    def __exit__(self, *exc):
+        if os.path.exists(P(APT_PROXY)):
+            os.remove(P(APT_PROXY))
+            say(f"  移除 {APT_PROXY}")
+            log(f"移除 {APT_PROXY}")
+
+
+def fetch(url):
+    return run(["curl", "-fsSL", "--proxy", f"socks5h://127.0.0.1:{SOCKS_PORT}", url], capture=True).stdout
+
+
+def driver_version():
+    r = run(["dpkg-query", "-W", "-f=${Package} ${db:Status-Abbrev}\n"], check=False, capture=True, show=False)
+    vers = [int(m) for m in re.findall(
+        r"^(?:nvidia-driver|nvidia-headless-no-dkms|nvidia-headless|linux-modules-nvidia)-(\d+)-server\S* ii",
+        r.stdout or "", re.M)]
+    return max(vers) if vers else None
+
+
+def vm_driver(st):
+    if shutil.which("nvidia-smi") and run(["nvidia-smi", "-L"], check=False, capture=True, show=False).returncode == 0:
+        ok("NVIDIA 驅動已經可以用")
+        return
+    if driver_version() is None:
+        with AptProxy():
+            apt_get("update")
+            apt_get("install", "-y", "ubuntu-drivers-common", "nftables")
+            run(["ubuntu-drivers", "list", "--gpgpu"])
+            if not yes("安裝 Ubuntu 套件庫的伺服器版驅動（ubuntu-drivers install --gpgpu）？"):
+                raise Stop("選擇先不安裝驅動")
+            wait_apt()
+            run(["ubuntu-drivers", "install", "--gpgpu"], env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+    ver = driver_version()
+    if ver is None:
+        raise Fail("找不到裝好的 NVIDIA 伺服器版驅動套件（nvidia-*-<版本>-server）")
+    if not pkg_installed(f"nvidia-utils-{ver}-server"):
+        with AptProxy():
+            apt_get("install", "-y", f"nvidia-utils-{ver}-server")
+    st["driver"] = ver
+    st["reboot_after"] = boot_id()
+    ok(f"NVIDIA 驅動 {ver}（server 版）")
+
+
+def vm_docker(st):
+    # Cloud images and preinstalled drivers do not all include these packages.
+    missing = [p for p in ("ca-certificates", "curl", "gpg", "nftables") if not pkg_installed(p)]
+    if missing:
+        with AptProxy():
+            apt_install(missing)
+    installed = all(shutil.which(x) for x in ("docker", "nvidia-ctk")) and pkg_installed("docker-compose-plugin")
+    if installed:
+        if run(["docker", "buildx", "version"], check=False, capture=True, show=False).returncode:
+            with AptProxy():
+                apt_install(["docker-buildx-plugin"])
+        ok("Docker 和 NVIDIA Container Toolkit 已經安裝")
+    else:
+        with AptProxy():
+            codename = os_release().get("VERSION_CODENAME", "noble")
+            mkdir("/etc/apt/keyrings")
+            write_file("/etc/apt/keyrings/docker.asc", fetch("https://download.docker.com/linux/ubuntu/gpg"))
+            write_file("/etc/apt/sources.list.d/docker.list",
+                       "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] "
+                       f"https://download.docker.com/linux/ubuntu {codename} stable\n")
+            keyring = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
+            run(["gpg", "--batch", "--yes", "--dearmor", "-o", P(keyring)],
+                input=fetch("https://nvidia.github.io/libnvidia-container/gpgkey"))
+            lst = fetch("https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list")
+            lst = lst.replace("deb https://", f"deb [signed-by={keyring}] https://")
+            if not any(line.startswith("deb [signed-by=") for line in lst.splitlines()):
+                raise Fail("NVIDIA Container Toolkit 的套件庫清單格式和預期不同，請照 README-IT.md 手動設定")
+            write_file("/etc/apt/sources.list.d/nvidia-container-toolkit.list", lst)
+            apt_get("update")
+            apt_get("install", "-y", "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin",
+                    "nvidia-container-toolkit")
+    # A prior run may have ended between the apt transaction and configuring the runtime.
+    daemon = read_text(P("/etc/docker/daemon.json")) or ""
+    try:
+        runtimes = json.loads(daemon or "{}").get("runtimes") or {}
+        configured = bool(runtimes.get("nvidia"))
+    except (ValueError, AttributeError):
+        raise Fail("Docker daemon.json 格式不正確，未改動原檔。") from None
+    if not configured:
+        run(["nvidia-ctk", "runtime", "configure", "--runtime=docker"])
+    if not installed or not configured:
+        st["reboot_after"] = boot_id()
+    if run(["docker", "buildx", "version"], check=False, capture=True, show=False).returncode:
+        raise Fail("無法使用 Docker Buildx，請確認 docker-buildx-plugin 安裝成功後重試。")
+    if re.search(r'"iptables"\s*:\s*false', daemon):
+        raise Fail("/etc/docker/daemon.json 設了 \"iptables\": false：請拿掉。轉進來的連線要靠 Docker 的位址轉換送進容器")
+
+
+def vtuple(s):
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", s or "")
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def vm_versions(st):
+    if st.get("reboot_after") and st["reboot_after"] == boot_id():
+        say("驅動和 Docker 裝好了，要重新開機才會載入驅動。")
+        say(f"開機後從 GPU 伺服器登入 VM 再執行一次（之後的步驟不需要維護連線）：ssh -t tpadmin@{VM_IP} {VM_AGAIN}")
+        reboot_now(VM_AGAIN)
+
+    def out(cmd):
+        r = run(cmd, check=False, capture=True, show=False)
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+    smi = out(["nvidia-smi"])
+    if not smi:
+        raise Fail("nvidia-smi 失敗：請看 sudo dmesg | grep -i nvidia。VM 開了安全開機時，沒有簽章的驅動模組會被擋下"
+                   "（mokutil --sb-state 查看）")
+    gpu = out(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"])
+    checks = [
+        ("GPU 和驅動", gpu, True),
+        ("驅動支援的 CUDA（不低於 12.6）", (re.search(r"CUDA Version:\s*([\d.]+)", smi) or [None, ""])[1],
+         (vtuple((re.search(r"CUDA Version:\s*([\d.]+)", smi) or [None, ""])[1]) or (0,)) >= (12, 6)),
+    ]
+    dv = out(["docker", "version", "--format", "{{.Server.Version}}"])
+    checks.append(("Docker（26.0.2 以上）", dv, (vtuple(dv) or (0,)) >= (26, 0, 2)))
+    cv = out(["docker", "compose", "version", "--short"])
+    checks.append(("docker compose", cv, bool(cv)))
+    rv = out(["runc", "--version"]).splitlines()[:1]
+    rt = vtuple(rv[0] if rv else "") or (0,)
+    checks.append(("runc（1.2.8、1.3.3、1.4.0 以上）", rv[0] if rv else "",
+                   (1, 2, 8) <= rt < (1, 3) or (1, 3, 3) <= rt < (1, 4) or rt >= (1, 4)))
+    nv = out(["nvidia-ctk", "--version"]).splitlines()[:1]
+    checks.append(("NVIDIA Container Toolkit（1.17.8 以上）", nv[0] if nv else "",
+                   (vtuple(nv[0] if nv else "") or (0,)) >= (1, 17, 8)))
+    bad = []
+    for what, val, good in checks:
+        (ok if good else warn)(f"{what}：{val or '讀不到'}")
+        if not good:
+            bad.append(what)
+    if bad and not yes("有版本不符合 README-IT.md「版本要求」，仍要繼續？", False):
+        raise Stop("先更新：" + "、".join(bad))
+
+
+def check_sha256(v):
+    return None if re.fullmatch(r"[0-9a-fA-F]{64}", v) else "要是 64 個十六進位字元（建置用的電腦印出的 SHA-256）"
+
+
+def ask_moved_file(name, what):
+    """問建置用的電腦產生、搬進 VM 的檔案在哪裡，核對 SHA-256，回傳路徑。"""
+    home = pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir if os.environ.get("SUDO_USER") else os.path.expanduser("~")
+    guess = os.path.join(home, name)
+    path = ask(f"{what}的位置", guess if os.path.exists(guess) else None,
+               check=lambda v: None if os.path.isfile(v) else "找不到這個檔案")
+    want = ask("建置用的電腦印出的 SHA-256", check=check_sha256).lower()
+    say("計算 SHA-256…")
+    if sha256_file(path) != want:
+        raise Fail(f"{path} 的 SHA-256 和建置用的電腦印出的不同：檔案可能不完整或被改過，請重新搬一次")
+    ok("SHA-256 相同")
+    return path
+
+
+def check_base_gpu():
+    # Same local-only base image on every retry, with no data mounts and no external network.
+    cmd = ["docker", "run", "--rm", "--pull=never", "--gpus", "all", "--network", "none",
+           "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "--user", "65534:65534", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=256m",
+           "-e", "HOME=/tmp"]
+    run(cmd + ["--entrypoint", "nvidia-smi", "tp-gpu-base:latest", "-L"])
+    probe = ("import torch; "
+             "x = torch.ones(4, device='cuda'); "
+             "v = (x * 2).sum().item(); "
+             "print('PyTorch CUDA OK' if v == 8 else 'PyTorch CUDA ERROR'); "
+             "raise SystemExit(0 if v == 8 else 1)")
+    run(cmd + ["--entrypoint", "/opt/venv/bin/python3", "tp-gpu-base:latest", "-IB", "-c", probe])
+    ok("容器中的 GPU 和 PyTorch CUDA 計算均通過")
+
+
+def load_base_image(test_run):
+    path = ask_moved_file("tp-gpu-base.tar.gz", "共用映像檔")
+    run(["docker", "load", "-i", path])
+    if test_run:
+        check_base_gpu()
+    say("映像已經載入 Docker。請保留原始映像，直到驗收完成。")
+
+
+def vm_image(st):
+    if tunnel_open():
+        raise Stop("請關閉所有維護連線，使用一般管理連線重新進入 VM，從映像檢查繼續")
+    if run(["docker", "image", "inspect", "tp-gpu-base:latest"], check=False, capture=True, show=False).returncode == 0:
+        say("已經有 tp-gpu-base:latest，重新驗證 GPU 和 PyTorch。")
+        check_base_gpu()
+        return
+    say("在建置用的電腦執行 python3 -I gpu-side.py build，會產生 tp-gpu-base.tar.gz 並印出它的 SHA-256；"
+        "把檔案搬進這台 VM（例如從 GPU 伺服器 scp 到 tpadmin 的家目錄）。")
+    load_base_image(test_run=True)
+
+
+def reg_load():
+    text = read_text(P(REGISTRY))
+    reg = json.loads(text) if text else {}
+    reg.setdefault("users", [])
+    reg.setdefault("mem_gb", 64)
+    reg.setdefault("cpus", 0)            # 每個容器最多用幾個 CPU；0 表示不限制
+    reg.setdefault("data", "")
+    return reg
+
+
+def reg_save(reg):
+    write_file(REGISTRY, json.dumps(reg, ensure_ascii=False, indent=1, sort_keys=True) + "\n", 0o600)
+
+
+def service_block(u, data_dir):
+    n = u["n"]
+    lines = [
+        f"  tp-gpu-user{n}:            # {u['name']}",
+        "    <<: *tp-gpu",
+        "    build:",
+        "      context: .",
+        "      network: none             # 建置時不能上網",
+        "      args:",
+        f'        USER_UID: "{u["uid"]}"',
+        f"    image: tp-gpu-user{n}:latest",
+        f"    container_name: tp-gpu-user{n}",
+        f"    hostname: tp-gpu-user{n}",
+        "    ports:",
+        f'      - "{VM_IP}:{u["port"]}:2222"',
+        "    volumes:",
+        f"      - /srv/tp-gpu/user{n}/workspace:/workspace",
+        f"      - /srv/tp-gpu/user{n}/state:/var/lib/tp-gpu",
+        f"      - /srv/tp-gpu/user{n}/keys:/etc/tp-gpu/keys:ro",
+        f"      - {EXTRA}:/opt/tp-extra:ro",
+    ]
+    if data_dir:
+        lines.append(f"      - {data_dir}:/data:ro")
+    return "\n".join(lines) + "\n"
+
+
+def compose_text(reg):
+    """設定包的 compose.yaml，把 services 換成登記的同事，記憶體上限換成設定的值。"""
+    tpl = read_text(os.path.join(KIT, "container", "compose.yaml")) or ""
+    head, sep, rest = tpl.partition("\nservices:\n")
+    _, sep2, tail = rest.partition("\nnetworks:\n")
+    if not sep or not sep2:
+        raise Fail("container/compose.yaml 的格式和預期不同（找不到 services: 或 networks:）")
+    head = re.sub(r"^(  (?:mem_limit|memswap_limit): )\S+", rf"\g<1>{reg['mem_gb']}g", head, flags=re.M)
+    if reg.get("cpus"):
+        line = f"  cpus: {reg['cpus']}".ljust(32) + "# 每個容器最多用幾個 CPU（gpu-side.py 設定）\n"
+        head = re.sub(r"^(?=  mem_limit: )", lambda m: line, head, count=1, flags=re.M)
+    users = sorted((u for u in reg["users"] if u.get("active")), key=lambda u: u["n"])
+    if users:
+        body = ("services:\n  # 這一段由 gpu-side.py 依 /srv/tp-gpu/users.json 產生："
+                "請用 gpu-side.py 新增或移除同事，不要手動修改。\n"
+                + "\n".join(service_block(u, reg.get("data")) for u in users))
+    else:
+        body = "services: {}                    # 還沒有同事：由 gpu-side.py 新增\n"
+    return head + "\n" + body + "\nnetworks:\n" + tail
+
+
+def ask_mem(default):
+    total = meminfo_gib()
+    return int(ask(f"每個容器的記憶體上限（GB；這台 VM 有 {total} GB，容器的 /tmp、/home 也算在裡面）", default,
+                   check=lambda v: None if v.isdigit() and 1 <= int(v) <= max(1, total) else
+                   f"要是 1 到 {max(1, total)} 之間的整數"))
+
+
+def vm_build(st):
+    reg = reg_load()
+    say("接下來會：")
+    say(f"  - 把 container/ 的檔案放到 {BUILD}（只有 root 能修改），建立加裝套件用的 {EXTRA}")
+    say(f"  - 寫入 /etc/default/tp-gpu-firewall（JUMP_IP={HOST_VM_IP}），套用 VM 的防火牆")
+    say("  - 安裝 tp-gpu.service、tp-gpu-firewall.timer（每分鐘檢查防火牆和容器）")
+    if not yes("執行？"):
+        raise Stop("選擇先不執行")
+    install_container_files()
+    reg["mem_gb"] = ask_mem(reg["mem_gb"] if reg["users"] else max(8, min(64, meminfo_gib() - 4)))
+    reg_save(reg)
+    write_file(f"{BUILD}/compose.yaml", compose_text(reg))
+    write_file("/etc/default/tp-gpu-firewall", f"JUMP_IP={HOST_VM_IP}\n")
+    run(["sh", P(f"{BUILD}/firewall.sh"), "apply"])
+    run(["sh", P(f"{BUILD}/firewall.sh"), "status"])
+    install_units()
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "tp-gpu-firewall.timer"])
+    if any(u.get("active") for u in reg["users"]):
+        run(["systemctl", "enable", "tp-gpu.service"])
+        run(["systemctl", "restart", "tp-gpu.service"])
+
+
+def install_container_files():
+    """把設定包 container/ 的檔案放到 BUILD（compose.yaml 另外產生），回傳有改的檔案。"""
+    mkdir("/srv/tp-gpu")
+    mkdir(BUILD)
+    mkdir(BUILD + "/systemd")
+    mkdir(EXTRA)
+    changed = []
+    for rel in CONTAINER_FILES:
+        src = os.path.join(KIT, "container", rel)
+        if rel != "compose.yaml" and install_file(src, f"{BUILD}/{rel}", 0o755 if os.access(src, os.X_OK) else 0o644):
+            changed.append(rel)
+    return changed
+
+
+def install_units():
+    """安裝 systemd 的服務檔，回傳有改的。"""
+    changed = []
+    for u in UNITS:
+        if install_file(os.path.join(KIT, "container", "systemd", u), f"/etc/systemd/system/{u}"):
+            changed.append(u)
+    return changed
+
+
+def uid_used(uid):
+    try:
+        pwd.getpwuid(uid)
+        return True
+    except KeyError:
+        return False
+
+
+def compose(*args):
+    if args[:1] == ("up",):
+        # Direct single-container starts do not run the systemd ExecStartPre.
+        run(["python3", "-I", P(f"{BUILD}/check-containers.py"), "--before-start"], cwd=P(BUILD))
+    return run(["docker", "compose", *args], cwd=P(BUILD))
+
+
+def start_container(n):
+    if tunnel_open():
+        raise Fail("請先退出維護連線，從一般管理連線重試。")
+    svc = f"tp-gpu-user{n}"
+    compose("build", svc)
+    if service_active("tp-gpu.service"):
+        compose("up", "-d", svc)
+        run(["python3", "-I", P(f"{BUILD}/check-containers.py"), "--stop"], cwd=P(BUILD))
+    else:
+        run(["systemctl", "enable", "tp-gpu.service"])
+        run(["systemctl", "start", "tp-gpu.service"])     # 先套用防火牆，再啟動容器，再檢查
+
+
+def key_line(u):
+    if not u.get("active"):
+        return ""
+    if not valid_name(u["name"]) or not _ED25519(u["key"]):
+        raise Fail("帳號或公鑰格式不符。")
+    return f"{u['key']} tp:{u['name']}\n"
+
+
+def write_keys(u):
+    """The whole keys directory is mounted read-only; replace the file atomically."""
+    return write_file(f"/srv/tp-gpu/user{u['n']}/keys/authorized_keys", key_line(u), 0o644)
+
+
+def verify_container_access(u):
+    """Check that the container can serve interactive SSH and that forwarding stays disabled."""
+    if not u.get("active") or read_text(P(f"/srv/tp-gpu/user{u['n']}/keys/authorized_keys")) != key_line(u):
+        raise Fail("容器的授權金鑰與登記資料不符，暫不發開通碼。")
+    if vm_kit_pending() or tunnel_open():
+        raise Fail("版本未套用或維護通道還開著，不發開通碼。")
+    run(["python3", "-I", P(f"{BUILD}/check-containers.py")], cwd=P(BUILD))
+    svc = f"tp-gpu-user{u['n']}"
+    r = run(["docker", "exec", svc, "/usr/sbin/sshd", "-T", "-f", "/etc/tp-gpu/sshd_config"],
+            capture=True, show=False)
+    lines = set((r.stdout or "").splitlines())
+    expected = {"forcecommand none", "permittty yes", "disableforwarding yes",
+                "authorizedkeysfile /etc/tp-gpu/keys/authorized_keys"}
+    if not expected <= lines:
+        raise Fail("容器的互動登入或轉送設定與本版不符，請先核實容器已更新。")
+
+
+def read_hostkey(u, wait=0):
+    """容器的 SSH 主機金鑰：容器第一次啟動時產生在 state 目錄（重建容器也不會變）。"""
+    pub = P(f"/srv/tp-gpu/user{u['n']}/state/ssh_host_ed25519_key.pub")
+    for _ in range(wait):
+        if os.path.exists(pub):
+            break
+        time.sleep(1)
+    try:
+        return ssh_key(read_text(pub) or "")
+    except ValueError:
+        raise Fail(f"{u['name']} 的容器沒有產生 SSH 主機金鑰（{pub}）：請看 cd {BUILD} && "
+                   f"sudo docker compose logs tp-gpu-user{u['n']}") from None
+
+
+def show_grant(u, reg):
+    verify_container_access(u)
+    if not u.get("tunnel"):
+        raise Fail(f"{u['name']} 還沒有通道金鑰（舊版登記的）：請跳板機的管理員在跳板機上選「登記同事」，"
+                   "把產生的申請碼給你，選 1 貼上")
+    hk = read_hostkey(u)
+    if u.pop("provisioning", False) or u.get("hostkey") != hk:
+        if u.get("hostkey") and u["hostkey"] != hk:
+            warn(f"{u['name']} 的容器主機金鑰和上次不同（state 目錄被清過？）：跳板機的管理員要貼上這個新的開通碼，"
+                 "產生新的連線碼給對方，才連得上")
+        u["hostkey"] = hk
+        reg_save(reg)
+    code_show("GRANT", {"name": u["name"], "key": u["key"], "tunnel": u["tunnel"], "server": SERVER,
+                        "port": u["port"], "hostkey": hk, "user": CONTAINER_USER}, "Switch 的管理員，再轉給跳板機的管理員")
+    say("接下來：")
+    say("  1. 交給 Switch 的管理員：在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）。")
+    say("  2. Switch 的管理員登記好後，把開通碼轉給跳板機的管理員：對方在跳板機上選「開通同事」貼上，會產生連線碼給"
+        f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")
+
+
+def vm_add():
+    if tunnel_open():
+        raise Fail("請先退出維護連線，再開通帳號。")
+    if not os.path.isdir(P(BUILD)):
+        raise Fail("還沒完成這台的設定步驟")
+    data = code_read("APPLY", "貼上申請碼（直接按 Enter 回到選單）：")
+    if not data:
+        return
+    reg = reg_load()
+    name, key, tunnel = data["name"], data["key"], data["tunnel"]
+    if tunnel == key:
+        raise Fail("申請碼裡的通道金鑰和同事的金鑰相同：請跳板機的管理員用這一版的 claude-side.py 重新產生申請碼")
+    for u in reg["users"]:
+        if key in (u["key"], u.get("tunnel")) and u["name"] != name:
+            raise Fail(f"這把公開金鑰已經登記在 {u['name']} 名下：同一把金鑰不能登記兩個名稱，請確認沒有貼錯")
+        if tunnel in (u["key"], u.get("tunnel")) and u["name"] != name:
+            raise Fail(f"這把通道金鑰已經登記在 {u['name']} 名下：每位同事的通道金鑰都不同，請確認沒有貼錯")
+    u = next((x for x in reg["users"] if x["name"] == name), None)
+    if vm_kit_pending():
+        # The registry and generated Compose file are separate atomic writes. Allow only the
+        # previous exact template for this pending identity, never edits or another release.
+        dst = f"{BUILD}/compose.yaml"
+        prior = dict(reg, users=[x for x in reg["users"] if x is not u])
+        if (not u or not u.get("active") or not u.get("provisioning")
+                or (u.get("key"), u.get("tunnel")) != (key, tunnel)
+                or os.path.islink(P(dst)) or vm_kit_pending(prior)):
+            raise Fail("請先完成選單 12 的設定更新並核對環境。")
+        say("上次開通在寫入容器設定前中斷，已核對原申請碼及先前設定，繼續寫入。")
+        write_file(dst, compose_text(reg))
+    if u and u.get("active"):
+        if u.get("provisioning") or not u.get("hostkey"):
+            if (u["key"], u.get("tunnel")) != (key, tunnel):
+                raise Fail("有尚未完成的開通。請先核對身分，再貼回原申請碼，不會替換金鑰。")
+            say("繼續原帳號的開通，沿用原來的連線埠和工作目錄。")
+            write_keys(u)
+            svc = f"tp-gpu-user{u['n']}"
+            live = run(["docker", "ps", "--filter", "name=^/" + svc + "$", "--format", "{{.Names}}"],
+                       capture=True, show=False)
+            if svc not in (live.stdout or "").splitlines():
+                start_container(u["n"])
+            read_hostkey(u, wait=60)
+            show_grant(u, reg)
+            return
+        if u["key"] == key:
+            if write_keys(u):
+                warn(f"{name} 容器的 authorized_keys 和登記的不同，已經重新寫入")
+            if u.get("tunnel") != tunnel:
+                why = "跳板機換了通道金鑰" if u.get("tunnel") else "記下跳板機的通道金鑰（上一版登記的同事沒有）"
+                u["tunnel"] = tunnel
+                reg_save(reg)
+                ok(f"{name} 已經有容器了（{u['port']} 埠），不用重建；{why}。Switch 要用下面的開通碼登記：")
+            else:
+                ok(f"{name} 已經有容器了（{u['port']} 埠）。再印一次開通碼：")
+            show_grant(u, reg)
+            return
+        warn(f"{name} 已經登記了另一把金鑰（指紋 {fingerprint(u['key'])}）。")
+        if not yes(f"換成這把新的（指紋 {fingerprint(key)}）？同一個人換金鑰時才選 y；不同的人請用另一個名稱", False):
+            say("沒有變更。")
+            return
+        u.update(key=key, tunnel=tunnel)
+        reg_save(reg)
+        write_keys(u)
+        ok("已經換成新的金鑰，新的連線立即生效（舊的金鑰不能再登入容器）。開通碼也跟著變了：")
+        show_grant(u, reg)
+        return
+    if u:
+        say(f"以前有 {name} 的容器，檔案還在 /srv/tp-gpu/user{u['n']}。")
+        if not yes(f"恢復這個容器（{u['port']} 埠），沿用原本的檔案？"):
+            return
+        u.update(key=key, tunnel=tunnel, active=True)
+    else:
+        n = next((i for i in range(1, PORT_LAST - PORT_FIRST + 2)
+                  if i not in {x["n"] for x in reg["users"]} and not uid_used(UID_BASE + i)
+                  and not os.path.exists(P(f"/srv/tp-gpu/user{i}"))), None)
+        if n is None:
+            raise Fail(f"{PORT_FIRST}–{PORT_LAST} 的埠都用完了")
+        u = {"n": n, "name": name, "key": key, "tunnel": tunnel, "port": PORT_FIRST + n - 1, "uid": UID_BASE + n,
+             "active": True}
+        say(f"{name}：容器 tp-gpu-user{n}，{u['port']} 埠，UID {u['uid']}，檔案在 /srv/tp-gpu/user{n}")
+        if not yes("建立？"):
+            return
+        reg["users"].append(u)
+    base, uid = f"/srv/tp-gpu/user{u['n']}", u["uid"]
+    mkdir(base)
+    mkdir(f"{base}/workspace", 0o750, uid, uid)
+    mkdir(f"{base}/state", 0o700, uid, uid)
+    mkdir(f"{base}/keys")
+    write_keys(u)
+    u["provisioning"] = True
+    reg_save(reg)
+    write_file(f"{BUILD}/compose.yaml", compose_text(reg))
+    start_container(u["n"])
+    read_hostkey(u, wait=60)
+    ok(f"{name} 的容器 tp-gpu-user{u['n']} 已經啟動")
+    show_grant(u, reg)
+
+
+def pick_user(reg, prompt):
+    users = [u for u in reg["users"] if u.get("active")]
+    if not users:
+        say("（還沒有同事）")
+        return None
+    names = [u["name"] for u in users]
+    say("同事：" + "、".join(names))
+    name = ask(prompt + "（直接按 Enter 取消）", "", empty_ok=True, check=lambda v: None if v in names else "沒有這個名稱")
+    return next((u for u in users if u["name"] == name), None)
+
+
+def vm_remove():
+    reg = reg_load()
+    u = pick_user(reg, "要移除誰")
+    if not u or not yes(f"停止並移除 {u['name']} 的容器？檔案會留在 /srv/tp-gpu/user{u['n']}"):
+        return
+    u["active"] = False
+    write_keys(u)
+    svc = f"tp-gpu-user{u['n']}"
+    compose("stop", svc)
+    compose("rm", "-f", svc)
+    reg_save(reg)
+    write_file(f"{BUILD}/compose.yaml", compose_text(reg))
+    if not any(x.get("active") for x in reg["users"]):
+        run(["systemctl", "disable", "tp-gpu.service"])
+    if yes(f"也刪除 {u['name']} 的檔案（/srv/tp-gpu/user{u['n']}，包括 workspace）？", False):
+        shutil.rmtree(P(f"/srv/tp-gpu/user{u['n']}"))
+        reg["users"].remove(u)
+        reg_save(reg)
+        run(["docker", "image", "rm", f"{svc}:latest"], check=False)
+        ok("已刪除")
+    say(f"也請 Switch 的管理員移除 {u['name']}（Switch 上的 gpu-side.py 選「移除同事」：刪掉他的通道金鑰）；"
+        "跳板機的管理員還沒移除的話，也請對方在跳板機上移除（停掉他的通道）。")
+
+
+def vm_list():
+    reg = reg_load()
+    if not reg["users"]:
+        say("（還沒有同事）")
+        return
+    r = run(["docker", "ps", "-a", "--filter", "name=tp-gpu-user", "--format", "{{.Names}}\t{{.Status}}"],
+            check=False, capture=True, show=False)
+    status = dict(line.split("\t", 1) for line in (r.stdout or "").splitlines() if "\t" in line)
+    states = container_states([f"tp-gpu-user{u['n']}" for u in active_users(reg)])
+    for u in sorted(reg["users"], key=lambda x: x["n"]):
+        svc = f"tp-gpu-user{u['n']}"
+        state = status.get(svc, "沒有容器") if u.get("active") else "已移除（檔案保留）"
+        say(f"  {u['name']:<16} {svc:<14} {u['port']} 埠  UID {u['uid']}  {state}")
+        st = states.get(svc) if u.get("active") else None
+        if st and st["running"]:
+            progs = programs(svc)
+            if progs:
+                say(f"      有程式在跑：{programs_text(progs)}")
+            if stale(reg, st):
+                say("      新的設定還沒生效：要重新啟動（選「重新啟動容器」）")
+    rec = extra_record()
+    say("加裝的 Python 套件：" + (f"{extra_summary(rec)}（{rec.get('installed', '?')} 裝的）" if rec else "沒有"))
+    if extra_stale(rec):
+        warn("加裝的套件是照舊的共用映像打包的：建議清掉，或在建置用的電腦照新映像重新打包，再裝一次")
+
+
+def vm_grant_again():
+    reg = reg_load()
+    u = pick_user(reg, "誰的開通碼")
+    if u:
+        show_grant(u, reg)
+
+
+def vm_status():
+    run(["sh", P(f"{BUILD}/firewall.sh"), "status"], check=False)
+    run(["python3", "-I", P(f"{BUILD}/check-containers.py")], check=False, cwd=P(BUILD))
+    for unit in ("tp-gpu.service", "tp-gpu-firewall.timer"):
+        (ok if service_active(unit) else warn)(f"{unit}：{'執行中' if service_active(unit) else '沒有在執行'}")
+
+
+def vm_update_image():
+    say("換新的共用映像：載入建置用的電腦產生的映像，重建每位同事的映像，再重新啟動容器"
+        "（會先列出哪些容器有程式在跑，讓你選）。workspace 會保留。")
+    if not yes("繼續？", False):
+        return
+    load_base_image(test_run=False)     # check-containers 會停掉 compose 以外用 tp-gpu 映像的容器，所以不另外試跑
+    reg = reg_load()
+    rec = extra_record()
+    clear = False
+    if extra_stale(rec):
+        say(f"加裝的套件（{extra_summary(rec)}）是照舊的共用映像打包的，和新映像可能不合。")
+        say("已經加進 requirements.txt 的，新映像裡就有；其他還要用的，請在建置用的電腦選 2，照新映像重新打包，再裝一次。")
+        clear = yes("清掉這些加裝的套件？（建議）")
+    if active_users(reg):
+        compose("build")
+        mark_restart(reg)
+        restart_containers("新的映像", before_all=extra_clear if clear else None)
+    if clear and extra_record():
+        old = old_base_containers(reg)
+        if old:
+            warn(f"{'、'.join(old)} 的容器還在用舊的映像，加裝的套件先留著。之後在選單選「重新啟動容器」，"
+                 "每個容器都換成新的映像以後，會再問一次要不要清掉。")
+        else:
+            extra_clear()
+    run(["docker", "image", "prune", "-f"])     # 換下來的舊映像沒有名稱了，不刪會一直佔著磁碟（還有容器在用的不會刪）
+    ok("已換成新的共用映像")
+
+
+# ---- 重新啟動容器：先列出哪些容器有程式在跑 ----
+def active_users(reg):
+    return sorted((u for u in reg["users"] if u.get("active")), key=lambda u: u["n"])
+
+
+def programs(svc):
+    """容器裡在跑的程式（不算 init 和 sshd）：[(已執行多久, 指令)]。容器沒有在執行時回傳 None。"""
+    r = run(["docker", "top", svc, "-eo", "pid,etime,args"], check=False, capture=True, show=False)
+    if r.returncode != 0:
+        return None
+    progs = []
+    for line in (r.stdout or "").splitlines()[1:]:
+        parts = line.split(None, 2)
+        if len(parts) == 3 and not re.match(r"(\S*/)?(docker-init|tini|sshd)\b", parts[2]):
+            progs.append((parts[1], parts[2]))
+    return progs
+
+
+def programs_text(progs):
+    """例如「python train.py（已執行 03:12:45），另外還有 2 個程式」：優先列不是 shell 的那一個。"""
+    wrappers = ("bash", "sh", "dash", "nohup", "setsid", "sleep", "timeout", "tee", "cat", "tail")
+    etime, args = next((p for p in progs if os.path.basename(p[1].split()[0]) not in wrappers), progs[0])
+    if len(args) > 70:
+        args = args[:69] + "…"
+    more = f"，另外還有 {len(progs) - 1} 個程式" if len(progs) > 1 else ""
+    return f"{args}（已執行 {etime}）{more}"
+
+
+def container_states(svcs):
+    """{容器名稱: {running, started（這次啟動的時間，秒）, image, mounts（容器裡的掛載點）}}；沒有這個容器的不列。"""
+    if not svcs:
+        return {}
+    r = run(["docker", "container", "inspect", *svcs], check=False, capture=True, show=False)
+    try:
+        data = json.loads(r.stdout or "[]")
+    except ValueError:
+        return {}
+    out = {}
+    for c in data if isinstance(data, list) else []:
+        if not isinstance(c, dict):
+            continue
+        state = c.get("State") or {}
+        try:
+            started = calendar.timegm(time.strptime(state["StartedAt"][:19], "%Y-%m-%dT%H:%M:%S"))
+        except (KeyError, TypeError, ValueError):
+            started = 0
+        out[str(c.get("Name") or "").lstrip("/")] = {
+            "running": bool(state.get("Running")), "started": started,
+            "image": c.get("Image") or "", "mounts": {m.get("Destination") for m in c.get("Mounts") or []}}
+    return out
+
+
+def mark_restart(reg):
+    """記下現在的時間：在這之前啟動、還在執行的容器，要重新啟動才會用新的設定（「列出同事和容器」會標出來）。
+    重新啟動時 docker compose 會依新的設定重建容器，所以之後啟動的都已經是新的設定。"""
+    reg["restart_after"] = int(time.time())
+    reg_save(reg)
+
+
+def stale(reg, st):
+    return bool(st and st["running"] and st["started"] < reg.get("restart_after", 0))
+
+
+def image_layers(image):
+    r = run(["docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", image], check=False, capture=True,
+            show=False)
+    try:
+        v = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        v = None
+    return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else None
+
+
+def base_layers():
+    """共用映像每一層的內容雜湊：docker save / load 之後不變，用來確認兩台的 tp-gpu-base 是同一個。"""
+    return image_layers("tp-gpu-base:latest")
+
+
+def extra_stale(rec):
+    """加裝的套件是照另一個（舊的）共用映像打包的？"""
+    return bool(rec) and rec.get("base_layers") != base_layers()
+
+
+def offer_extra_clear(reg):
+    """換了共用映像、每個容器都用新的映像以後：照舊映像打包的加裝套件，問要不要清掉。"""
+    if not extra_stale(extra_record()) or old_base_containers(reg):
+        return
+    say("加裝的套件是照舊的共用映像打包的，現在每個容器都用新的映像，可能不合。")
+    if yes("清掉這些加裝的套件？（還要用的，請在建置用的電腦照新映像重新打包，再裝一次）"):
+        extra_clear()
+
+
+def old_base_containers(reg):
+    """還在用舊的共用映像執行的容器（回傳同事的名稱）。"""
+    layers = base_layers() or []
+    users = active_users(reg)
+    states = container_states([f"tp-gpu-user{u['n']}" for u in users])
+    old = []
+    for u in users:
+        st = states.get(f"tp-gpu-user{u['n']}")
+        if st and st["running"]:
+            img = image_layers(st["image"])
+            if img is None or img[:len(layers)] != layers:
+                old.append(u["name"])
+    return old
+
+
+def busy_idle(users):
+    """把同事的容器分成有程式在跑的 [(同事, 程式)] 和沒有的 [(同事, 程式或 None)]。"""
+    busy, idle = [], []
+    for u in users:
+        progs = programs(f"tp-gpu-user{u['n']}")
+        (busy if progs else idle).append((u, progs))
+    return busy, idle
+
+
+def say_busy(busy, idle):
+    say("有程式在跑的容器：")
+    for u, progs in busy:
+        say(f"  {u['name']}（tp-gpu-user{u['n']}）：{programs_text(progs)}")
+    if idle:
+        say("沒有程式在跑：" + "、".join(u["name"] for u, _ in idle))
+
+
+def restart_containers(what, before_all=None):
+    """重新啟動容器，讓 what 生效：先列出哪些容器有程式在跑（重新啟動會中斷），讓管理員選全部、只重新啟動沒有
+    程式在跑的，或先不要。before_all：全部重新啟動之前要先做的事。回傳有沒有重新啟動任何容器。"""
+    users = active_users(reg_load())
+    if not users or not service_active("tp-gpu.service"):
+        if before_all:              # 容器都停著：下次啟動時就用新的設定
+            before_all()
+        return False
+    if tunnel_open():
+        raise Fail("維護連線未關閉，不能重新啟動容器。")
+    if what:
+        say(f"要重新啟動容器，{what}才會生效。")
+    say("重新啟動會中斷容器裡在跑的程式（workspace 的檔案會留著）。")
+    busy, idle = busy_idle(users)
+    if not busy:
+        say("現在每個容器都沒有程式在跑（重新啟動只會讓 tp 的連線斷一下，同事下次執行 tp 時會重新連上）。")
+        c = "1" if yes("重新啟動所有容器？") else "3"
+    else:
+        say_busy(busy, idle)
+        opts = [("1", "全部重新啟動（上面列出的程式會中斷，請先通知同事）")]
+        if idle:
+            opts.append(("2", "只重新啟動沒有程式在跑的容器"))
+        opts.append(("3", "先不要"))
+        c = choose("要怎麼做？（直接按 Enter 表示先不要）", opts)
+    if c == "1":
+        if before_all:
+            before_all()
+        run(["systemctl", "restart", "tp-gpu.service"])
+        ok("所有容器都重新啟動了")
+        return True
+    if c == "2":
+        compose("up", "-d", "--force-recreate", *[f"tp-gpu-user{u['n']}" for u, _ in idle])
+        run(["python3", "-I", P(f"{BUILD}/check-containers.py"), "--stop"], cwd=P(BUILD))
+        ok("重新啟動了：" + "、".join(u["name"] for u, _ in idle))
+        say("、".join(u["name"] for u, _ in busy) + " 的容器還沒有：程式跑完後，在選單選「重新啟動容器」。")
+        return True
+    say("先不重新啟動：之後在選單選「重新啟動容器」（或 VM 重新開機）時才會生效。")
+    return False
+
+
+def vm_restart():
+    reg = reg_load()
+    users = active_users(reg)
+    if not users:
+        say("（還沒有同事）")
+        return
+    if not service_active("tp-gpu.service"):
+        say("tp-gpu.service 沒有在執行：容器都停著。")
+        if yes("啟動所有容器？"):
+            offer_extra_clear(reg)
+            run(["systemctl", "start", "tp-gpu.service"])
+        return
+    states = container_states([f"tp-gpu-user{u['n']}" for u in users])
+    todo = [u["name"] for u in users if stale(reg, states.get(f"tp-gpu-user{u['n']}"))]
+    if todo:
+        say("新的設定還沒生效的容器：" + "、".join(todo))
+    if restart_containers("新的設定" if todo else ""):
+        run(["docker", "image", "prune", "-f"])
+        offer_extra_clear(reg)
+
+
+def vm_kit_pending(expected_reg=None):
+    """VM 裝的容器設定、systemd 服務檔、compose.yaml 和這份設定包的不同嗎？"""
+    files = [(os.path.join(KIT, "container", rel), f"{BUILD}/{rel}") for rel in CONTAINER_FILES if rel != "compose.yaml"]
+    files += [(os.path.join(KIT, "container", "systemd", u), f"/etc/systemd/system/{u}") for u in UNITS]
+    if any(read_text(P(dst)) != read_text(src) for src, dst in files):
+        return True
+    return read_text(P(f"{BUILD}/compose.yaml")) != compose_text(reg_load() if expected_reg is None else expected_reg)
+
+
+def vm_kit():
+    reg = reg_load()
+    say(f"把這個資料夾（{KIT}）container/ 裡的檔案裝到 {BUILD} 和 /etc/systemd/system，重新產生 compose.yaml。")
+    say("容器的設定有改時，重建每位同事的映像，再重新啟動容器（會先列出哪些容器有程式在跑，讓你選）。")
+    if not yes("執行？"):
+        return
+    before = {f: read_text(P(f"{BUILD}/{f}")) for f in REBUILD_FILES | {"compose.yaml"}}
+    changed = install_container_files()
+    units = install_units()
+    if units:
+        run(["systemctl", "daemon-reload"])
+    if write_file(f"{BUILD}/compose.yaml", compose_text(reg)):
+        changed.append("compose.yaml")
+    if not changed and not units:
+        ok("和已經裝的相同，不用做什麼")
+        return
+    ok("更新了：" + "、".join(changed + [f"/etc/systemd/system/{u}" for u in units]))
+    if {"firewall.sh", "check-containers.py"} & set(changed):
+        say("防火牆和設定檢查的新版本，每分鐘的自動檢查（tp-gpu-firewall.timer）會用上。用新的檢查看一次現在的容器：")
+        run(["python3", "-I", P(f"{BUILD}/check-containers.py")], check=False, cwd=P(BUILD))
+    # 只差在說明文字（# 開頭的行、行尾的 # 說明）的，映像和容器的設定都一樣：不用重建、不用重新啟動
+    real = {f for f in changed if f not in before or no_notes(before[f]) != no_notes(read_text(P(f"{BUILD}/{f}")))}
+    notes = sorted((REBUILD_FILES | {"compose.yaml"}) & set(changed) - real)
+    if notes:
+        say(f"{'、'.join(notes)} 只改了說明文字：不用為它們重建映像或重新啟動容器。")
+    rebuild = REBUILD_FILES & real
+    if active_users(reg) and (rebuild or "compose.yaml" in real):
+        if rebuild:
+            compose("build")
+        mark_restart(reg)
+        if restart_containers("新的設定") and rebuild:
+            run(["docker", "image", "prune", "-f"])
+
+
+# ---- 加裝的 Python 套件 ----
+def norm_name(name):
+    """套件名稱的正規化（PEP 503）：Scikit_Learn → scikit-learn。"""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def dist_infos(site):
+    """site 目錄裡裝了哪些套件：{正規化的名稱: 版本}（讀 *.dist-info/METADATA 的標頭）。"""
+    found = {}
+    for d in sorted(os.listdir(site)) if os.path.isdir(site) else []:
+        if not d.endswith(".dist-info"):
+            continue
+        head = {}
+        for line in (read_text(os.path.join(site, d, "METADATA")) or "").splitlines():
+            if not line:
+                break
+            k, sep, v = line.partition(": ")
+            if sep:
+                head.setdefault(k, v.strip())
+        if head.get("Name") and head.get("Version"):
+            found[norm_name(head["Name"])] = head["Version"]
+    return found
+
+
+def extra_record():
+    """目前加裝的套件的紀錄（EXTRA/installed.json，容器裡是 /opt/tp-extra/installed.json）；沒有時回傳 None。"""
+    try:
+        rec = json.loads(read_text(P(EXTRA + "/installed.json")) or "null")
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) and isinstance(rec.get("packages"), dict) else None
+
+
+def extra_summary(rec):
+    req = rec.get("requested") or sorted(rec["packages"])
+    return f"{'、'.join(map(str, req))}，連同相依的套件共 {len(rec['packages'])} 個"
+
+
+def pkgs_text(pkgs):
+    return "、".join(f"{k} {v}" for k, v in sorted(pkgs.items()))
+
+
+def extract_extra(path, dest):
+    """解開建置用的電腦打包的加裝套件到 dest，回傳 manifest。只接受 manifest.json 和 site/ 底下的一般檔案、目錄，
+    解開後擁有者一律是 root，只有 root 能修改。"""
+    try:
+        with tarfile.open(path, "r:gz") as tar:
+            members = tar.getmembers()
+            for m in members:
+                parts = m.name.split("/")
+                good = (m.name == "manifest.json" and m.isfile()) or (parts[0] == "site" and (m.isfile() or m.isdir()))
+                if not good or any(x in ("", ".", "..") for x in parts) or m.mode & ~0o777:
+                    raise Fail(f"{path} 裡有不該有的東西（{m.name}）：不是 gpu-side.py build 打包的加裝套件")
+            tar.extractall(dest, members=members, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise Fail(f"{path} 解不開：{e}") from None
+    site = os.path.join(dest, "site")
+    if not os.path.isdir(site):
+        raise Fail(f"{path} 裡沒有 site/：不是 gpu-side.py build 打包的加裝套件")
+    for root, _, files in os.walk(site):
+        for p, is_dir in [(root, True)] + [(os.path.join(root, f), False) for f in files]:
+            if not TEST:
+                os.lchown(p, 0, 0)
+            os.chmod(p, 0o755 if is_dir or os.lstat(p).st_mode & 0o111 else 0o644)
+    try:
+        man = json.loads(read_text(os.path.join(dest, "manifest.json")) or "null")
+    except ValueError:
+        man = None
+    if not (isinstance(man, dict) and man.get("format") == 1 and isinstance(man.get("requested"), list)
+            and isinstance(man.get("base_layers"), list) and isinstance(man.get("packages"), dict)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in man["packages"].items())):
+        raise Fail(f"{path} 的 manifest.json 不對：不是這一版 gpu-side.py build 打包的")
+    return man
+
+
+def vm_extra():
+    rec = extra_record()
+    say(f"目前加裝的套件（{rec.get('installed', '?')} 裝的）：{extra_summary(rec)}" if rec else "目前沒有加裝的套件。")
+    opts = [("1", f"裝新的一份（建置用的電腦產生的 {EXTRA_FILE}，取代目前的）")]
+    if rec or os.path.lexists(P(EXTRA + "/site")):
+        opts.append(("2", "全部清掉"))
+    c = choose("加裝的 Python 套件：要做什麼？（直接按 Enter 取消）", opts)
+    if c == "1":
+        extra_install()
+    elif c == "2" and yes("清掉所有加裝的套件？容器裡在跑的程式，之後才載入這些套件的部分會出錯", False):
+        extra_clear()
+
+
+def extra_install():
+    reg = reg_load()
+    users = active_users(reg)
+    if users and f"{EXTRA}:/opt/tp-extra:ro" not in (read_text(P(f"{BUILD}/compose.yaml")) or ""):
+        warn("容器的設定還沒有掛加裝套件的目錄（/opt/tp-extra）：請先在選單選「套用新版的設定包」，"
+             "容器重新啟動後才看得到。")
+    path = ask_moved_file(EXTRA_FILE, "加裝套件的檔案")
+    layers = base_layers()
+    if layers is None:
+        raise Fail("這台 VM 還沒有 tp-gpu-base:latest：先載入共用映像")
+    new = P(EXTRA_NEW)
+    shutil.rmtree(new, ignore_errors=True)
+    mkdir(EXTRA_NEW, 0o700)
+    try:
+        man = extract_extra(path, new)
+        if man["base_layers"] != layers:
+            raise Fail("這一份是照另一個共用映像打包的，和這台 VM 的 tp-gpu-base 不同。請在建置用的電腦重新打包："
+                       "那台的 tp-gpu-base 要是搬進這台 VM 的同一個（換過共用映像的話，兩邊都換好再打包）")
+        if dist_infos(os.path.join(new, "site")) != man["packages"]:
+            raise Fail("檔案裡裝好的套件和它的清單對不上：請在建置用的電腦重新打包")
+        old = (extra_record() or {}).get("packages") or {}
+        pkgs = man["packages"]
+        added = {k: v for k, v in pkgs.items() if k not in old}
+        removed = {k: v for k, v in old.items() if k not in pkgs}
+        changed = {k: (old[k], v) for k, v in pkgs.items() if k in old and old[k] != v}
+        say(f"這一份（{man.get('made', '?')} 打包）：{extra_summary(man)}")
+        if added:
+            say("  加上：" + pkgs_text(added))
+        if changed:
+            say("  換版本：" + "、".join(f"{k} {a} → {b}" for k, (a, b) in sorted(changed.items())))
+        if removed:
+            say("  拿掉：" + pkgs_text(removed))
+        if not (added or changed or removed):
+            say("  和目前裝的相同。")
+        if changed or removed:
+            warn("容器裡在跑的程式，如果已經用到要換版本或拿掉的套件，之後才載入的部分可能出錯。")
+        if changed:
+            say(f"  不想換版本時，在建置用的電腦的 container/{EXTRA_REQ} 寫明版本（例如 lightgbm==4.5.0），重新打包。")
+        old_ctr = old_base_containers(reg)
+        if old_ctr:
+            warn(f"{'、'.join(old_ctr)} 的容器還在用舊的共用映像（還沒重新啟動）：這一份是照新映像打包的，"
+                 "它們也看得到，但可能不合。請在選單選「重新啟動容器」。")
+        states = container_states([f"tp-gpu-user{u['n']}" for u in users])
+        later = [u["name"] for u in users if (st := states.get(f"tp-gpu-user{u['n']}")) and st["running"]
+                 and "/opt/tp-extra" not in st["mounts"]]
+        if later:
+            warn(f"{'、'.join(later)} 的容器是在掛上 /opt/tp-extra 之前啟動的：要重新啟動才看得到加裝的套件。")
+        if not yes("換上這一份？", not (changed or removed)):
+            say("沒有換。")
+            return
+        mkdir(EXTRA)
+        site = P(EXTRA + "/site")
+        if os.path.lexists(site):
+            os.rename(site, os.path.join(new, "old-site"))     # 兩次改名之間只有一瞬間：容器不會看到裝到一半的
+        os.rename(os.path.join(new, "site"), site)
+        write_file(EXTRA + "/installed.json", json.dumps(dict(man, installed=time.strftime("%Y-%m-%d %H:%M")),
+                                                         ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+    log(f"加裝套件：{pkgs_text(man['packages'])}")
+    ok("換好了：容器裡馬上能用，不用重新啟動或重新連線（已經在跑的程式，要重新執行才會用到新加的套件）")
+    say(f"{path} 可以刪掉了（rm {shlex.quote(path)}）。")
+
+
+def extra_clear():
+    site = P(EXTRA + "/site")
+    if os.path.lexists(site):
+        new = P(EXTRA_NEW)
+        shutil.rmtree(new, ignore_errors=True)
+        mkdir(EXTRA_NEW, 0o700)
+        os.rename(site, os.path.join(new, "old-site"))     # 先整個移走：容器一次就看不到整份，不會看到刪到一半的
+        shutil.rmtree(new)
+    if os.path.exists(P(EXTRA + "/installed.json")):
+        os.remove(P(EXTRA + "/installed.json"))
+    log("清掉加裝的套件")
+    ok("已清掉加裝的套件")
+
+
+def vm_upgrade():
+    if not service_active("tp-gpu.service"):
+        need_tunnel()
+    say("更新期間 VM 連得到四個安裝套件的網站，所以先停止所有容器（正在跑的任務會中斷）。")
+    users = active_users(reg_load())
+    if users and service_active("tp-gpu.service"):
+        busy, idle = busy_idle(users)
+        if busy:
+            say_busy(busy, idle)
+            say("要等程式跑完的話，這次先回答 n，之後再來更新（「列出同事和容器」也看得到誰有程式在跑）。")
+        else:
+            say("現在每個容器都沒有程式在跑。")
+    if not yes("繼續？", False):
+        return
+    run(["systemctl", "stop", "tp-gpu.service"])
+    if not tunnel_open():
+        say("容器服務已停止。請依下列指示開啟維護連線，登入後再次選 7。")
+        need_tunnel()
+    with AptProxy():
+        apt_get("update")
+        apt_get("full-upgrade", "-y")
+    if os.path.exists(P("/run/reboot-required")):
+        say("有核心或驅動的更新，要重新開機。容器先停著，重新開機後會自動啟動。")
+        reboot_now(VM_AGAIN)
+    loaded = (read_text(P("/sys/module/nvidia/version")) or "").strip()
+    if loaded:
+        installed = (run(["modinfo", "-F", "version", "nvidia"], check=False, capture=True, show=False).stdout
+                     or "").strip()
+        if installed and installed != loaded:
+            say(f"NVIDIA 驅動更新了（載入的是 {loaded}，裝好的是 {installed}）：不重新開機，容器會用不了 GPU。容器先停著，重新開機後會自動啟動。")
+            reboot_now(VM_AGAIN)
+    if any(u.get("active") for u in reg_load()["users"]):
+        if tunnel_open():
+            say("維護通道尚未關閉，容器維持停止。退出此連線後，用一般連線重新登入 VM，選 11 啟動。")
+            return
+        run(["systemctl", "start", "tp-gpu.service"])
+    ok("更新完成")
+
+
+def check_data_dir(x):
+    """/data 的來源：/srv/tp-gpu 底下的子目錄，不能是設定包、某位同事的目錄或它們的上層。"""
+    if x == "-":
+        return None
+    m = re.fullmatch(r"/srv/tp-gpu/([A-Za-z0-9._-]+)(/[A-Za-z0-9._-]+)*/?", x)
+    real = os.path.realpath(P(x))
+    root = os.path.realpath(P("/srv/tp-gpu"))
+    if (not m or m.group(1) in (".", "..") or re.fullmatch(r"build|user\d+|users\.json", m.group(1))
+            or ".." in x.split("/") or not os.path.isdir(P(x))
+            or os.path.commonpath([real, root]) != root or real == root
+            or os.path.relpath(real, root).split(os.sep)[0] != m.group(1)
+            or re.fullmatch(r"extra(-new)?", m.group(1))):
+        return ("要是 /srv/tp-gpu/ 底下已經存在的子目錄（例如 /srv/tp-gpu/datasets），"
+                "不能是 build、extra 或某位同事的目錄")
+    return None
+
+
+def vm_data():
+    reg = reg_load()
+    say("核准給容器用的資料會以唯讀掛在每個容器的 /data。放在這裡的資料會被 Claude 讀到、送到 Anthropic 處理，請先核准。")
+    v = ask("資料目錄（要在 /srv/tp-gpu/ 底下；輸入 - 表示不掛）", reg.get("data") or "-", check=check_data_dir)
+    reg["data"] = "" if v == "-" else v.rstrip("/")
+    reg_save(reg)
+    if write_file(f"{BUILD}/compose.yaml", compose_text(reg)):
+        mark_restart(reg)
+        restart_containers("新的 /data 設定")
+
+
+def vm_limits():
+    reg = reg_load()
+    reg["mem_gb"] = ask_mem(reg["mem_gb"])
+    n = cpu_count()
+    reg["cpus"] = int(ask(f"每個容器最多用幾個 CPU（這台 VM 有 {n} 個；0 表示不限制）", reg["cpus"],
+                          check=lambda v: None if v.isdigit() and int(v) <= n else f"要是 0 到 {n} 之間的整數"))
+    reg_save(reg)
+    if write_file(f"{BUILD}/compose.yaml", compose_text(reg)):
+        mark_restart(reg)
+        restart_containers("新的資源上限")
+
+
+# ======================================================================
+# 建置用的電腦
+# ======================================================================
+CUDA_CHOICES = [
+    ("1", "CUDA 12.6（預設；VM 的驅動支援 12.6 以上）", None, None),
+    ("2", "CUDA 12.8（VM 的驅動支援 12.8 以上）", "nvidia/cuda:12.8.1-runtime-ubuntu24.04",
+     "https://download.pytorch.org/whl/cu128"),
+]
+
+
+def build_role():
+    global ROLE
+    ROLE = "build"
+    say("==== 建置用的電腦（建置共用映像 tp-gpu-base，或打包加裝的 Python 套件）====")
+    say("建置時要從 Docker Hub、PyPI、download.pytorch.org 下載並執行套件的安裝步驟，")
+    say("所以請在可以上網、沒有內部資料的電腦上做。GPU 伺服器和 VM 都不用連到這些網站。")
+    engine = run(["docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"],
+                 check=False, capture=True, show=False)
+    if engine.returncode:
+        raise Fail("無法連線到 Docker，請確認建置帳號有權使用 Docker。")
+    if (engine.stdout or "").strip() not in ("linux/amd64", "linux/x86_64"):
+        raise Fail("此 GPU VM 為 amd64。請在 Linux amd64 Docker 引擎上製作對應的共用映像。")
+    c = choose("要做什麼？", [
+        ("1", "建置完整的共用映像 tp-gpu-base（第一次、換 CUDA 或 PyTorch、加系統套件、定期更新）"),
+        ("2", f"只打包 container/{EXTRA_REQ} 列的 Python 套件（小檔案：VM 不用換映像，容器不用重新啟動）")])
+    if c == "q":
+        raise Stop("沒有選要做什麼")
+    if c == "2":
+        build_extra()
+    else:
+        build_base()
+
+
+def build_base():
+    try:
+        extra = read_extra_req(os.path.join(KIT, "container", EXTRA_REQ))
+    except Fail:
+        extra = []
+    if extra:
+        say(f"container/{EXTRA_REQ} 列了加裝的套件：{'、'.join(extra)}。")
+        say("VM 換上新的共用映像時，照舊映像打包的加裝套件要清掉。要一直用的，建議先移到 requirements.txt 再建置；")
+        say("或建置完再選 2，照新映像重新打包一份。")
+        if not yes("繼續建置？"):
+            raise Stop("先不建置")
+    c = choose("VM 裡的驅動支援到哪個 CUDA 版本？（在 VM 執行 nvidia-smi，看右上角的 CUDA Version；"
+               "還不知道就選 1）", [(k, t) for k, t, _, _ in CUDA_CHOICES])
+    if c == "q":
+        raise Stop("沒有選 CUDA 版本")
+    _, _, base, index = next(x for x in CUDA_CHOICES if x[0] == c)
+    args = []
+    if base:
+        args = ["--build-arg", f"BASE_IMAGE={base}", "--build-arg", f"TORCH_INDEX_URL={index}"]
+    if yes("全部重新下載，不用上次建置留下的快取？（定期更新系統套件、PyTorch 時選 y；"
+           "只改了 requirements.txt 選 n：沿用上次下載的 PyTorch 和系統套件，快很多）", False):
+        args += ["--pull", "--no-cache"]
+    out = os.path.abspath("tp-gpu-base.tar.gz")
+    run(["docker", "build", "-f", "Dockerfile.base", "-t", "tp-gpu-base:latest", *args, "."],
+        cwd=os.path.join(KIT, "container"))
+    say(f"  $ docker save tp-gpu-base:latest | gzip > {out}")
+    try:
+        # Keep all temporary data private and away from the final filename until success.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(out), prefix=".tp-export-") as work:
+            partial = os.path.join(work, "image.gz")
+            proc = subprocess.Popen(["docker", "save", "tp-gpu-base:latest"], stdout=subprocess.PIPE)
+            try:
+                with proc.stdout as pipe, gzip.open(partial, "wb", compresslevel=6) as stream:
+                    shutil.copyfileobj(pipe, stream, length=1024 * 1024)
+                if proc.wait() != 0:
+                    raise Fail("docker save 失敗，未替換先前映像。請檢查 Docker 後重試。")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            os.replace(partial, out)
+    except OSError as e:
+        raise Fail("共用映像匯出失敗，請核實剩餘空間與權限後重試：" + str(e)) from e
+    digest = sha256_file(out)
+    log(f"建置 {out}，SHA-256 {digest}")
+    ok(f"共用映像存成 {out}")
+    say(f"SHA-256：{digest}")
+    say("把這個檔案搬到 GPU 伺服器，再 scp 進 VM（tpadmin 的家目錄）。VM 裡的 gpu-side.py 會要你貼上這個 SHA-256。")
+
+
+# requirements-extra.txt 的一行：套件名稱，可以加 [extras] 和版本條件。不接受網址、路徑和 pip 的選項。
+REQ_RE = re.compile(r"(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?"
+                    r"(?:(?:===|==|!=|~=|<=|>=|<|>)[A-Za-z0-9.*+!_-]+(?:,(?:===|==|!=|~=|<=|>=|<|>)[A-Za-z0-9.*+!_-]+)*)?")
+PYPI = "https://pypi.org/simple"
+# 要和 PyTorch 同一個來源（TORCH_INDEX_URL）、同一版 CUDA 的套件：只能在完整重建時加（Dockerfile.base 的 TORCH_PACKAGES）
+TORCH_FAMILY = {"torch", "torchvision", "torchaudio", "triton"}
+PKG_LIST = ("import importlib.metadata as m, json, platform, re\n"
+            "print(json.dumps({'python': platform.python_version(), 'packages': {re.sub(r'[-_.]+', '-', "
+            "d.metadata['Name']).lower(): d.version for d in m.distributions() if d.metadata['Name']}}))")
+
+
+def read_extra_req(path):
+    """requirements-extra.txt：一行一個套件，# 之後是註解。"""
+    reqs = []
+    for i, line in enumerate((read_text(path) or "").splitlines(), 1):
+        line = re.sub(r"\s+", "", line.split("#", 1)[0])
+        if not line:
+            continue
+        if not REQ_RE.fullmatch(line):
+            raise Fail(f"{path} 第 {i} 行看不懂：{line}（只能寫套件名稱和版本，例如 lightgbm 或 lightgbm==4.5.0）")
+        reqs.append(line)
+    return reqs
+
+
+def base_python(*args, network=False, mounts=(), user="65534:65534", capture=True, show=True):
+    """在拋棄式的 tp-gpu-base 容器裡執行 /opt/venv/bin/python3：系統檔案唯讀、沒有特權。"""
+    cmd = ["docker", "run", "--rm", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges", "--user", user, "-e", "HOME=/tmp", "-e", "PIP_CONFIG_FILE=/dev/null"]
+    if not network:
+        cmd += ["--network", "none"]
+    for host, ctr, ro in mounts:
+        cmd += ["-v", f"{host}:{ctr}" + (":ro" if ro else "")]
+    return run(cmd + ["--entrypoint", "/opt/venv/bin/python3", "tp-gpu-base:latest", "-I", *args], capture=capture,
+               show=show)
+
+
+def json_out(r, what):
+    try:
+        v = json.loads(r.stdout or "")
+    except ValueError:
+        v = None
+    if not isinstance(v, dict):
+        raise Fail(f"看不懂{what}：{(r.stdout or '').strip()[:200]}")
+    return v
+
+
+def build_extra():
+    path = os.path.join(KIT, "container", EXTRA_REQ)
+    reqs = read_extra_req(path)
+    if not reqs:
+        raise Stop(f"{path} 還沒有列任何套件：一行一個，例如 lightgbm 或 lightgbm==4.5.0")
+    names = {norm_name(REQ_RE.match(r).group("name")): r for r in reqs}
+    torch = sorted(set(names) & TORCH_FAMILY)
+    if torch:
+        raise Fail(f"{'、'.join(torch)} 要和 PyTorch 同一個來源、同一版 CUDA：請加在 Dockerfile.base 的 TORCH_PACKAGES，"
+                   "完整重建共用映像")
+    layers = base_layers()
+    if layers is None:
+        raise Fail("這台沒有 tp-gpu-base:latest：要在建置共用映像的那台電腦打包，而且 VM 裡的共用映像要是那台最後建置的這一個")
+    say("要加裝的套件：" + "、".join(reqs))
+    say("讀取共用映像裡現有的套件…")
+    base = json_out(base_python("-c", PKG_LIST, show=False), "共用映像裡的套件清單")
+    have = [f"{r}（已經有 {base['packages'][n]}）" for n, r in names.items() if n in base["packages"]]
+    if have:
+        raise Fail(f"共用映像裡已經有：{'、'.join(have)}。請從 {path} 拿掉"
+                   "（要換版本的話，改 requirements.txt，完整重建共用映像）")
+    say("找出要下載的套件（以映像裡現有的版本為準）…")
+    report = json_out(base_python("-m", "pip", "install", "--dry-run", "--quiet", "--report", "-",
+                                  "--only-binary=:all:", "--no-cache-dir", "--disable-pip-version-check",
+                                  "--index-url", PYPI, *reqs, network=True), "pip 的結果")
+    pkgs = {}
+    for item in report.get("install") or []:
+        meta, info = item.get("metadata") or {}, item.get("download_info") or {}
+        name, version, url = norm_name(meta.get("name") or ""), meta.get("version") or "", info.get("url") or ""
+        arch = info.get("archive_info") or {}
+        sha = (arch.get("hashes") or {}).get("sha256") or (arch.get("hash") or "").partition("sha256=")[2]
+        if not (name and version and url.endswith(".whl") and re.fullmatch(r"[0-9a-f]{64}", sha or "")):
+            raise Fail(f"看不懂 pip 的結果：{name or '?'} {version or '?'} {url or '?'}")
+        pkgs[name] = (version, sha)
+    clash = [f"{n} {base['packages'][n]} → {v}" for n, (v, _) in sorted(pkgs.items()) if n in base["packages"]]
+    if clash:
+        raise Fail("要換掉共用映像裡的套件，加裝做不到：" + "、".join(clash) + "。請改 requirements.txt，完整重建共用映像"
+                   "（或在 requirements-extra.txt 指定和映像相容的版本）")
+    torch = sorted(set(pkgs) & TORCH_FAMILY)
+    if torch:
+        raise Fail(f"會一起裝上 {'、'.join(torch)}：這些要和 PyTorch 同一個來源，請完整重建共用映像")
+    if not pkgs:
+        raise Fail("沒有要下載的套件")
+    say("要打包的套件（連同相依的）：" + "、".join(f"{n} {v}" for n, (v, _) in sorted(pkgs.items())))
+    work = tempfile.mkdtemp(prefix="tp-gpu-extra-")
+    try:
+        lock, site = os.path.join(work, "lock.txt"), os.path.join(work, "site")
+        with open(lock, "w", encoding="utf-8") as f:
+            f.writelines(f"{n}=={v} --hash=sha256:{sha}\n" for n, (v, sha) in sorted(pkgs.items()))
+        os.mkdir(site)
+        # 只下載上面列出的檔案（每個都核對 PyPI 給的 SHA-256），裝進 site/：只解開 wheel，不執行套件的程式
+        base_python("-m", "pip", "install", "--no-deps", "--only-binary=:all:", "--require-hashes", "--no-cache-dir",
+                    "--disable-pip-version-check", "--index-url", PYPI, "--target", "/tp/site", "-r", "/tp/lock.txt",
+                    network=True, user=f"{os.getuid()}:{os.getgid()}", capture=False,
+                    mounts=[(lock, "/tp/lock.txt", True), (site, "/tp/site", False)])
+        want = {n: v for n, (v, _) in pkgs.items()}
+        if dist_infos(site) != want:
+            raise Fail("裝好的套件和預期的不同：" + pkgs_text(dist_infos(site)))
+        man = {"format": 1, "made": time.strftime("%Y-%m-%d %H:%M"), "requested": reqs, "packages": want,
+               "base_layers": layers, "python": base["python"]}
+        out = os.path.abspath(EXTRA_FILE)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(out), prefix=".tp-export-") as stage:
+            partial = os.path.join(stage, "extra.gz")
+            write_extra_tar(partial, man, site)
+            os.replace(partial, out)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    digest = sha256_file(out)
+    log(f"打包加裝套件 {out}，SHA-256 {digest}：{pkgs_text(want)}")
+    ok(f"加裝套件存成 {out}（{os.path.getsize(out) / 1e6:.0f} MB）")
+    say(f"SHA-256：{digest}")
+    say("和共用映像一樣搬進 VM（先到 GPU 伺服器，再 scp 進 VM 的 tpadmin 家目錄），在 VM 的選單選「加裝 Python 套件」，"
+        "貼上這個 SHA-256。裝好馬上能用：VM 不用換映像，容器也不用重新啟動。")
+
+
+def write_extra_tar(dst, man, site):
+    """manifest.json 加上 site/：檔案的擁有者一律記成 root，權限只有 755、644 兩種。"""
+    def norm(ti):
+        if not (ti.isfile() or ti.isdir()):
+            raise Fail(f"pip 裝出了不是一般檔案的 {ti.name}：不支援")
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        ti.mode = 0o755 if ti.isdir() or ti.mode & 0o111 else 0o644
+        return ti
+    data = (json.dumps(man, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode()
+    try:
+        with tarfile.open(dst, "w:gz") as tar:
+            ti = tarfile.TarInfo("manifest.json")
+            ti.size, ti.mode, ti.mtime, ti.uname, ti.gname = len(data), 0o644, int(time.time()), "root", "root"
+            tar.addfile(ti, io.BytesIO(data))
+            tar.add(site, arcname="site", filter=norm)
+    except BaseException:
+        if os.path.exists(dst):
+            os.remove(dst)
+        raise
+
+
+# ======================================================================
+# 移除這台的 tp 設定（sudo python3 -I gpu-side.py remove）
+# ======================================================================
+
+def shell_value(path, key):
+    """KEY=VALUE 格式的設定檔裡 key 的值（最後一個為準）；沒有是 None。"""
+    m = re.findall(rf"^\s*{key}=(.*)$", read_text(P(path)) or "", re.M)
+    return m[-1].strip().strip("'\"") if m else None
+
+
+def restore_vars(path, keys):
+    """set_shell_vars 改過的設定檔：keys 改回 .tp-bak 裡的值（備份裡沒有的，刪掉那一行），其他內容不動。"""
+    old = (read_text(P(path + ".tp-bak")) or "").splitlines()
+    cur = (read_text(P(path)) or "").splitlines()
+    for k in keys:
+        was = [line for line in old if re.match(rf"\s*{k}=", line)]
+        idx = [i for i, line in enumerate(cur) if re.match(rf"\s*{k}=", line)]
+        if idx and was:
+            cur[idx[-1]] = was[-1]
+        elif idx:
+            del cur[idx[-1]]
+    write_file(path, "".join(line + "\n" for line in cur))
+    rm_path(path + ".tp-bak")
+
+
+def nft_table(table):
+    if not shutil.which("nft"):
+        return False
+    return run(["nft", "list", "table", *table.split()], check=False, capture=True, show=False).returncode == 0
+
+
+# ---- GPU 伺服器 ----
+
+def other_hugepages():
+    """這個腳本之外的 sysctl 設定檔裡的 vm.nr_hugepages（照 sysctl --system 的順序，最後一個為準）；沒有是 0。"""
+    files = {}
+    for d in ("/usr/lib/sysctl.d", "/lib/sysctl.d", "/usr/local/lib/sysctl.d", "/run/sysctl.d", "/etc/sysctl.d"):
+        try:
+            names = os.listdir(P(d))
+        except OSError:
+            continue
+        for n in names:
+            if n.endswith(".conf") and n != os.path.basename(HUGEPAGES_CONF):
+                files[n] = f"{d}/{n}"       # 同名的檔案以後面的資料夾為準（/etc 最優先）
+    value = 0
+    for path in [files[n] for n in sorted(files)] + ["/etc/sysctl.conf"]:
+        for line in (read_text(P(path)) or "").splitlines():
+            m = re.match(r"\s*-?\s*vm[./]nr_hugepages\s*=\s*(\d+)\s*$", line)
+            if m:
+                value = int(m.group(1))
+    return value
+
+
+def restore_other_vms(st):
+    """設定時限制過 CPU 的其他 VM：改回原來的 cpuset（原來沒有就拿掉），執行中的也馬上改。"""
+    online = (read_text(P("/sys/devices/system/cpu/online")) or "").strip()
+    have = set(domains())
+    ET.register_namespace("libosinfo", "http://libosinfo.org/xmlns/libvirt/domain/1.0")
+    for d, orig in sorted((st.get("other_vms") or {}).items()):
+        text = vm_xml(name=d) if d in have else None
+        if not text:
+            continue
+        root = ET.fromstring(text)
+        v = root.find("vcpu")
+        if v is None:
+            continue
+        if orig:
+            v.set("cpuset", orig)
+        else:
+            v.attrib.pop("cpuset", None)
+        with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-8") as f:
+            f.write(ET.tostring(root, encoding="unicode"))
+            f.flush()
+            run([*VIRSH, "define", f.name], check=False)
+        if dom_running(d) and (orig or online):
+            pin_other_live(d, orig or online)
+        ok(f"{d} 的 CPU 改回{('只用 ' + orig) if orig else '不限制'}")
+
+
+def unreserve(st):
+    """拿掉保留給 VM 的資源：GPU 伺服器自己的程式又可以用所有的 CPU 和大分頁；放掉保留的大分頁。"""
+    rm_path(RESERVE_CONF)
+    if rm_path(HUGEPAGES_CONF):
+        run(["sysctl", "-w", f"vm.nr_hugepages={other_hugepages()}"], check=False)
+    for s in SLICES:
+        f = f"/etc/systemd/system.control/{s}.d/50-AllowedCPUs.conf"
+        if os.path.exists(P(f)):
+            run(["systemctl", "set-property", s, "AllowedCPUs="], check=False)
+            rm_path(f)
+            rmdir_empty(os.path.dirname(f))
+    rmdir_empty("/etc/systemd/system.control")
+    run(["systemctl", "daemon-reload"])
+    for s in SLICES:
+        for name in ("hugetlb.2MB.max", "hugetlb.2MB.rsvd.max"):
+            p = P(f"/sys/fs/cgroup/{s}/{name}")
+            if (read_text(p) or "max").strip() != "max":
+                try:
+                    with open(p, "w") as f:
+                        f.write("max")
+                    log(f"{s} 的 {name} 改回 max")
+                except OSError as e:
+                    warn(f"{s} 的 {name} 改不回 max（{e.strerror}）：重新開機後就會恢復")
+    restore_other_vms(st)
+    st.pop("other_vms", None)
+    save_state(st)
+
+
+def gpu_remove_vm():
+    if dom_running():
+        run([*VIRSH, "shutdown", VM_NAME], check=False)
+        say(f"等 {VM_NAME} 關機（最多 3 分鐘）…")
+        deadline = time.time() + (3 if TEST else 180)
+        while dom_running() and time.time() < deadline:
+            time.sleep(0.2 if TEST else 3)
+        if dom_running():
+            say(f"{VM_NAME} 3 分鐘內沒有關機（可能 VM 裡有程式擋住，或 VM 已經沒有回應）。")
+            if not yes("強制關掉它？（像拔掉電源：VM 裡還沒寫進磁碟的資料會不見）", False):
+                raise Fail(f"{VM_NAME} 還在執行：可以先進 VM 正常關機（sudo poweroff），再執行一次")
+            run([*VIRSH, "destroy", VM_NAME])
+    if run([*VIRSH, "undefine", "--nvram", VM_NAME], check=False).returncode != 0:
+        run([*VIRSH, "undefine", VM_NAME])
+
+
+def stop_vm_proxies():
+    run(["systemctl", "disable", "--now", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]],
+        check=False, show=False)
+    say(f"  $ systemctl disable --now tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    run(["systemctl", "stop", "tp-vm-proxy@*.service"], check=False)
+
+
+def remove_hook(hook):
+    rm_path(hook)
+    rmdir_empty(os.path.dirname(hook))
+    rmdir_empty("/etc/libvirt/hooks")
+    run(["systemctl", "restart", "libvirtd"], check=False)    # 讓 libvirt 不再用這個 hook；執行中的 VM 不受影響
+
+
+def ufw_rules():
+    """ufw 裡設定時加的規則（允許 Switch 連到轉送埠）：[(來源, 目的)]。換過位址留下的舊規則也算；
+    ufw 沒有啟用時 ufw status 不列規則，所以也看 ufw show added。"""
+    if not shutil.which("ufw"):
+        return []
+    ports, ip = f"{PORT_FIRST}:{PORT_LAST}", r"\d+\.\d+\.\d+\.\d+(?:/\d+)?"
+    r = run(["ufw", "show", "added"], check=False, capture=True, show=False)
+    found = re.findall(rf"^ufw allow from ({ip}) to ({ip}) port {ports} proto tcp\s*$", r.stdout or "", re.M)
+    r = run(["ufw", "status"], check=False, capture=True, show=False)
+    found += [(fr, to) for to, fr in re.findall(rf"^({ip}) {ports}/tcp\s+ALLOW(?: IN)?\s+({ip})\s*$", r.stdout or "", re.M)]
+    return sorted(set(found))
+
+
+def remove_vm_firewall():
+    script = "/srv/tp-vm/vm-firewall.sh"
+    run(["sh", P(script) if os.path.exists(P(script)) else os.path.join(KIT, "host", "vm-firewall.sh"), "remove"])
+    rm_path("/etc/default/tp-vm-firewall")
+    rm_path("/run/tp-vm-firewall.lock")
+
+
+def remove_vfio():
+    rm_path(GRUB_DROPIN)
+    rm_path(MODPROBE_CONF)
+    bak = read_text(P(INITRAMFS_MODULES + ".tp-bak"))
+    if bak is not None:
+        had = {line.strip() for line in bak.splitlines()}
+        cur = (read_text(P(INITRAMFS_MODULES)) or "").splitlines()
+        keep = [x for x in cur if not (x.strip() in ("vfio", "vfio_iommu_type1", "vfio_pci") and x.strip() not in had)]
+        write_file(INITRAMFS_MODULES, "".join(x + "\n" for x in keep))
+        rm_path(INITRAMFS_MODULES + ".tp-bak")
+    run(["update-grub"])
+    run(["update-initramfs", "-u", "-k", "all"])
+
+
+def gpu_remove():
+    begin("gpu", "GPU 伺服器：移除這台的 tp 設定", removing=True)
+    st = load_state()
+    items, after = [], []
+    if os.path.exists(P("/etc/systemd/system/tp-vm-guard.timer")) or unit_wants(["tp-vm-guard."]):
+        def guard_off():
+            run(["systemctl", "disable", "--now", "tp-vm-guard.timer"], check=False)
+            run(["systemctl", "stop", "tp-vm-guard.service"], check=False)
+        items.append(("每分鐘的檢查 tp-vm-guard（先停掉，免得移除到一半它又套用回去）", guard_off, None))
+    if vm_exists():
+        items.append((f"VM {VM_NAME}（{'執行中，先正常關機' if dom_running() else '已經關機'}）：刪除它的設定和 UEFI 變數",
+                      gpu_remove_vm, None))
+    disks = [f for f in (DISK, DISK + ".tp-new") if os.path.exists(P(f))]
+    if disks:
+        gb = sum(os.stat(P(f)).st_blocks for f in disks) * 512 / 2 ** 30
+
+        def rm_disks():
+            for f in disks:
+                rm_path(f)
+            after.remove(kept)
+        kept = f"留下的 VM 磁碟：{DISK}。要重新設定時，GPU 伺服器的步驟會直接用這個磁碟（VM 裡的設定和同事的檔案都還在）"
+        after.append(kept)
+        items.append((f"VM 的磁碟 {DISK}：目前佔 {gb:.1f} GB，VM 裡的一切（包括同事的檔案和容器）都在裡面", rm_disks,
+                      f"也刪除 VM 的磁碟 {DISK}？刪了就救不回來（同事的檔案都在裡面）"))
+    dl = [f for f in (SEED, f"{IMAGES}/{IMAGE_FILE}") if os.path.exists(P(f))]
+    if IMAGE_FILE in (read_text(P(f"{IMAGES}/SHA256SUMS")) or ""):
+        dl += [f"{IMAGES}/{n}" for n in ("SHA256SUMS", "SHA256SUMS.gpg") if os.path.exists(P(f"{IMAGES}/{n}"))]
+    if dl:
+        items.append(("下載的 Ubuntu 雲端映像、驗證用的檔案、VM 第一次開機用的設定光碟：" + "、".join(dl),
+                      lambda: [rm_path(f) for f in dl], None))
+    if os.path.exists(P("/etc/systemd/system/tp-vm-proxy@.socket")) or unit_wants(["tp-vm-proxy@"]):
+        items.append((f"轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}（同事連進 VM 的入口；正在用的連線會中斷）",
+                      stop_vm_proxies, None))
+    hook = "/etc/libvirt/hooks/qemu.d/tp-gpu-vm"
+    if os.path.exists(P(hook)):
+        items.append(("libvirt hook（VM 啟動前的檢查；擋下用到保留資源的其他 VM 的也是它）；之後重新啟動 libvirtd",
+                      lambda: remove_hook(hook), None))
+    rules = ufw_rules()
+    if rules:
+        items.append(("ufw 的規則：" + "、".join(f"允許 {fr} 連到 {to} 的 {PORT_FIRST}:{PORT_LAST} 埠" for fr, to in rules),
+                      lambda: [run(["ufw", "delete", "allow", "proto", "tcp", "from", fr, "to", to, "port",
+                                    f"{PORT_FIRST}:{PORT_LAST}"], check=False) for fr, to in rules], None))
+    if os.path.exists(P("/etc/default/tp-vm-firewall")) or nft_table("inet tp_vm"):
+        items.append(("GPU 伺服器的防火牆（nftables 的 inet tp_vm 表）和 /etc/default/tp-vm-firewall",
+                      remove_vm_firewall, None))
+    if net_info("tp-vm") is not None:
+        def drop_net():
+            run([*VIRSH, "net-destroy", "tp-vm"], check=False)
+            run([*VIRSH, "net-undefine", "tp-vm"])
+        items.append(("VM 專用的隔離網路 tp-vm（tpvm0）", drop_net, None))
+    d = net_info("default")
+    if d is not None and d.get("Autostart") != "yes" and (
+            st.get("default_net_off") or "net-autostart --disable default →" in (read_text(P(LOG_FILE)) or "")):
+        def default_on():
+            run([*VIRSH, "net-autostart", "default"], check=False)
+            run([*VIRSH, "net-start", "default"], check=False)
+        items.append(("libvirt 預設的 NAT 網路 default：設定時停用了，改回開機自動啟動，也馬上啟動", default_on, None))
+    drops = [f"/etc/systemd/system.control/{s}.d/50-AllowedCPUs.conf" for s in SLICES]
+    limited = [s for s in SLICES for f in ("hugetlb.2MB.max", "hugetlb.2MB.rsvd.max")
+               if (read_text(P(f"/sys/fs/cgroup/{s}/{f}")) or "").strip() == "0"]
+    if any(os.path.exists(P(f)) for f in (RESERVE_CONF, HUGEPAGES_CONF, *drops)) or limited or st.get("other_vms"):
+        items.append(("保留給 VM 的 CPU 和記憶體：GPU 伺服器自己的程式改回可以用所有的 CPU 和大分頁，放掉保留的大分頁"
+                      + ("；其他 VM 的 CPU 改回原來的設定" if st.get("other_vms") else ""), lambda: unreserve(st), None))
+    lg = "/etc/default/libvirt-guests"
+    if os.path.exists(P(lg + ".tp-bak")):
+        items.append((f"{lg} 的 ON_SHUTDOWN、SHUTDOWN_TIMEOUT 改回設定前的值",
+                      lambda: restore_vars(lg, ("ON_SHUTDOWN", "SHUTDOWN_TIMEOUT")), None))
+    if any(os.path.exists(P(f)) for f in (GRUB_DROPIN, MODPROBE_CONF, INITRAMFS_MODULES + ".tp-bak")):
+        def no_vfio():
+            remove_vfio()
+            after.append("要重新開機（sudo reboot），顯示卡才會回到 GPU 伺服器原本的驅動；在那之前它還是由 vfio-pci 接管")
+        items.append(("GPU 直通的開機設定（IOMMU、vfio-pci.ids、vfio-pci 先載入），再執行 update-grub、update-initramfs",
+                      no_vfio, None))
+    units = [f"/etc/systemd/system/{u}" for u in ("tp-vm-guard.service", "tp-vm-guard.timer", "tp-vm-proxy@.service",
+                                                   "tp-vm-proxy@.socket")]
+    if any(os.path.exists(P(f)) for f in units) or os.path.isdir(P("/srv/tp-vm")):
+        def rm_units():
+            for f in units + unit_wants(["tp-vm-guard.", "tp-vm-proxy@"]) + ["/srv/tp-vm"]:
+                rm_path(f)
+            run(["systemctl", "daemon-reload"])
+        items.append(("systemd 的單元檔（tp-vm-guard、tp-vm-proxy@）和 /srv/tp-vm（防火牆和檢查程式）", rm_units, None))
+    old, notes = dbg_found()
+    items += old + removed_state("gpu")
+    pkgs = st.get("pkgs") or [p for p in HOST_PKGS if pkg_installed(p)]
+    if pkgs:
+        notes.append(f"{'設定時裝的' if st.get('pkgs') else '設定時可能裝了的'}套件不會移除（libvirt 上也許還有別的 VM）："
+                     f"{' '.join(pkgs)}。不需要的話：sudo apt-get remove {' '.join(pkgs)}")
+    notes.append("BIOS 的設定（VT-d、Above 4G Decoding 等）沒有改，要改回請自己進 BIOS")
+    if remove_all("GPU 伺服器", items, notes):
+        for a in after:
+            say(a)
+
+
+# ---- VM（tp-gpu-vm）----
+
+def tp_containers():
+    if not shutil.which("docker"):
+        return []
+    r = run(["docker", "ps", "-a", "--filter", "name=^tp-gpu-user", "--format", "{{.Names}}"],
+            check=False, capture=True, show=False)
+    return sorted(x for x in (r.stdout or "").split() if re.fullmatch(r"tp-gpu-user\d+", x))
+
+
+def remove_vm_units():
+    run(["systemctl", "disable", "--now", "tp-gpu-firewall.timer"], check=False)
+    run(["systemctl", "disable", "--now", "tp-gpu.service"], check=False)     # 停止時也會停掉容器
+    run(["systemctl", "stop", "tp-gpu-firewall.service"], check=False)
+    for f in [f"/etc/systemd/system/{u}" for u in UNITS] + unit_wants(["tp-gpu.service", "tp-gpu-firewall."]):
+        rm_path(f)
+    run(["systemctl", "daemon-reload"])
+
+
+def remove_containers():
+    if os.path.exists(P(f"{BUILD}/compose.yaml")):
+        run(["docker", "compose", "down", "--remove-orphans"], cwd=P(BUILD), check=False)
+    left = tp_containers()
+    if left:
+        run(["docker", "rm", "-f", *left])
+
+
+def remove_gpu_firewall():
+    script = f"{BUILD}/firewall.sh"
+    run(["sh", P(script) if os.path.exists(P(script)) else os.path.join(KIT, "container", "firewall.sh"), "remove"])
+    rm_path("/etc/default/tp-gpu-firewall")
+    rm_path("/run/tp-gpu-firewall.lock")
+
+
+def vm_remove_all():
+    begin("vm", "VM（tp-gpu-vm）：移除這台的 tp 設定", removing=True)
+    items = []
+    if any(os.path.exists(P(f"/etc/systemd/system/{u}")) for u in UNITS) or unit_wants(["tp-gpu.service",
+                                                                                         "tp-gpu-firewall."]):
+        items.append(("服務 tp-gpu.service、tp-gpu-firewall.timer（開機時啟動容器、定時檢查防火牆）和它們的單元檔",
+                      remove_vm_units, None))
+    names = tp_containers()
+    if names or os.path.exists(P(f"{BUILD}/compose.yaml")):
+        busy = [n for n in names if programs(n)]
+        items.append((f"同事的容器（{len(names)} 個）和容器的網路"
+                       + (f"：{'、'.join(busy)} 裡有程式在跑，會被停掉" if busy else ""), remove_containers, None))
+    if os.path.exists(P("/etc/default/tp-gpu-firewall")) or nft_table("inet tp_gpu"):
+        items.append(("VM 的防火牆（nftables 的 inet tp_gpu 表）和 /etc/default/tp-gpu-firewall", remove_gpu_firewall, None))
+    imgs = []
+    if shutil.which("docker"):
+        r = run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"], check=False, capture=True, show=False)
+        imgs = sorted(x for x in (r.stdout or "").split() if re.fullmatch(r"tp-gpu-(base|user\d+):\S+", x))
+    if imgs:
+        def rm_images():
+            run(["docker", "image", "rm", *imgs], check=False)
+            run(["docker", "image", "prune", "-f"], check=False)     # 換映像時留下、沒有名稱的舊映像
+        items.append(("映像：" + "、".join(imgs), rm_images, None))
+    base = "/srv/tp-gpu"
+    entries = sorted(os.listdir(P(base))) if os.path.isdir(P(base)) else []
+    users = [n for n in entries if re.fullmatch(r"user\d+", n)]
+    kit = {"build": "build（設定包）", "users.json": "users.json（同事名單）", "users.json.tp-new": "users.json.tp-new",
+           "extra": "extra（加裝的 Python 套件）", "extra-new": "extra-new"}
+    mine = [n for n in entries if n in kit]
+    keys = [f"{base}/{u}/keys" for u in users if os.path.lexists(P(f"{base}/{u}/keys"))]
+    if mine or keys:
+        def rm_kit():
+            for f in [f"{base}/{n}" for n in mine] + keys:
+                rm_path(f)
+            rmdir_empty(base)
+        items.append((f"{base} 裡 tp 的設定：" + "、".join([kit[n] for n in mine]
+                                                         + (["每位同事的 keys（登入容器的公鑰）"] if keys else [])),
+                      rm_kit, None))
+    if users:
+        def rm_users():
+            for u in users:
+                rm_path(f"{base}/{u}")
+            rmdir_empty(base)
+        items.append((f"同事的檔案：{base}/user*（{len(users)} 位：workspace、容器裡的設定）", rm_users,
+                      f"也刪除同事的檔案（{base}/user*，{len(users)} 位）？刪了就救不回來"))
+    if os.path.exists(P(APT_PROXY)):
+        items.append((f"{APT_PROXY}（維護連線用的 apt 設定，上次沒有清掉）", lambda: rm_path(APT_PROXY), None))
+    items += removed_state("vm")
+    notes = ["NVIDIA 驅動、Docker、NVIDIA Container Toolkit 和它們的套件來源不會移除。整台 VM 都不要了：在 GPU 伺服器上"
+             "執行 sudo python3 -I gpu-side.py remove（VM 會整台刪掉，磁碟可以選擇留下）"]
+    others = [n for n in entries if n not in users and n not in kit]
+    if others:
+        notes.append(f"{base} 裡不是 tp 建立的：{'、'.join(others)}（例如核准給容器的資料）不會動；"
+                     f"不需要的話自己刪")
+    if remove_all("VM", items, notes) and any(os.path.isdir(P(f"{base}/{u}")) for u in users):
+        say(f"同事的檔案留在 {base}/user*；擁有者是數字 UID（{UID_BASE} 起），之後重新新增同事時不會自動接回去。")
+
+
+# ---- Switch ----
+
+def switch_remove():
+    begin("switch", "Switch：移除這台的 tp 設定", removing=True)
+    items = []
+    _, conf, keys = relay_paths()
+    if os.path.exists(conf) or os.path.isdir(os.path.dirname(keys)) or user_exists(relay_user()):
+        n = len(relay_keys())
+        items.append((f"轉送帳號 {relay_user()}：sshd 設定 {conf}、金鑰清單（{n} 把）、帳號本身；正在用的連線會中斷",
+                      lambda: relay("uninstall"), None))
+    old, notes = dbg_found()
+    items += old + removed_state("switch")
+    notes.append("雲端主控臺的防火牆（安全群組）為 tp 開放的 SSH 規則，要在雲端主控臺自己刪")
+    remove_all("Switch", items, notes)
+
+
+# ======================================================================
+
+def detect_role(remove=False):
+    for r in ("switch", "gpu", "vm"):
+        if has_state(r):
+            return r
+    ips = local_ipv4s()
+    guess = "vm" if VM_IP in ips else "gpu" if SERVER in ips else None
+    if guess and yes(f"這台看起來是{cjk_gap(ROLES_NAME[guess])}，對嗎？"):
+        return guess
+    opts = [("1", ROLES_NAME["switch"]), ("2", ROLES_NAME["gpu"]), ("3", ROLES_NAME["vm"])]
+    c = choose("這台是哪一台？", opts if remove else opts + [("4", ROLES_NAME["build"] + "（不用 sudo）")])
+    return {"1": "switch", "2": "gpu", "3": "vm", "4": "build"}.get(c)
+
+
+def main(argv):
+    roles = {"switch": switch_role, "gpu": gpu_role, "vm": vm_role, "build": build_role}
+    removers = {"switch": switch_remove, "gpu": gpu_remove, "vm": vm_remove_all}
+    global SET_SERVER
+    args = argv[1:]
+    SET_SERVER = args[-1:] == ["--set-server"]
+    if SET_SERVER:
+        args = args[:-1]
+        if len(args) != 1 or args[0] not in ("gpu", "vm", "switch"):
+            print("用法：gpu-side.py gpu|vm|switch --set-server", file=sys.stderr)
+            return 2
+    remove = args[:1] == ["remove"]
+    if remove:
+        args = args[1:]
+    if len(args) > 1 or (args and args[0] not in (removers if remove else roles)):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    prepare_env()
+    role = args[0] if args else None
+    if (remove or role != "build") and not TEST and os.geteuid() != 0:
+        if remove:
+            print("請用 sudo 執行：sudo python3 -I gpu-side.py remove" + (f" {role}" if role else ""), file=sys.stderr)
+        elif role is None:
+            print("沒有用 sudo：建置用的電腦請執行 python3 -I gpu-side.py build；其他機器請用 sudo 執行。",
+                  file=sys.stderr)
+        else:
+            print(f"請用 sudo 執行：sudo python3 -I gpu-side.py {role}", file=sys.stderr)
+        return 2
+    if role is None:
+        try:
+            role = DEPLOY_ROLE if DEPLOY_ROLE == "switch" else detect_role(remove)
+        except Stop:
+            return 3
+        if role is None:
+            return 0
+    allowed = {"gpu": ("gpu", "vm"), "switch": ("switch",), "build": ("build",)}
+    if role not in allowed.get(DEPLOY_ROLE, ()) or not verify_release():
+        print("請使用完整且與角色相符的發佈包。禁止直接執行審查原始碼。", file=sys.stderr)
+        return 2
+    return wrap(removers[role] if remove else roles[role])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

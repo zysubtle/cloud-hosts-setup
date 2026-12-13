@@ -1,0 +1,356 @@
+# GPU 容器（tp）設定手冊：GPU 伺服器（含 VM、建置用的電腦）
+
+**R2.1.2 管理端專用。** 本文的 `GPU_VPN_IP` 是代號。先看 `README.md`、`REVIEW.md`，再依同版本的 GPU 和 build 角色包操作。不可在 Claude 伺服器操作後端或中轉檔案。
+
+每位使用者都可以在自己的容器執行任意開發指令、處理資料及取回結果。授權前核實 SSH、金鑰、映像、掛載與防火牆。維護通道存在時守護程式可能停止工作負載，請在開通道前完成停機。
+
+這份給**GPU 伺服器的管理員**。整條路徑上的五台機器各有一份手冊，各自設定自己那台：
+
+各角色在不同的環境處理自己的部署材料。
+你管三樣東西，全部用設定包裡的 `gpu-side.py`：
+
+- **GPU 伺服器**：把 4090 和一部分 CPU、記憶體保留給 VM，建立 VM 並守住它和 GPU 伺服器之間的界線。
+- **VM（tp-gpu-vm）**：在 GPU 伺服器上。每位同事在 VM 裡有一個容器。VM 和容器都不能主動連到任何地方，也讀不到 GPU 伺服器的檔案。
+- **建置用的電腦**：一台可以上網的 Linux，用來建置容器的映像。VM 不能上網，映像要在這台做好再搬進去。
+
+腳本的用法：
+
+- 每一步先說明、問過才做，執行的指令記在那台機器的 `/var/log/tp-gpu-setup.log`。
+- 停下來（等代碼、要重新開機）以後，再執行同一個指令，會從停下來的地方繼續。
+- 全部做完後再執行（不用加 `gpu`、`vm`），會出現這台機器的選單。
+- 同一台一次只能執行一個設定腳本：上一次的還沒結束時，見「另一個設定腳本正在執行」。
+
+這份只寫操作。保證什麼、不保證什麼、隔離方式、每一步的手動做法和驗收，在 `README-IT.md`。其他機器的手冊：`手冊-Switch伺服器.md`、`手冊-跳板機.md`、`手冊-Claude伺服器.md`、`手冊-用戶.md`。
+
+**首次安裝前請核對**
+
+- 使用 Linux amd64 Docker 引擎建置。宿主機先確認 VPN 位址、KVM、IOMMU、磁碟空間及重開機安排。GPU 直通後宿主機上的原有 GPU 工作會受影響。
+- 建置完成，先將 `tp-gpu-base.tar.gz` 複製到 GPU 宿主機管理員的家目錄，保留 SHA-256。VM 建立後按提示複製到 VM，不要放入角色安裝目錄。
+- VM 安裝套件時使用維護連線。重新開機後改用一般管理連線。檢查既有映像時也會執行 GPU 枚舉和 PyTorch CUDA 計算。
+- 第一位同事開通失敗時，先查明實際錯誤。若是容器尚未建好，在修正後重新選 1 並貼回原申請碼，程式會復用原目錄及埠號。不要先刪除帳戶。
+
+## 一定要遵守的事
+
+1. **保留給 VM 的 GPU、CPU、記憶體，不要再分給別的用途**：腳本會擋（見「保留給 VM 的 GPU、CPU、記憶體」），但這台的 root 可以繞過。要調整時用 GPU 伺服器選單的「VM 的 CPU 和記憶體」。不要手動改 `/etc/default/tp-vm-reserve`，不要用 `virsh edit` 改 tp-gpu-vm 的 CPU 和記憶體，也不要用 `systemctl set-property … AllowedCPUs=` 改 CPU 的限制。
+2. **開通碼只交給 Switch 的管理員**：裡面有 GPU 伺服器的位址。不要給同事，也不要貼進 Claude Code。
+3. **移除同事時，等跳板機的管理員說已經在跳板移除了，再在 VM 移除**：三台都照這個順序，先停掉跳板機上的通道（原因見 `手冊-Switch伺服器.md` 的「一定要遵守的事」）。
+4. `/data` 只放經授權和審查的資料，檢查檔名、路徑、內容及中繼資料。初次測試保持未掛載。容器輸出可能被傳至外部服務。
+5. **VM 上只用腳本管理容器**：`compose.yaml` 由腳本產生，手動改的會被蓋掉。不要在 VM 上用 `docker run` 開別的容器，也不要把任何人加進 VM 的 docker 群組（等同 root）。
+
+## 你會經手的代碼
+
+代碼使用 `TPGPU1-` 前綴。每一組都有核對碼，少複製一個字元腳本都會發現；聊天軟體把它斷成好幾行也能貼。每個代碼印出來時附一組「電話核對碼」：擔心代碼在傳送途中被換掉時，打電話把整組唸一遍核對。
+
+- **申請碼**：跳板機的管理員給你，每位同事一個 → 貼到 VM 的「新增同事」
+- **開通碼**：VM 產生 → 交給 Switch 的管理員。對方在 Switch 登記以後，再轉給跳板機的管理員。
+
+其他的代碼（跳板碼、Switch 碼、同事碼、設定碼、連線碼）你不會拿到。
+
+## 開始前
+
+- **BIOS**：開啟 VT-x、VT-d（AMD 是 SVM、IOMMU）和 Above 4G Decoding，先關掉 Resizable BAR。
+- **顯示**：盡量讓 GPU 伺服器用主機板內建的顯示或 BMC。4090 是開機顯示卡時，見 `README-IT.md` 的「4090 是開機顯示卡」。
+- **BMC 或主控台，以及維護時段**：GPU 直通要重新開機，開機參數出問題時，GPU 伺服器可能開不了機或連不上網路。
+- **先決定分多少 CPU 和記憶體給 VM**：分給 VM 的部分，GPU 伺服器上其他的程式和其他 VM 都不能再用，VM 關著時也一樣（見「保留給 VM 的 GPU、CPU、記憶體」）。例如分 64 GB 和 16 個 CPU 給 VM；GPU 伺服器自己至少要留 2 個 CPU（腳本的下限），記憶體建議至少留 16 GB，這台上還有別的服務或 VM 時要留更多。
+- **這台上原本就有的 VM 和服務**：`sudo virsh list --all` 列出 VM。設定以後，它們只能用留給 GPU 伺服器的 CPU，不能用大分頁，也不能直通那張 4090。腳本會列出哪些 VM 不符合，問你要不要改。
+- **磁碟**：`/var/lib/libvirt/images` 要放得下 VM 的磁碟（例子用 500 GB）。
+- **網路**：Switch 經 VPN 連得到這台（GPU_VPN_IP）的 2222–2299/tcp，請和 Switch 的管理員一起確認。這台連得到 archive.ubuntu.com、security.ubuntu.com、download.docker.com、nvidia.github.io、cloud-images.ubuntu.com。
+- **建置用的電腦**：一台可以上網、沒有內部資料的 Linux（x86_64，有 Docker 和 Python 3，不需要 GPU）。
+- **你登入 VM 用的 ed25519 公開金鑰**。沒有的話，在要登入 VM 的那台（GPU 伺服器上你自己的帳號，或你自己的電腦）執行 `ssh-keygen -t ed25519`，設一個密碼片語；公開金鑰是 `~/.ssh/id_ed25519.pub` 的那一行。這是登入 VM 的唯一方式，私鑰請備份好。
+- 第一次執行時，GPU 主機、VM 和 Switch 分別輸入同一個經獨立核實的 GPU VPN 私網 IPv4。主機在該介面就緒後操作，切勿改寫發佈包。
+- **更新前**　先保全既有檔案，核對協定版本與角色。只使用對應角色包。請參閱 `README.md` 的更新說明。
+- 軟體要更新到的版本見 `README-IT.md` 的「版本要求」（VM 裡的，腳本會檢查）。
+
+## 第一次設定
+
+把 `tp-gpu.zip` 解壓到 GPU 主機，把 `tp-build.zip` 解壓到建置機。各自核對獨立管道取得的雜湊。每個步驟只用該機器的角色包。映像搬至 GPU 主機時存放在角色目錄外。
+
+**1. 建置用的電腦**：`python3 -I gpu-side.py build`（不用 sudo）
+
+選 1「建置完整的共用映像」，再選 CUDA 版本；問要不要全部重新下載時直接按 Enter（第一次本來就沒有快取）。腳本建置出 `tp-gpu-base.tar.gz` 並印出 SHA-256。把檔案搬到 GPU 伺服器。什麼時候做都可以，在第 3 步載入映像之前完成就好。
+
+這台電腦上的映像 `tp-gpu-base` 請留著（不要用 `docker image prune -a`、`docker system prune -a` 清掉）：之後打包加裝的 Python 套件，要用和 VM 裡同一個映像（見「日常維護」的「加 Python 套件」）。
+
+**2. GPU 伺服器**：`sudo python3 -I gpu-side.py gpu`
+
+1. 腳本確認位址和虛擬化，安裝套件。
+2. 把 4090 交給 vfio-pci（先問你，預設「否」），再問要不要重新開機。重新開機後，再執行同一個指令。
+3. 建立 VM 專用的隔離網路。
+4. 找出 Switch 的來源 IP：選「現在偵測」，同時請 Switch 的管理員在 Switch 的選單選「送出測試連線給 GPU 伺服器」（Switch 還沒設定完時，請對方在 Switch 執行 `nc -vz -w 5 GPU_VPN_IP 2222`）。
+5. 安裝防火牆、libvirt hook 和每分鐘的自動檢查。
+6. **保留給 VM 的 GPU、CPU、記憶體**：輸入 VM 的記憶體（GB）和 CPU 數。腳本列出分給 VM 和留給 GPU 伺服器的 CPU，問過才做。這台有別的 VM 會用到保留的資源時，腳本會列出來，問要不要限制它們的 CPU。保留的記憶體一次配置不出來時（記憶體正被其他程式使用，或已經很零碎），腳本會請你重新開機，開機時就會保留好。
+7. 下載 Ubuntu 映像，建立並啟動 VM（會問磁碟大小和你的公開金鑰）。
+8. 最後印出把設定包和映像複製進 VM、登入 VM 的指令。
+
+若首次建立 VM 時中斷，回到宿主機同一個角色目錄，重新執行 `sudo python3 -I gpu-side.py gpu`。程式會核對 VM 磁碟、網路和 GPU。VM 已執行時不會重建。VM 已關機時，僅在確認這是本次安裝的 VM 後才同意啟動。若處於暫停或異常狀態，請先核查原因。
+
+若第一位使用者開通中斷，在 VM 選 1，貼回原來的 APPLY。只有身分相符且上次寫入前的 Compose 內容和其他已安裝的設定都符合時，才會補上缺少的更新。若檔案有手動修改，請先備份並核對差異，勿直接刪掉使用者或進度。
+
+**3. VM**：在 GPU 伺服器上，用上一步印出的指令登入 VM，執行 `sudo python3 -I tp-gpu-kit/gpu-side.py vm`
+
+1. 經維護連線安裝 NVIDIA 驅動、Docker、NVIDIA Container Toolkit，然後重新開機。
+2. 重新開機後，確認驅動和 Docker 安裝階段完成。退出帶有維護代理的 SSH 連線，使用一般管理連線繼續。只載入同版本、經獨立核對 SHA-256 的共用映像。若偵測到來源不明的既有映像，停止部署。
+3. 設定每個容器的記憶體上限，安裝防火牆和 systemd 服務。退出維護連線後再新增同事。
+
+**4. 先開通一位同事，驗收後再開通其他人**
+
+先用一個測試帳號，依 `REVIEW.md` 驗收。使用 `tp ps` 看資源，`tp sh` 檢查互動式終端。以無敏感內容的測試專案驗證同步、CUDA 運算、日誌與結果取回。之後做本手冊的保留資源檢查。
+
+## 保留給 VM 的 GPU、CPU、記憶體
+
+4090、分給 VM 的 CPU 核心和記憶體，只有 VM（tp-gpu-vm）用得到：GPU 伺服器上其他的人和程式、這台其他的 VM 都用不到，VM 關著時也一樣。
+
+**怎麼做到的**
+
+- **GPU**：開機時就由 vfio-pci 接管，GPU 伺服器的 NVIDIA 驅動碰不到它（GPU 伺服器上的 `nvidia-smi` 看不到這張卡）。VM 啟動時由 QEMU 開啟這張卡的 VFIO 裝置，同一時間只有一個程式能開。其他 VM 的設定要直通這張卡（或和它同一個 IOMMU 群組的裝置）時，libvirt hook 不讓那台 VM 啟動。
+- **CPU**：一次分一整顆核心給 VM（同一顆核心的兩個執行緒一起分，VM 不會和別的程式共用一顆核心）；有效能核心和節能核心之分時先分效能核心，從編號大的開始分，CPU 0 盡量留給 GPU 伺服器。
+  - VM 的 vCPU 和 QEMU 自己的執行緒，只能跑在分給 VM 的 CPU 上。
+  - GPU 伺服器上其他的程式（系統服務，和每個人登入後執行的程式）只能用留下的 CPU：腳本用 `systemctl set-property` 限制 `system.slice`、`user.slice`、`init.scope`，重新開機後也有效。
+  - 其他 VM 也只能用留下的 CPU，不符合的 libvirt hook 不讓它啟動。
+- **記憶體**：開機時就切出來，保留成 2 MB 的大分頁（hugepages），VM 的記憶體全部用這些大分頁。一般程式用的記憶體不會用到大分頁，GPU 伺服器上的程式和其他 VM 也被禁止使用（cgroup 的 hugetlb 上限設成 0）。VM 關著時大分頁照樣保留，所以 VM 重新啟動時，不會因為記憶體被別人用掉而開不起來。GPU 伺服器記憶體不夠時，系統也不會選 VM 來強制結束。
+- **每分鐘的檢查（tp-vm-guard）**：重新套用上面 CPU 和大分頁的限制，被人改掉的會自動改回來（記錄裡寫「已修正：」）；確認這張卡還是由 vfio-pci 接管、只有 VM 的 QEMU 開著它；列出跑在 VM 的 CPU 上的其他程式、用了大分頁的其他程式（記錄裡寫「✗ 資源：」）。這些資源的問題只會記錄，不會因此把 VM 關掉。
+
+**沒辦法保證的**
+
+- 這台的 root 可以改掉任何設定，例如把某個程式移到 VM 的 CPU 上。每分鐘的檢查會改回 CPU 和大分頁的限制、在記錄裡提醒，但擋不住故意繞過的 root。只讓 GPU 伺服器的管理員能用 sudo。
+- 核心自己的執行緒和硬體中斷還是可能用到 VM 的 CPU。CPU 的快取、記憶體頻寬、PCIe 頻寬是大家共用的：VM 的 CPU 不會被別的程式佔走，但 GPU 伺服器很忙時，VM 的效能還是可能受一點影響。
+- 這裡保留的是「VM 以外用不到」。VM 裡的容器之間是共用的，每個容器另有記憶體和 CPU 的上限（VM 選單的「改每個容器的資源上限」）。
+
+**要調整時**：GPU 伺服器選「VM 的 CPU 和記憶體」。問的問題和第一次設定相同，腳本先列出新的分法，問過才改。
+
+- VM 正在執行時，新的分法要等 VM 重新啟動才生效。腳本會問要不要現在重新啟動（預設「否」）：重新啟動 VM 會中斷所有容器裡的程式，先在 VM 選「列出同事和容器」看誰有程式在跑，通知同事。還沒重新啟動之前，每分鐘的檢查會在記錄裡提醒。
+- 記憶體加多時，大分頁可能一次配置不出來，腳本會說明；重新開機 GPU 伺服器以後就會保留好。
+
+**怎麼確認**（在 GPU 伺服器上執行；`HOST_CPUS`、`VM_CPUS`、`HUGEPAGES` 是 `/etc/default/tp-vm-reserve` 裡的值）
+
+GPU 伺服器選「檢查」會印出保留的內容，例如「保留給 tp-gpu-vm：GPU …；CPU …（GPU 伺服器自己用 …）；記憶體 64 GB（2 MB 大分頁：要 32768 個，目前配置了 32768 個）」。要逐項確認時：
+
+```sh
+cat /etc/default/tp-vm-reserve                          # 保留的設定
+lspci -nnk -d 10de:                                     # 4090 的 Kernel driver in use 要是 vfio-pci
+sudo fuser -v /dev/vfio/*                               # 開著它的只有 qemu-system-x86_64（VM 執行時）
+systemctl show -p AllowedCPUs system.slice user.slice init.scope           # 三個都是 HOST_CPUS
+cat /sys/fs/cgroup/{system.slice,user.slice,init.scope}/cpuset.cpus.effective   # 實際能用的，也都是 HOST_CPUS
+sudo virsh vcpupin tp-gpu-vm                            # 每個 vCPU 都是 VM_CPUS
+sudo virsh emulatorpin tp-gpu-vm                        # QEMU 自己的執行緒也是 VM_CPUS
+grep -i huge /proc/meminfo                              # HugePages_Total 是 HUGEPAGES
+cat /sys/fs/cgroup/{system.slice,user.slice,init.scope}/hugetlb.2MB.max    # 都是 0：其他程式不能用大分頁
+sudo virsh dumpxml tp-gpu-vm | grep -A1 '<memoryBacking>'                  # VM 用大分頁（<hugepages/>）
+sudo python3 -I /srv/tp-vm/tp-vm-check.py guard        # 馬上跑一次每分鐘的檢查，看有沒有「✗」
+```
+
+**這台其他的 VM**
+
+- 設定時，腳本會列出會用到保留資源的 VM，問要不要把它們的 CPU 限制在留給 GPU 伺服器的 CPU（`sudo virt-xml <名稱> --edit --vcpus cpuset=<HOST_CPUS>`，執行中的也馬上改）。用了大分頁或直通了那張 4090 的，要用 `sudo virsh edit <名稱>` 自己拿掉。
+- 之後新增或修改的 VM：CPU 要限制在 `HOST_CPUS`，不能用大分頁，不能直通那張 4090，不然 libvirt hook 不讓它啟動（`virsh start` 會顯示原因）。先檢查一台 VM 會不會被擋：
+
+  ```sh
+  sudo virsh dumpxml --inactive <名稱> | python3 -I /srv/tp-vm/tp-vm-check.py other -
+  ```
+
+## 新增同事
+
+跳板機的管理員送來**申請碼**後：
+
+1. **VM**：在 GPU 伺服器上執行 `ssh -t tpadmin@172.31.251.2 sudo python3 -I tp-gpu-kit/gpu-side.py vm`，選「新增同事（貼上申請碼）」，貼上。腳本建立並啟動這位同事的容器（不影響其他人），印出**開通碼**。
+2. 把開通碼交給 Switch 的管理員。對方在 Switch 登記以後，轉給跳板機的管理員；跳板機的管理員確認通到容器後，給同事連線碼。
+
+- GPU 伺服器本身不用動。
+- 同一個名稱再貼一次申請碼：金鑰相同時只是再印一次開通碼；金鑰不同時，腳本問是否換成新的金鑰。只有同一個人換金鑰才選 y；不同的人，請跳板機的管理員用另一個名稱。
+- 移除過、但檔案還留著的同事，用同一個名稱再新增時，腳本會問是否恢復原本的容器和檔案。
+
+## 移除同事
+
+跳板機的管理員說已經在跳板移除了以後，在 VM 選「移除同事」。腳本停止並移除這位同事的容器。問要不要一併刪除檔案時，預設是不刪。Switch 那邊由 Switch 的管理員移除。
+
+## 同事連不上時
+
+同事會先找跳板機的管理員。對方在跳板選「檢查設定」找出是哪一段，GPU 伺服器或 VM 要處理的，會把訊息轉給你：
+
+- 「**Switch 連不到這位同事的容器**」：Switch 的管理員先用「送出測試連線給 GPU 伺服器」確認 Switch 連得到這台（逾時多半是 VPN 斷了，或 Switch 的來源 IP 換了，見「日常維護」）。連得到的話，依序看 GPU 伺服器的「檢查」、VM 的「列出同事和容器」（容器有沒有在執行）、VM 的「檢查」。
+- 「**收到的主機金鑰不是他的容器的**」或「**容器不讓你登入**」：容器重建過，或容器的 `authorized_keys` 被改過。在 VM 選「新增同事」，再貼一次這位同事的申請碼（會寫回登記的金鑰），把印出的開通碼交給 Switch 的管理員，照「新增同事」第 2 步走。
+- **VM 停了**：每分鐘的檢查發現 VM 的設定、網路或防火牆有問題時，會把 VM 關掉。`journalctl -u tp-vm-guard.service` 看原因，修正後執行 `sudo virsh start tp-gpu-vm`。
+- **VM 啟動不了**：`sudo virsh start tp-gpu-vm` 會顯示 libvirt hook 的原因；也看 `/var/log/libvirt/qemu/tp-gpu-vm.log`。大分頁不夠時，重新開機 GPU 伺服器（開機時就會保留好，VM 也會自動啟動）。
+
+## 放核准的資料（/data）
+
+同事要讓 Claude 處理的資料集，經核准後複製進 VM，以唯讀掛在每個容器的 `/data`。GPU 伺服器上原本的資料夾不能直接掛進容器，要複製一份。
+
+1. 看空間夠不夠（VM 的磁碟檔在 GPU 伺服器上，兩邊都要放得下），在 GPU 伺服器上執行：
+
+   ```sh
+   df -h /var/lib/libvirt/images
+   ssh tpadmin@172.31.251.2 'sudo mkdir -p /srv/tp-gpu/datasets && df -h /srv/tp-gpu'
+   ```
+
+2. 從 GPU 伺服器複製進 VM。`<資料夾>` 是 GPU 伺服器上那份資料的路徑，結尾不要加 `/`。中斷了就再執行一次，已經傳完的不會重傳。
+
+   ```sh
+   rsync -a --no-owner --no-group --info=progress2 --rsync-path="sudo rsync" \
+     <資料夾> tpadmin@172.31.251.2:/srv/tp-gpu/datasets/
+   ssh tpadmin@172.31.251.2 'sudo chmod -R a+rX,go-w /srv/tp-gpu/datasets'
+   ```
+
+3. **只有第一次**：在 VM 的選單選「設定核准給容器的資料目錄」，輸入 `/srv/tp-gpu/datasets`。容器重新啟動後才會掛上：腳本先列出哪些容器有程式在跑，再讓你選（見「日常維護」的「重新啟動容器」）。
+4. 告訴同事容器裡的路徑：`/data/<資料夾名稱>`。
+
+- 之後再加資料：照第 2 步放進去，容器馬上看得到，不用重新啟動。
+- 資料改版：用新的資料夾名稱放新版（例如 `ecg-v2`），確定沒人在用了再刪舊版。
+- 不再提供 `/data`：在同一個選單輸入 `-`，一樣是容器重新啟動後生效。
+- VM 的磁碟不夠時，加大的做法見 `README-IT.md` 的「VM 的磁碟和記憶體」。
+
+## 日常維護
+
+- **重新啟動容器**：換共用映像、改資源上限或 `/data`、套用新版的設定包以後，容器要重新啟動才會用上新的設定。重新啟動會中斷容器裡在跑的程式（workspace 的檔案會留著），所以腳本先列出哪些容器有程式在跑（例如 `taro（tp-gpu-user1）：python train.py（已執行 03:12:45）`），再讓你選：
+  1. **全部重新啟動**：列出的程式會中斷，請先通知同事，讓他們存好 checkpoint。
+  2. **只重新啟動沒有程式在跑的容器**：有程式在跑的，等跑完再處理。
+  3. **先不要**（直接按 Enter）。
+
+  還沒重新啟動的容器，VM 的「列出同事和容器」會標出「新的設定還沒生效」，也列出裡面在跑的程式。等程式跑完，在 VM 選「重新啟動容器」，一樣會先列出、再讓你選。
+- **更新 VM**　先在沒有維護代理的一般管理連線檢查任務。由管理員在選單 7 確認停機，等容器服務確實停止後才能使用有維護代理的連線，再選 7 更新。若已停機可直接進入維護階段。結束所有維護連線並按提示處理重啟。使用一般連線核實代理關閉、規則生效，再按需選 11 啟動，選 5 檢查。
+- **GPU 伺服器的更新**：核心、QEMU、libvirt、OVMF。QEMU 更新後，VM 要重新啟動才會用到新版：`sudo virsh shutdown tp-gpu-vm`，關機後 `sudo virsh start tp-gpu-vm`。重新啟動 VM 會中斷所有容器：先在 VM 選「列出同事和容器」看誰有程式在跑，通知同事。
+- **變更 Python 套件**　先在可信原始碼維護套件清單，重新發佈並使用新角色包。不同類型的變更見下文。
+  - **加裝 Python 套件**
+    1. 在發佈前維護原始碼中的 `container/requirements-extra.txt`，一行一個套件。發佈後保持角色包原樣。
+    2. 執行 `python3 -I gpu-side.py build`，選 2。腳本找出這些套件和它們需要的其他套件（已經在共用映像裡的不再打包），產生 `tp-gpu-extra.tar.gz`，印出 SHA-256。
+    3. 照共用映像的方式搬進 VM（先到 GPU 伺服器，再 `scp` 到 VM 的 tpadmin 家目錄），在 VM 選「加裝 Python 套件」→「裝新的一份」，貼上 SHA-256。腳本列出和目前裝的相比，加上、換版本、拿掉了哪些套件，問過才換上。換上後每個容器馬上能用。
+
+    要注意：
+    - 每次打包的是清單上的全部套件，新的一份取代 VM 上的舊的一份。要多加一個套件時，在清單加一行，原來的不要刪；要拿掉某個套件，刪掉那一行再打包。全部不要了：VM 選「加裝 Python 套件」→「全部清掉」。
+    - 套件只從 PyPI 下載，而且只用預先編譯好的版本（wheel），不在建置用的電腦上編譯。
+    - 有套件要換版本或拿掉時，腳本預設不換：容器裡在跑的程式可能正在用。不想讓套件跟著 PyPI 換新版，就在清單寫明版本。
+    - 建置用的電腦上的 `tp-gpu-base`，要和 VM 裡的是同一個（最後建置、搬進 VM 的那一個）；不是的話，VM 會拒絕這一份。
+    - 加裝不能換掉共用映像裡已經有的套件（例如升級 numpy），也不能加 torch、torchvision、torchaudio：打包時腳本會擋下來，說明原因，這些請用完整重建。
+  - **完整重建**　在原始碼維護 `container/requirements.txt` 和 `container/Dockerfile.base` 後重新發佈。在新建置包執行 `build` 選 1，搬運並獨立核對映像，在 VM 選 6 換共用映像，必要時用選單 12 套用同版安裝檔，確認全部容器已重建，重新驗收。
+    - 照舊映像打包的加裝套件，和新映像可能不合，VM 換映像時腳本會問要不要清掉（建議清掉）。所以完整重建前，先把 `requirements-extra.txt` 裡要一直用的套件移到 `requirements.txt`；其他的，換好映像後再用選 2 照新映像打包一次。
+- **每個容器的記憶體、CPU 上限**：VM 選「改每個容器的資源上限（記憶體、CPU）」。**VM 本身的記憶體和 CPU**：GPU 伺服器選「VM 的 CPU 和記憶體」（見「保留給 VM 的 GPU、CPU、記憶體」）。
+- **容器要重新啟動時**（更新了驅動，或 Docker 停過以後容器沒有回來）：VM 選「重新啟動容器」。
+- **換新版的設定包**：
+  1. 分別核對 GPU 和建置機的新角色包，解壓到新目錄。保全舊的檔案及映像，勿將其他版本資料混在一起。
+  2. 在新 GPU 角色包執行 `sudo python3 -I gpu-side.py gpu`，確認變更內容後才套用。涉及網路或資源重設時安排停機。
+  3. 選「再印一次進 VM 的指令」。保全並移開 VM 中舊的套件目錄後複製新的 GPU 角色包。一般更新用無代理的管理連線。程式不會代為刪除舊目錄。
+  4. VM 選「套用新版的設定包」。腳本換上新的容器設定檔，容器的設定有改時，重建每位同事的映像，再問要不要重新啟動容器（同上，會先列出誰有程式在跑）。只改了說明文字的檔案，不用重建映像、不用重新啟動容器，腳本會說明。
+  5. 重新檢查授權、實際映像及工作負載。依 `REVIEW.md` 驗收通過才恢復服務。
+- **同事換金鑰**：跳板機的管理員會送來新的申請碼。VM 選「新增同事」貼上，回答 y；把印出的開通碼交給 Switch 的管理員。
+- **Switch 的來源 IP 改了**（例如 VPN 的設定改了，Switch 的「送出測試連線」會逾時）：GPU 伺服器選「重新找 SWITCH_IP（Switch 的來源 IP 改了）」，同時請 Switch 的管理員選「送出測試連線給 GPU 伺服器」。防火牆會換成新的位址；有啟用 ufw 時，舊位址的放行規則也會一起刪掉。
+- **磁碟**：所有容器共用 VM 的磁碟，沒有個別的配額。同事的檔案在 VM 的 `/srv/tp-gpu/userN/workspace`。
+- **GPU 伺服器的位址改了，或換一台 GPU 伺服器**：見下一節。
+
+## GPU 伺服器換位址或換機器
+
+**只換了位址**（同一台機器，VM 和容器都沒動）：
+
+1. 核對新私網位址。分別在 GPU 主機、VM 和 Switch 的角色包中執行 `sudo python3 -I gpu-side.py ROLE --set-server`，把 ROLE 換成 `gpu`、`vm`、`switch`。只變更本機管理設定，仍需以下步驟。
+2. 新介面就緒後在 GPU 主機選 4，核對代理埠和防火牆。VM 核對新開通碼所使用的地址。
+3. **請 Switch 的管理員**在 Switch 選「GPU 伺服器的位址改了」。Switch 會產生新的 Switch 碼交給跳板機的管理員；同事不用做什麼，正在用的連線會斷一次，之後自動重連。
+4. 如果 Switch 的「送出測試連線」逾時（VPN 的來源 IP 也變了），照「日常維護」的「Switch 的來源 IP 改了」做。
+
+**換一台新的 GPU 伺服器**（VM 和容器都是新的，每位同事要重新開通一次）：
+
+1. 先停舊入口並撤銷不再使用的授權。新機首次設定時輸入獨立確認的 VPN 位址。
+2. 新機器照「第一次設定」的 GPU 伺服器和 VM 兩段做。
+3. 位址不同時，請 Switch 的管理員照上面的第 3 步做。
+4. **新的 VM**：向跳板機的管理員要每位同事的申請碼，選「新增同事（貼上申請碼）」逐一貼上。請照原來的容器埠由小到大的順序貼（Switch 的管理員在 Switch 選「列出已登記的同事」可以看到每個人的容器埠），這樣每個人的容器埠和資料夾（`userN`）才會和原來相同。
+5. 把每個新的開通碼交給 Switch 的管理員（容器埠和原來相同的話，Switch 會說已經登記過了），再轉給跳板機的管理員。容器的主機金鑰換了，跳板機的管理員會給每位同事新的連線碼。
+6. **同事的檔案不會自動搬**：要保留的話，把舊 VM 的 `/srv/tp-gpu/userN/workspace` 用你們核准的方式複製到新 VM 的同一個位置，擁有者和權限保持原樣。核准的資料照「放核准的資料（/data）」再放一次。
+7. 舊機器停用時，照「移除這台的設定」移除；VM 的磁碟裡有同事的檔案，請照公司的規定清除。
+
+## 另一個設定腳本正在執行
+
+同一台機器一次只能執行一個設定腳本（`gpu-side.py`、`claude-side.py`），以免兩個同時改同一個設定。上一次的還沒結束（例如還停在「執行？」時 SSH 斷了，或開在另一個視窗）就再執行時，腳本會列出那一個是誰在什麼時候執行的、在哪個終端機（tmux、screen、SSH）、現在在做什麼（在等人輸入、正在執行某個指令，或被暫停了），再說明怎麼處理：
+
+1. **找得到它的視窗**：回到那個視窗，把它做完，或按 Ctrl-C 結束它。tmux 裡的用 `tmux attach`、screen 裡的用 `screen -r` 接回去。狀態是「被暫停了」（在它的終端機按過 Ctrl-Z）時，在那個終端機輸入 `fg`。
+2. **找不到它的視窗**（例如 SSH 已經斷線）：腳本問「在這裡停止它（PID …）？」時回答 y，等於在它的視窗按 Ctrl-C。已經完成的步驟不受影響，做到一半的那一步下次會從頭再做。15 秒內沒有結束時，腳本會印出強制結束的指令（`sudo kill -KILL <PID>`，它正在執行的指令會直接中斷）。
+3. **它正在安裝套件或更新開機設定**（狀態是「正在執行 apt-get …」「dpkg …」「update-initramfs …」「update-grub …」）：腳本不會讓你在這時停止它，請等它做完再執行一次，通常幾分鐘。中途停止的話，套件可能只裝了一半，或下次開機會有問題。
+   - 超過 30 分鐘還沒做完：先看它在做什麼，`ps -o pid,etime,args --ppid <PID>` 列出它啟動的指令和執行了多久，`sudo tail /var/log/apt/term.log` 看安裝的進度。確定卡住了（例如下載一直沒有進度），才停止那個指令：`sudo kill -INT <那個指令的 PID>`。
+   - 安裝套件被停掉以後，先執行 `sudo dpkg --configure -a` 把裝到一半的套件做完，再執行設定腳本。
+   - 更新開機設定被停掉以後，重新開機之前先執行 `sudo update-initramfs -u -k all` 和 `sudo update-grub`，兩個都成功了才重新開機。
+
+腳本說查不到是哪一個程式，或你想自己處理時：
+
+```sh
+ps -eo pid,user,stat,lstart,args | grep -E '[g]pu-side[.]py|[c]laude-side[.]py'
+sudo kill -INT <PID>       # 等於在它的視窗按 Ctrl-C
+sudo kill -CONT <PID>      # STAT 那一欄有 T（被暫停了）時，再送這個，它才會處理 Ctrl-C
+sudo kill -KILL <PID>      # 15 秒後還在才用：它正在執行的指令會直接中斷
+```
+
+- **不要刪 `/run/tp-gpu-setup.lock`**：鎖是執行中的程式拿著的，刪掉檔案不會讓它停下來，只會讓兩個腳本同時改設定。程式結束時（包括強制結束）鎖會自動放開，重新開機也會清掉。
+- **別的程式正在安裝套件**（例如 Ubuntu 每天的自動更新 unattended-upgrades）：腳本要安裝套件時會等它做完，最多 10 分鐘，畫面上有「另一個程式正在安裝或更新套件（PID …）」。10 分鐘還沒做完時腳本會停下來：用 `ps -fp <PID>` 看它還在不在，做完了再執行一次。不要刪 `/var/lib/dpkg/` 裡的 lock 檔。
+
+## 移除這台的設定
+
+不再使用，或要整個重來時用。腳本先列出這台找到的 tp 設定（包括以前的版本留下的），問「移除上面這些？」（預設「否」）才動手；會刪掉資料的項目另外再問一次。執行的指令記在 `/var/log/tp-gpu-setup.log`（這個紀錄檔留著）。腳本不能用時，手動的指令見 `README-IT.md` 的「移除：手動做法」。
+
+整套不用了的話，先請跳板機的管理員移除每位同事、停掉通道，再移除 GPU 端的機器（各台的管理員照自己的手冊）。
+
+**GPU 伺服器**：`sudo python3 -I gpu-side.py remove gpu`
+
+依序移除：
+
+1. 每分鐘的檢查 tp-vm-guard（先停掉，免得移除到一半它又套用回去）。
+2. VM tp-gpu-vm：先正常關機（最多等 3 分鐘，關不掉時問要不要強制關機），再刪除它的設定。
+3. VM 的磁碟 `/var/lib/libvirt/images/tp-gpu-vm.qcow2`：**另外問，預設不刪**。VM 裡的一切（包括同事的檔案）都在裡面，刪了就救不回來。留著的話，之後重新設定 GPU 伺服器時會直接用它。
+4. 下載的 Ubuntu 雲端映像、驗證用的檔案、VM 第一次開機用的設定光碟。
+5. 轉送埠 tp-vm-proxy@2222–2299（正在用的連線會中斷）。
+6. libvirt hook，之後重新啟動 libvirtd（執行中的其他 VM 不受影響）。
+7. ufw 裡放行 Switch 的規則（換過位址留下的舊規則也一起刪）。
+8. GPU 伺服器的防火牆（nftables 的 `inet tp_vm` 表）。
+9. VM 專用的隔離網路 tp-vm。設定時停用了 libvirt 的 default 網路的話，改回開機自動啟動。
+10. 保留給 VM 的資源：GPU 伺服器上的程式改回可以用所有的 CPU 和大分頁，放掉保留的大分頁；設定時限制過 CPU 的其他 VM，改回原來的設定。
+11. `/etc/default/libvirt-guests` 改過的兩個值改回設定前的值。
+12. GPU 直通的開機設定，再執行 update-grub、update-initramfs。**要重新開機**，4090 才會回到 GPU 伺服器原本的驅動。
+13. systemd 的單元檔和 `/srv/tp-vm`。
+14. 以前的版本留下的（見下面「舊版留下的設定」）。
+15. 進度紀錄 `/var/lib/tp-gpu-setup/gpu.json`。
+
+不會動：設定時安裝的套件（QEMU、libvirt 等，這台也許還有別的 VM；腳本會印出移除的指令），和 BIOS 的設定。
+
+**VM**：在 GPU 伺服器上執行 `ssh -t tpadmin@172.31.251.2 sudo python3 -I tp-gpu-kit/gpu-side.py remove vm`
+
+要留著 VM、只清掉 VM 裡的設定時用（例如 VM 裡要重新設定）。要整台 VM 都不要的話，在 GPU 伺服器移除就好，不用先做這個。
+
+1. 停止 tp-gpu 服務和防火牆的檢查，移除所有容器（容器裡在跑的程式會中斷）。
+2. VM 的防火牆（nftables 的 `inet tp_gpu` 表）。
+3. 共用映像和每位同事的映像。
+4. `/srv/tp-gpu` 裡的設定：`build`、`users.json`、加裝的 Python 套件、每位同事的金鑰。
+5. 每位同事的檔案 `/srv/tp-gpu/userN`：**另外問，預設不刪**。留著的話，擁有者會顯示成數字 UID（61000 起），之後重新新增同事時不會自動接回去。
+6. 進度紀錄。
+
+不會動：NVIDIA 驅動、Docker，以及 `/srv/tp-gpu` 裡其他的資料夾（例如核准的資料 `/srv/tp-gpu/datasets`）。
+
+**建置用的電腦**：腳本沒有在這台安裝任何東西，自己刪掉這些就好：
+
+```sh
+docker image rm tp-gpu-base:latest
+docker image rm nvidia/cuda:12.6.3-runtime-ubuntu24.04   # 選過 CUDA 12.8 的話是 nvidia/cuda:12.8.1-runtime-ubuntu24.04；別的工作也用它時不要刪
+docker builder prune                                     # 建置的快取：會清掉這台所有的建置快取，這台的 Docker 還有別的用途時不要執行
+rm -f tp-gpu-base.tar.gz tp-gpu-extra.tar.gz             # 在執行 build 的資料夾
+```
+
+最後刪掉設定包資料夾。
+
+**舊版留下的設定**
+
+`remove gpu`、`remove vm` 也會找出以前的版本留下的設定，列在同一份清單裡一起移除：
+
+- **12-09 以前的版本、`setup_gpu_server2` 部署的**：檔案的位置和這一版相同，上面的清單已經包含。
+- **最早的 GPU 偵錯工具**（`setup-gpu-server` 資料夾的 `01_gpu_server.py`，在 GPU 伺服器上直接跑容器）。它的機器分法和現在不同，哪一台裝過哪一部分不一定，所以每台移除時都檢查全部，只動找到的：
+  - 服務 `dbg-gpu-uplink.service`（反向通道）、`dbg-gpu-sshd.service`（容器入口的 sshd）
+  - 有 `local.gpu-debug.setup` 標籤的容器（裡面在跑的程式會停掉；掛進去的專案資料夾不會動）
+  - 帳號 `dbg-uplink`、`dbg-run`、`dbg-hop`、`dbg-relay`，和 `/etc/ssh/dbg-keys`
+  - `sshd_config` 裡 `# BEGIN gpu-debug …` 到 `# END gpu-debug …` 的區塊、`/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf`（改完先用 `sshd -t` 檢查，不通過就還原）
+  - `/etc/dbg-gpu`、`/etc/dbg-uplink`、`/var/lib/dbg-uplink`、`/var/lib/dbg-run`、`/etc/sudoers.d/dbg-gpu`（和它寫到一半留下的 `/etc/sudoers.d/tmp…`）、`/usr/local/sbin/dbg-container-exec`、`/usr/local/libexec/dbg-ssh-command`
+  - 不會動：舊版的專案資料夾和裡面的 `debug/`；`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）
+
+只想清掉舊版、保留這一版的設定時，照 `README-IT.md`「移除：手動做法」的「舊版 GPU 偵錯工具」逐項刪。
+
+## 紀錄在哪裡
+
+- 每台機器：`/var/log/tp-gpu-setup.log`（腳本執行過的指令和結果）
+- GPU 伺服器：`journalctl -u tp-vm-guard.service`（每分鐘的檢查，包括「已修正：」「✗ 資源：」）、`journalctl -u 'tp-vm-proxy@*'`、`/var/log/libvirt/qemu/tp-gpu-vm.log`
+- VM：`journalctl -u tp-gpu.service -u tp-gpu-firewall.service`；同事的 SSH 登入：`sudo docker logs tp-gpu-userN`（N 見 VM 的「列出同事和容器」）
+
+## 既有環境
+
+**更新前**　先保全既有檔案，核對協定版本與角色。只使用對應角色包。請參閱 `README.md` 的更新說明。

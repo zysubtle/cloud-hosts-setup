@@ -1,0 +1,6 @@
+# 加裝的 Python 套件（不用重建共用映像）：一行一個 PyPI 上的套件，可以指定版本，例如
+#   lightgbm
+#   optuna==4.1.0
+# 改完在這台執行 python3 -I gpu-side.py build，選 2，產生 tp-gpu-extra.tar.gz（每次都打包這裡列的全部套件）。
+# 不能用來升級共用映像裡已經有的套件（例如 numpy），也不能加 torch、torchvision、torchaudio：這些要改
+# requirements.txt 或 Dockerfile.base，完整重建。完整重建前，要一直用的套件請移到 requirements.txt。
