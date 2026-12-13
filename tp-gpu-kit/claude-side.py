@@ -2173,6 +2173,7 @@ def jp_claude_changed(st):
 # Claude Code 伺服器
 # ======================================================================
 TOOLS = {"ssh": "openssh-client", "ssh-keygen": "openssh-client", "ssh-keyscan": "openssh-client", "rsync": "rsync"}
+CLIENT_FILES = ("tp-mode.py", "tp", "install-tp.py")
 SITE_HEADER = "# Claude 伺服器的管理員用 claude-side.py 寫入的設定碼；同事的 install-tp.py 會讀這個檔案。不要手動修改。\n"
 
 
@@ -2197,11 +2198,11 @@ def claude_role():
             save_state(st)
     run_steps(st, [
         ("tools", "確認 SSH 和 rsync", cl_tools),
-        ("site", f"貼上設定碼，把同事用的 install-tp.py、tp 放到 {OPT}", cl_site),
+        ("site", f"貼上設定碼，把同事用的 install-tp.py、tp、tp-mode.py 放到 {OPT}", cl_site),
     ])
     if refresh_notes(f"{OPT}/site.code", SITE_HEADER + st["site"] + "\n"):
         ok("site.code 換成這一版的說明文字（設定碼沒變）")
-    stale = [f for f in ("install-tp.py", "tp")
+    stale = [f for f in CLIENT_FILES
              if read_text(P(f"{OPT}/{f}")) != read_text(os.path.join(KIT, "claude-side", f))]
     if stale:
         say(f"這份設定包的 {'、'.join(stale)} 和 {OPT} 裡的不同：要換成這一版的話選 2。")
@@ -2271,11 +2272,11 @@ def others_can_modify(path):
 
 def cl_install(st):
     src = os.path.join(KIT, "claude-side")
-    for f in ("install-tp.py", "tp"):
+    for f in CLIENT_FILES:
         if not os.path.isfile(os.path.join(src, f)):
             raise Fail(f"找不到 {os.path.join(src, f)}：請重新取得完整的 Claude 專用包")
     # 每位同事都會執行 /opt 裡的 tp、install-tp.py：設定包要是別人也能改，就可能被換掉
-    bad = [f"{p}：{why}" for p in (KIT, src, os.path.join(src, "install-tp.py"), os.path.join(src, "tp"))
+    bad = [f"{p}：{why}" for p in (KIT, src, *(os.path.join(src, name) for name in CLIENT_FILES))
            if (why := others_can_modify(p))]
     if bad:
         raise Fail("設定包別的帳號也能修改，不能放給同事用：\n    " + "\n    ".join(bad)
@@ -2283,7 +2284,7 @@ def cl_install(st):
                    "（或把設定包複製到只有管理員能修改的地方），再執行一次")
     existed = os.path.exists(P(f"{OPT}/site.code"))
     mkdir(OPT)
-    new_files = [f for f in ("install-tp.py", "tp") if install_file(os.path.join(src, f), f"{OPT}/{f}", 0o755)]
+    new_files = [f for f in CLIENT_FILES if install_file(os.path.join(src, f), f"{OPT}/{f}", 0o755)]
     old = read_text(P(f"{OPT}/site.code"))
     write_file(f"{OPT}/site.code", SITE_HEADER + st["site"] + "\n")
     changed = site_body(old) != st["site"]
@@ -2297,7 +2298,7 @@ def cl_install(st):
 
 def cl_check(st):
     d = code_decode(st["site"], "SITE")[1]
-    for f in ("install-tp.py", "tp"):
+    for f in CLIENT_FILES:
         cur, kit = P(f"{OPT}/{f}"), os.path.join(KIT, "claude-side", f)
         if not os.path.isfile(cur):
             warn(f"{OPT}/{f} 不見了：選 2 重新放")
@@ -2387,7 +2388,7 @@ def tp_accounts():
         pairs = [tuple(x.split(":", 1)) for x in os.environ.get("TP_TEST_HOMES", "").split(",") if ":" in x]
     else:
         pairs = [(p.pw_name, p.pw_dir) for p in pwd.getpwall() if p.pw_uid >= 1000 and p.pw_uid != 65534]
-    marks = (".ssh/tp-gpu.conf", ".ssh/tp-gpu.json", ".ssh/tp_gpu_ed25519", ".ssh/id_ed25519_dbg_gpu",
+    marks = (".local/bin/tp-mode.py", ".ssh/tp-gpu.conf", ".ssh/tp-gpu.json", ".ssh/tp_gpu_ed25519", ".ssh/id_ed25519_dbg_gpu",
              ".ssh/known_hosts_dbg_gpu")
     out = []
     for user, home in pairs:
@@ -2435,7 +2436,7 @@ def claude_remove():
                       lambda: remove_for_users(accounts, done),
                       "也替這些帳號移除 tp？（只動 tp 和舊版工具加的檔案和設定。不替他們移除的話，請他們照用戶手冊自己移除）"))
     if os.path.isdir(P(OPT)):
-        items.append((f"{OPT}（同事用的 install-tp.py、tp 和設定碼）", lambda: rm_path(OPT), None))
+        items.append((f"{OPT}（同事用的 install-tp.py、tp、tp-mode.py 和設定碼）", lambda: rm_path(OPT), None))
     old, notes = dbg_found()
     items += old + removed_state("claude")
     if remove_all("Claude 伺服器", items, notes):

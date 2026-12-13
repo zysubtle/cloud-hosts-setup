@@ -1,6 +1,8 @@
 """Linux-only, disposable non-root test account. No external listeners or machine changes."""
 from pathlib import Path
+import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -134,7 +136,7 @@ def interactive(tp, env, cwd):
         os.close(master)
 
 
-def test():
+def test(previous=None):
     global roles
     release=W/'zips'
     run([sys.executable,'-I',K/'build-roles.py','--out',release])
@@ -150,6 +152,16 @@ def test():
     u=load('user',roles['claude']/'claude-side/install-tp.py')
     os.environ['TP_SETUP_TEST']=str(W/'claude-machine')
     client=load('client',roles['claude']/'claude-side.py')
+    if previous:
+        data = previous.read_bytes()
+        if hashlib.sha256(data).hexdigest() != '19d50b843fc7eb399542d769a41fe4b491d7b2161485fd98d1c8906d018d5c9f':
+            raise ValueError("Expected the original R2.1.2 tp-claude.zip")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            archive.extractall(W/'old')
+        old = W/'old/tp-gpu-kit'
+        new_client, new_user = client, u
+        client = load('legacy_admin', old/'claude-side.py')
+        u = load('legacy_user', old/'claude-side/install-tp.py')
     assert c.TEST and client.TEST and not u.SAME_HOME
     verify('release integrity and role isolation',c.verify_release() and client.verify_release() and
                                 not hasattr(client,'jump_role') and not hasattr(c,'claude_role'))
@@ -209,13 +221,32 @@ def test():
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(client,'cl_tools',lambda st:None)):
         invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
     u.HERE=str(W/'claude-machine/opt/tp-gpu')
-    verify('only three client files installed',sorted(x.name for x in Path(u.HERE).iterdir())==['install-tp.py','site.code','tp'])
+    files = ['install-tp.py','site.code','tp','tp-mode.py']
+    verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == (files[:3] if previous else files))
     Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
     Path(u.CLAUDE_MD).write_text('UNRELATED_USER_TEXT\n')
     u.save_state(dict(name='audit',profile=u.CODE_VER))
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         invoke(u,lambda:u.main(['install-tp.py']),[c.code_encode('ACCESS',acc)])
+    if previous:
+        key_before, state_before = Path(u.KEY).read_bytes(), u.load_state()
+        settings = Path(u.HOME)/'.claude/settings.json'
+        custom = {"hooks":[{"type":"command","command":"echo existing"}]}
+        perms = {"allow":["Bash(tp info)"]}
+        settings.write_text(json.dumps({"hooks":{"SessionStart":[custom]}, "permissions":perms}))
+        os.close(client._LOCK)  # equivalent to the old administrator CLI exiting
+        new_user.HERE = u.HERE
+        client, u = new_client, new_user
+        invoke(client,lambda:client.main(['claude-side.py','claude']),['2','q'])
+        verify('admin menu 2 updates Claude files', sorted(x.name for x in Path(u.HERE).iterdir()) == files)
+    with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         invoke(u,lambda:u.main(['install-tp.py']),[])
+        if previous:
+            verify('key and access retained', key_before == Path(u.KEY).read_bytes() and state_before == u.load_state())
+            cfg = json.loads(settings.read_text())
+            verify('hooks and permissions retained', cfg['hooks']['SessionStart'][0] == custom and cfg['permissions'] == perms)
+            invoke(u,lambda:u.main(['install-tp.py']),[])
+            verify('repeat user setup after upgrade', json.loads(settings.read_text()) == cfg)
     verify('user content retained, no new history copies',Path(u.CLAUDE_MD).read_text().startswith('UNRELATED_USER_TEXT\n') and not list((W/'client').rglob('*.bak*')))
     sshbase=['ssh','-F',u.CONF,'-o','ControlMaster=no','-o','ControlPath=none']
     for alias,h,pt in [('tp-hop1',J,jp),('tp-gpu','127.0.0.1',entry)]:
@@ -240,6 +271,14 @@ def test():
     (remote/'fixture.txt').write_text(tag+'\n')
     (remote/'.tp/logs/audit.log').write_text(tag+'\n')
     env={**os.environ,'TP_SSH':' '.join(sshbase),'TP_BASE':str(remote.parent)}
+    verify('default auto', 'auto' in run([tp,'mode','show'], env=env,cwd=local).stdout)
+    run([tp,'mode','local'],env=env,cwd=local)
+    refused=run([tp,'sh','cat fixture.txt'],env=env,cwd=local,check=False)
+    verify('local refuses even with a working channel', refused.returncode==2 and tag not in refused.stdout and 'local' in refused.stderr)
+    run([tp,'mode','gpu'],env=env,cwd=local)
+    verify('gpu uses the live endpoint', tag in run([tp,'sh','cat fixture.txt'],env=env,cwd=local).stdout)
+    run([tp,'mode','auto'],env=env,cwd=local)
+    verify('auto restored', 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
     for args in [['sh','cat fixture.txt'],['log','audit'],['sh','cat fixture.txt 1>&2']]:
         z=run([tp,*args],env=env,cwd=local)
         verify('tp '+args[0],tag in z.stdout+z.stderr)
@@ -335,9 +374,12 @@ def available(ip,port):
 
 
 if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2 tp-claude.zip for an upgrade rehearsal')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)
-        try:test()
+        try:test(args.upgrade_from)
         except Exception:
             for f in W.glob('*.log'): print(f.name, f.read_text()[-420:])
             raise

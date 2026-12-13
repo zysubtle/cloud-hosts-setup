@@ -97,10 +97,10 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], "R2.1.2")
+            self.assertEqual(meta["release"], "R2.2" if role == "claude" else "R2.1.2")
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
-                                 {"claude-side.py","claude-side/tp","claude-side/install-tp.py",
+                                 {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",
                                   "release.json","START.md"})
                 self.assertFalse(hasattr(mod,"jp_relay"))
                 self.assertFalse(hasattr(mod,"jump_role"))
@@ -419,7 +419,7 @@ class Audit(unittest.TestCase):
         tp = self.kits["claude"]/"claude-side/tp"
         self.assertEqual(tp.read_bytes(), (ROOT/"claude-side/tp").read_bytes())
         self.assertEqual(set(re.findall(r"(?m)^  ([a-z]+)\)\s+cmd_",tp.read_text())),
-                         set("up down info sync run bg log wait ps kill pull push prune sh".split()))
+                         set("mode up down info sync run bg log wait ps kill pull push prune sh".split()))
         self.assertIn("tp run",self.u.CLAUDE_BLOCK)
         self.assertIn("tp sync",self.u.CLAUDE_BLOCK)
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):

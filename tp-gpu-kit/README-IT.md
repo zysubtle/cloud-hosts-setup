@@ -1,6 +1,6 @@
 # GPU 隔離環境（tp）：技術說明（審核、手動做法、測試）
 
-**R2.1.2 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
+**R2.2 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
 
 下文的 `GPU_VPN_IP` 為代號。Claude 伺服器與跳板分屬不同信任範圍。所有關於網路隔離的預期行為必須另行實證。使用者在容器可讀的內容可以經指令、日誌或檔案傳回。
 
@@ -823,11 +823,13 @@ table inet tp_gpu {
   - 檔案權限：設定包裡的檔案和 `/etc/default/tp-gpu-firewall` 只有 root 能修改
 - R2.1.2 預設使用唯讀系統根目錄，啟動失敗時請核對驅動、工具及掛載相容性。
 
-## R2.1.2 客戶端設定
+## R2.2 客戶端設定
+
+`tp mode` 讓每個帳號依專案選擇 local、gpu 或 auto（預設）。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。其餘四個角色沿用 R2.1.2。
 
 見 `手冊-Claude伺服器.md`。只分發客戶端角色包。安裝程式先檢查已知的舊資料，對受管檔案逐一原子更新。`tp` 預設使用專用 SSH 設定。以下是常用指令的設計資料。
 
-- **專案根目錄**：從目前的資料夾往上找到的第一個有 `.tp-project` 檔的資料夾；沒有的話是 git 的根目錄；不是 git 專案就是目前的資料夾。容器裡的位置是 `/workspace/<專案根目錄的名稱>`（`.tp-project` 的第一行可以指定另一個名稱）。家目錄本身不能當專案根目錄。兩個不同的資料夾同名時，第二個被拒絕；同一個專案搬了位置，確認後執行 `tp sync --moved`。
+- **專案根目錄**：從目前的資料夾往上找到的第一個有 `.tp-project` 檔或 `.git` 的資料夾。沒有標記時同步目前目錄，模式可由上層目錄繼承。容器裡的位置是 `/workspace/<專案根目錄的名稱>`（`.tp-project` 的第一行可以指定另一個名稱）。家目錄本身不能當專案根目錄。兩個不同的資料夾同名時，第二個被拒絕；同一個專案搬了位置，確認後執行 `tp sync --moved`。
 - **同步**：只從 Claude Code 伺服器到容器，以 Claude Code 伺服器為準。還沒 `tp sync` 過的資料夾，`tp run`、`tp bg`、`tp push` 等都會拒絕。在 Claude Code 伺服器上刪掉的檔案，容器裡會留著（`tp prune` 列出，`--yes` 才刪）。
 - **不會自動同步**：任何一層的 `.git .venv __pycache__ .DS_Store .claude`；機密檔案 `.env`、`.env.*`、`*.pem`、`id_rsa*`、`id_ecdsa*`、`id_ed25519*`、`.netrc`、`.aws`、`.ssh`、`credentials*.json`、`CLAUDE.local.md`；專案根目錄的 `data outputs runs checkpoints wandb venv`；專案根目錄 `.tpignore` 裡寫的（rsync 的寫法，一行一個；`+ 檔名` 表示要同步某個被排除的檔案）。
 - **`tp pull`**：只拉不會同步的路徑（`outputs runs checkpoints wandb data`，或 `.tpignore` 裡寫了的第一層名稱），其他路徑拉回來會在下次同步時蓋掉容器裡較新的檔案，所以拒絕。超過 1 GB 要加 `--big`；Claude Code 伺服器剩下的空間不到「檔案大小加 1 GB」時拒絕。不拉指向外面的符號連結，也不拉 `CLAUDE.md`、`.claude`（免得容器裡的檔案變成給 Claude 的指示）。
@@ -844,7 +846,7 @@ table inet tp_gpu {
 
 ## 驗收
 
-以下是原開發架構的參考案例。R2.1.2 實測範圍及現場核對項目以 `REVIEW.md` 為準。
+以下是原開發架構的參考案例。R2.2 實測範圍及現場核對項目以 `REVIEW.md` 為準。
 
 ### GPU 伺服器
 
@@ -1201,6 +1203,6 @@ sudo sh -c 'grep -l dbg-container-exec /etc/sudoers.d/tmp* 2>/dev/null'
 
 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）。每個帳號裡的舊版設定（`~/.ssh/config` 的 `gpu-debug` 區塊等），`install-tp.py --remove` 會一起移除，清單見 `手冊-用戶.md` 的「移除」。
 
-## R2.1.2 測試狀態
+## R2.2 測試狀態
 
 見 `REVIEW.md`。本版未繼承其他版本的通過記錄。

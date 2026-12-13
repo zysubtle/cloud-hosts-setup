@@ -7,7 +7,7 @@
 第一次執行：產生專用的 SSH 金鑰 ~/.ssh/tp_gpu_ed25519，印出「同事碼」。把同事碼交給跳板機的管理員；
 GPU 伺服器的管理員建好你的容器、開通後，跳板機的管理員會給你一個「連線碼」，再執行一次這個腳本貼上。接著腳本會寫好 SSH 設定
 （~/.ssh/tp-gpu.conf）、測試連線，通過後安裝 tp 指令（~/.local/bin/tp）和給 Claude Code 的使用規則
-（~/.claude/CLAUDE.md）。連不上時，會指出卡在哪裡、該找誰。
+（~/.claude/CLAUDE.md 和 ~/.claude/settings.json 的個人 Hooks）。連不上時，會指出卡在哪裡、該找誰。
 
 可以重複執行：金鑰不會重產，其他設定會更新成這一版。受管檔案原子更新，不另存舊文字。舊版請先由管理員保全。
 只用 Python 標準函式庫。
@@ -323,7 +323,12 @@ CLAUDE_BLOCK = """\
 
 這台 Claude Code 伺服器可以用 `tp` 把目前的專案同步到 GPU 伺服器上的容器執行（經跳板機的通道、Switch 轉送；容器與公司內網、網際網路隔離）。
 
-何時使用
+先確認執行位置
+- 以這個帳號目前專案的 tp mode 為準。SessionStart 會提示，未看到提示或更換目錄時先執行 `tp mode show`（離線）。讀取失敗時先告知使用者。只有使用者本人在終端切換模式，請勿自行更改模式或修改設定以繞過限制。
+- local：所有專案作業都在本機，不得使用遠端指令或傳檔。gpu：編譯、測試和所有專案程式只在容器執行，僅編輯、閱讀和 Git 留在本機，連線失敗就停止並報告。勿改用本機副本或其他工具代跑。
+- 遇到與專案規則衝突的要求，一律停下並請使用者核對。任何模式都不表示已獲得同步同意。
+
+何時使用（auto）
 - 需要 GPU 或長時間運算（模型訓練、大量資料處理、耗時的實驗）時用 `tp`；讀程式碼、改檔案、幾秒鐘就跑完的測試留在這台伺服器。
 - 使用者說「用 GPU 容器」「丟到容器跑」「用 tp 跑」時就用 `tp`。
 - 專案的 CLAUDE.md 指定了在哪裡處理（例如全部在這台、全部在 GPU 容器）時，照專案的規定，不用上面的判斷。
@@ -882,8 +887,109 @@ def connection_test(site, acc):
 
 # ---- tp、PATH、CLAUDE.md ----
 
+# ---- Claude Code hooks (user settings, no project-local configuration) ----
+SETTINGS = os.path.join(HOME, ".claude", "settings.json")
+MODE_HELPER = os.path.join(BIN_DIR, "tp-mode.py")
+MODE_MARK = '"""tp-gpu project modes.'
+MODE_FILE = os.path.join(HOME, ".config", "tp", "modes.json")
+HOOK_COMMAND = '/usr/bin/python3 -IB "$HOME/.local/bin/tp-mode.py" hook'
+
+
+def _unique_pairs(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def settings_plan(removing=False):
+    """Return original/new settings. Validate first and never discard unrelated hooks."""
+    parent = os.path.dirname(SETTINGS)
+    if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent)):
+        raise Fail("~/.claude 不是獨立目錄，未修改。")
+    old = None
+    data = {}
+    if os.path.lexists(SETTINGS):
+        st = os.lstat(SETTINGS)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+            raise Fail("~/.claude/settings.json 不是本人獨立的一般檔案，未修改。")
+        try:
+            with open(SETTINGS, encoding="utf-8") as f:
+                old = f.read()
+            data = json.loads(old, object_pairs_hook=_unique_pairs)
+            json.dumps(data, allow_nan=False)
+            if not isinstance(data, dict):
+                raise ValueError()
+        except (ValueError, RecursionError):
+            raise Fail("~/.claude/settings.json 無法安全合併，請檢查 JSON 格式及重複鍵。原檔未修改。") from None
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise Fail("settings.json 的 hooks 應為物件，未修改。")
+    if not removing and data.get("disableAllHooks"):
+        warn("Claude Code 已停用 Hooks。將保留原設定，啟用前只會有 tp 自身的檢查。")
+    changed = False
+    entry = {"type": "command", "command": HOOK_COMMAND}
+    for event, matcher in (("SessionStart", {}), ("PreToolUse", {"matcher": "Bash"})):
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise Fail(f"settings.json 的 {event} 格式異常，未修改。")
+        result = []
+        found = False
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise Fail(f"settings.json 的 {event} 項目格式異常，未修改。")
+            rest = []
+            for item in group["hooks"]:
+                if item != entry:
+                    rest.append(item)
+                elif removing or found:
+                    changed = True
+                elif {k: v for k, v in group.items() if k != "hooks"} != matcher:
+                    raise Fail(f"既有 tp 的 {event} 條件已被修改，請先核對。")
+                else:
+                    found = True
+                    rest.append(item)
+            if rest or not group["hooks"]:
+                result.append({**group, "hooks": rest})
+        if not removing and not found:
+            result.append({**matcher, "hooks": [entry]})
+            changed = True
+        if result:
+            hooks[event] = result
+        elif groups:
+            hooks.pop(event, None)
+    if not changed:
+        return old, old
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    return old, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def install_hooks(plan):
+    old, new = plan
+    if old == new:
+        return
+    if read(SETTINGS) != old:
+        raise Fail("settings.json 已由其他程式變更，請核對後重試。")
+    if old is None:
+        put(SETTINGS, new)
+    else:
+        rewrite(SETTINGS, new)
+    ok("已更新 ~/.claude/settings.json 中 tp 的 SessionStart 和 PreToolUse 規則")
+
+
+
 def install_tp():
     os.makedirs(BIN_DIR, exist_ok=True)
+    with open(os.path.join(HERE, "tp-mode.py"), encoding="utf-8") as f:
+        helper = f.read()
+    if MODE_MARK not in helper:
+        raise Fail("缺少配套的 tp-mode.py，請重新核對 Claude 角色包。")
+    if os.path.lexists(MODE_HELPER) and (os.path.islink(MODE_HELPER)
+            or not os.path.isfile(MODE_HELPER) or MODE_MARK not in (read(MODE_HELPER) or "")):
+        raise Fail("既有 tp-mode.py 並非本工具，未覆蓋。")
+    put(MODE_HELPER, helper, 0o600)
     with open(os.path.join(HERE, "tp"), encoding="utf-8") as f:
         text = f.read()
     dst = os.path.join(BIN_DIR, "tp")
@@ -1075,6 +1181,27 @@ def find_removals():
 
     if os.path.exists(CONF):
         add("關掉 tp 和容器之間還開著的 SSH 連線（讓 tp 指令連得快的那條，沒有用時最多留 8 小時）", close_master)
+    remove_helper = False
+    try:
+        plan = settings_plan(removing=True)
+    except (OSError, Fail) as exc:
+        problems.append(str(exc))
+        # Keep the referenced program available if the settings need manual repair.
+    else:
+        if plan[0] != plan[1]:
+            add("~/.claude/settings.json 的 tp 個人 Hooks", lambda: install_hooks(plan))
+        remove_helper = (not os.path.islink(MODE_HELPER) and os.path.isfile(MODE_HELPER)
+                         and MODE_MARK in (read(MODE_HELPER) or ""))
+        if remove_helper:
+            def drop_helper():
+                if "tp-mode.py" in (read(SETTINGS) or ""):
+                    raise Fail("仍有 Hook 使用 tp-mode.py，未移除檔案。")
+                rm(MODE_HELPER)
+            add("tp 模式工具 ~/.local/bin/tp-mode.py", drop_helper)
+    if (os.path.isfile(MODE_FILE) and not os.path.islink(MODE_FILE)
+            and not os.path.islink(os.path.dirname(MODE_FILE))):
+        extra.append(("本帳號所有專案的執行模式 ~/.config/tp/modes.json",
+                      lambda: (os.unlink(MODE_FILE), _rmdir(os.path.dirname(MODE_FILE)))))
     tp = os.path.join(BIN_DIR, "tp")
     ours = TP_MARK in (read(tp) or "")
     if ours or os.path.exists(tp + ".tp-new"):
@@ -1099,7 +1226,12 @@ def find_removals():
         add("tp 的 SSH 設定、主機金鑰和專用金鑰：" + "、".join(home_path(f) for f in mine)
             + "（之後要再用，得重新安裝、用新的同事碼登記）", lambda: [rm(f) for f in mine])
     rcs = [f for f in RC_FILES if PATH_MARK in (read(f) or "")]
-    others = sorted(set(os.listdir(BIN_DIR)) - {"tp.tp-new"} - ({"tp"} if ours else set())) if os.path.isdir(BIN_DIR) else []
+    managed = {"tp.tp-new"}
+    if ours:
+        managed.add("tp")
+    if remove_helper:
+        managed.add("tp-mode.py")
+    others = sorted(set(os.listdir(BIN_DIR)) - managed) if os.path.isdir(BIN_DIR) else []
     if rcs and others:
         notes.append(f"{'、'.join(home_path(f) for f in rcs)} 裡把 ~/.local/bin 加進 PATH 的那一行（{PATH_MARK}）留著："
                      f"~/.local/bin 裡還有別的程式（{'、'.join(others[:5])}{' 等' if len(others) > 5 else ''}），刪了可能找不到它們")
@@ -1210,7 +1342,7 @@ def remove_main(assume_yes):
         say(f"- {label}")
         try:
             fn()
-        except OSError as e:
+        except (OSError, Fail) as e:
             problems.append(f"{label}：{e}")
             warn(f"沒有做完：{e}")
     say()
@@ -1281,14 +1413,17 @@ def install():
         elif c == "3":
             show_user_code(name, pub, again=True)
     say()
+    hook_plan = settings_plan()
     install_tp()
     new_path = ensure_path()
     ensure_claude_md()
+    install_hooks(hook_plan)
     st["done"] = True
     save_state(st)
     say()
     say("==== 完成 ====")
-    say("1. 進到任一個專案資料夾執行：tp ps   → 看得到 GPU 就成功了")
+    say("1. 在專案目錄用 tp mode 設定執行位置（預設 auto），tp mode show 查看。切換後重開 Claude Code。")
+    say("   在已獲准使用容器的 auto 或 gpu 專案執行 tp ps 確認 GPU 狀態。")
     say("2. 重新開啟 Claude Code，跟它說「用 GPU 容器跑」。第一次在某個專案使用時，它會先執行 tp info，")
     say("   告訴你會把哪個資料夾同步到 GPU 容器，你同意後才執行 tp sync。")
     say("3. Claude 第一次執行各個 tp 指令時會問你是否允許。tp sync、tp push 會把檔案傳到 GPU 容器，請看清楚再允許；")

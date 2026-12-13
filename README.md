@@ -1,19 +1,43 @@
 # cloud-hosts-setup
 
-## tp-gpu-kit R2.1.2
+## tp-gpu-kit R2.2
 
-[下载 Mac 管理包](releases/tp-gpu-r2.1.2-mac.zip?raw=true) · [首次部署指南](tp-gpu-r2.1.2-mac/README.md) · [安装复核记录](tp-gpu-r2.1.2-mac/INSTALL-REVIEW.md)
+[下载 Mac 管理包](releases/tp-gpu-r2.2-mac.zip?raw=true) · [单独下载 Claude 角色包](tp-gpu-kit/packages/tp-claude.zip?raw=true) · [安装与升级](tp-gpu-r2.2-mac/README.md) · [用户手册](tp-gpu-kit/手冊-用戶.md) · [安装复核记录](tp-gpu-r2.2-mac/INSTALL-REVIEW.md)
 
-在管理用 Mac 上解压下载的 ZIP，或从仓库直接进入 [tp-gpu-r2.1.2-mac](tp-gpu-r2.1.2-mac/) 目录。请保留同目录下的分发脚本和总包。每台目标机只接收对应的角色包。
+同事在 Claude 服务器的项目目录运行 `tp mode` 即可选择项目程序的执行位置。模式按个人账号和项目绝对路径保存，设置与查询均不联网、不上传文件、不修改项目。切换后请重新打开 Claude Code。
 
-原始文件 `tp-gpu-r2.1.2-mac.zip` 的 SHA-256 为 `cf2fcf7a2a706e17bfb0ae20f67d2cc1d4d7aa331bdd62f5df880623176db772`。
+| 选择 | 命令 | 程序执行位置 |
+| --- | --- | --- |
+| 1 | `tp mode local` | 仅 Claude 服务器。`tp` 在连接前拒绝所有远端操作。 |
+| 2 | `tp mode gpu` | 仅 GPU 容器，包括编译、测试和 CPU 任务。Claude Code、编辑和 Git 保留在 Claude 服务器。 |
+| 3 | `tp mode auto` | 默认按需选择。轻量测试留在 Claude 服务器，GPU 或耗时计算交给容器。 |
+| 0 | 直接回车也可 | 退出菜单，保留原模式。 |
+
+`gpu` 模式用 Claude Code 的 `SessionStart` 和 `PreToolUse` Hooks 提醒并阻止常见的 Bash 误操作。连接失败时应停止。普通终端仍需明确使用 `tp run "命令"` 在容器执行。初次同步请先核对 `tp info` 并征得同意，再执行 `tp sync`。
+
+### 已部署 R2.1.2
+
+只更新 Claude 角色。跳板、Switch、镜像构建机和 GPU 角色包与 R2.1.2 完全相同。
+
+1. 管理员核对新版 `tp-claude.zip`，在独立新目录解压。进入其中的 `tp-gpu-kit`，执行 `sudo python3 -I claude-side.py claude` 并选 **2**。
+2. 每位同事在 Claude 服务器以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，进入项目执行 `tp mode`，用 `tp mode show` 核对后重开 Claude Code。
+
+首次部署请使用管理用 Mac 上的 [R2.2 分发目录](tp-gpu-r2.2-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。
 
 ### 源码与验证
 
-[tp-gpu-kit](tp-gpu-kit/) 目录包含本版总包展开后的源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令可核对文件完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
+`tp-gpu-r2.2-mac.zip` 的 SHA-256 为 `06a716c29294b9610872c5f2b9caa24d81970bc170acebac5b69dd2e35c0d749`。
+
+[tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 
 ```sh
 cd tp-gpu-kit
 shasum -a 256 -c MANIFEST.sha256
 (cd packages && shasum -a 256 -c SHA256SUMS)
 ```
+
+### 历史版本
+
+[R2.1.2 Mac 管理包](releases/tp-gpu-r2.1.2-mac.zip?raw=true) · [R2.1.2 部署指南](tp-gpu-r2.1.2-mac/README.md) · [R2.1.2 安装复核](tp-gpu-r2.1.2-mac/INSTALL-REVIEW.md)
+
+`tp-gpu-r2.1.2-mac.zip` 的 SHA-256 为 `cf2fcf7a2a706e17bfb0ae20f67d2cc1d4d7aa331bdd62f5df880623176db772`。

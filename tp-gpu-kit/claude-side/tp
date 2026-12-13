@@ -203,6 +203,9 @@ usage() {
   cat <<'EOF'
 tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
 
+  tp mode                 設定本帳號、本專案的執行模式（不連線）
+  tp mode show            查看執行模式與專案根目錄
+  tp mode local|gpu|auto  僅 Claude、僅 GPU 容器或按需選擇（預設 auto）。切換後重開 Claude Code
   tp up                   建立連線，或確認連線還能用（沒有回應就重新連線）；連不上時逐站檢查。
                           之後的 tp 指令共用這條連線，8 小時沒用會自動關閉
   tp info                 列出會同步哪個資料夾、多少檔案、多大、最大的檔案和像是機密的檔案（不傳檔案）
@@ -248,15 +251,8 @@ EOF
 resolve() {
   here=$(pwd -P) || die "讀不到目前的目錄"
   home=$(cd "${HOME:-/}" 2>/dev/null && pwd -P) || home=${HOME:-/}
-  top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd "$top" 2>/dev/null && pwd -P) || top=
-  ROOT=
-  d=$here
-  while :; do
-    if [ -f "$d/.tp-project" ]; then ROOT=$d; break; fi
-    case $d in /|"$home"|"$top") break ;; esac
-    d=$(dirname "$d")
-  done
-  [ -n "$ROOT" ] || ROOT=${top:-$here}
+  # The same helper resolves roots for tp mode, Claude hooks and transfers.
+  ROOT=$MODE_ROOT
   [ "$ROOT" != / ] || die "請在專案資料夾裡執行（目前的專案根目錄是 /）"
   case $home/ in "$ROOT"/*) die "請在專案資料夾裡執行（目前的專案根目錄 ${ROOT} 包含整個家目錄）" ;; esac
   NAME=${TP_PROJECT:-}
@@ -956,8 +952,22 @@ cmd_down() {
   fi
 }
 
+mode_helper() {
+  self=$(readlink -f -- "$0") || die "找不到 tp 所在目錄。"
+  helper=${self%/*}/tp-mode.py
+  [ -f "$helper" ] || die "缺少 tp-mode.py，請重新執行個人安裝。未連線。"
+  /usr/bin/python3 -IB "$helper" "$@"
+}
+
+cmd_mode() { mode_helper mode "$@"; }
+
 [ $# -gt 0 ] || { usage; exit 0; }
 shift
+case $CMD in
+  mode)  cmd_mode "$@"; exit $? ;;
+  help|-h|--help) usage; exit 0 ;;
+  *)     MODE_ROOT=$(mode_helper check "$CMD") || exit $? ;;
+esac
 case $CMD in
   up)    cmd_up ;;
   down)  cmd_down ;;
@@ -973,6 +983,5 @@ case $CMD in
   push)  cmd_push ${1+"$@"} ;;
   prune) cmd_prune ${1+"$@"} ;;
   sh)    cmd_sh ${1+"$@"} ;;
-  help|-h|--help) usage ;;
   *) printf 'tp: 不認得的子指令：%s\n\n' "$CMD" >&2; usage >&2; exit 2 ;;
 esac

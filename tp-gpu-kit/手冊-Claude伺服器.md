@@ -1,4 +1,4 @@
-# Claude 伺服器 · R2.1.2 管理手冊
+# Claude 伺服器 · R2.2 管理手冊
 
 ## 安裝前
 
@@ -6,11 +6,19 @@
 
 請網路管理員獨立確認本機到跳板的來源位址。若地址、主機身分或權限有疑問，先停止開通。在獨立管理端核對舊資料，包含帳戶、SSH 設定、歷史日誌、專案、同步資料與備份。不要刪除進度檔略過檢查。
 
+## 從 R2.1.2 更新
+
+1. 已開通的環境只更新 Claude 角色。先保全既有設定與金鑰。核對新版 `tp-claude.zip` 摘要，展開到新的受控目錄。跳板、Switch、構建機和 GPU 端沿用原包，不必重建容器。
+2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方列出的四個檔案。
+3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並將兩個 Hooks 合併到 `~/.claude/settings.json`。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。
+4. 先用一個無敏感資料的測試專案。用 `tp mode local` 後確認 `tp ps` 被拒絕。改為 `tp mode gpu`，核對 `tp mode show` 並重新開啟 Claude Code，在 `/hooks` 確認兩個 Hooks。按 `START.md` 完成首次同步與容器測試，最後按需選 `tp mode auto`。每次切換後重開 Claude Code。
+5. `local` 的遠端限制由 `tp` 執行。`gpu` 對 Claude Code 的 Bash 指令依賴 Hooks，無法強制攔截手動終端、其他工具或外部服務。安裝、更新個人工具仍會測試連線。
+
 ## 初次部署
 
-1. 從可信管道獨立核對 ZIP 的 SHA-256。解壓到新的受控目錄。核對 `START.md` 和 `release.json` 的角色、版本和檔案。資料夾內只應有這兩個檔案、`claude-side.py`、`claude-side/install-tp.py` 和 `claude-side/tp`。
+1. 從可信管道獨立核對 ZIP 的 SHA-256。解壓到新的受控目錄。核對 `START.md` 和 `release.json` 的角色、版本和檔案。資料夾內只應有這兩個檔案、`claude-side.py`、`claude-side/install-tp.py`、`claude-side/tp` 和 `claude-side/tp-mode.py`。
 2. 進入解壓後的 `tp-gpu-kit`，確認程式由可信人員管理，執行 `sudo python3 -I claude-side.py claude`。管理員只貼獨立核實的 SITE 設定碼，核對入口和主機指紋。無法核對主機身分時先停止。
-3. 檢查 `/opt/tp-gpu/` 應有 `site.code`、`install-tp.py` 和 `tp`。一般帳戶只能讀取或執行。這個目錄的檔案清單不代表整台伺服器已完成歷史資料檢查。
+3. 檢查 `/opt/tp-gpu/` 應有 `site.code`、`install-tp.py`、`tp` 和 `tp-mode.py`。一般帳戶只能讀取或執行。這個目錄的檔案清單不代表整台伺服器已完成歷史資料檢查。
 4. 每位用戶以自己的帳戶執行 `python3 -I /opt/tp-gpu/install-tp.py`，不要加 sudo。登記中性名稱，將 USER 同事碼交給跳板管理員，只收自己的 ACCESS 連線碼。拿到後再執行同一指令。不要代轉其他代碼，也不要把完整代碼或錯誤截圖貼入對話。
 5. 執行 `tp ps` 檢查狀態。選一個可公開的測試專案，依序執行 `tp info`、`tp sync`、`tp sh` 和 `tp run "python3 -c 'print(6 * 7)'"`，確認可以開啟終端、執行程式和返回結果。
 

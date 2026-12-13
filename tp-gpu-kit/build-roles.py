@@ -20,12 +20,14 @@ VM = BASE + ["container/" + s for s in (
     "Dockerfile", "compose.yaml", "check-containers.py", "firewall.sh",
     "systemd/tp-gpu-firewall.timer", "systemd/tp-gpu-firewall.service", "systemd/tp-gpu.service")]
 ROLES = {
-    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp"],
+    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp", "claude-side/tp-mode.py"],
     "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service"] + RELAY,
     "switch": ["gpu-side.py"] + RELAY,
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
+# Only the Claude role changes in R2.2. Preserve all four other R2.1.2 archives byte-for-byte.
+RELEASE = {role: ("R2.2" if role == "claude" else "R2.1.2") for role in ROLES}
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -69,6 +71,16 @@ CARDS = {
 管理員先確認此機沒有其他角色的管理憑證或舊資料，安裝時只接收跳板管理員提供的 `SITE`。不要把完整管理資料放到本機。
 
 每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
+
+## R2.1.2 升級至 R2.2
+
+若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令。程式會保留相容的設定和金鑰，合併 ~/.claude/settings.json 的個人 Hooks。請勿混放新舊檔案。
+
+## 選擇專案的執行位置
+
+在 Claude 伺服器的專案根目錄執行 `tp mode`。選 1 僅 Claude、2 僅 GPU 容器、3 按需（預設）、0 不改。也可用 `tp mode local`、`tp mode gpu`、`tp mode auto`，以 `tp mode show` 查詢。切換後重新開啟 Claude Code。設定只存於該帳號的 ~/.config/tp/modes.json。非 Git 專案若要跨目錄使用，請先在根目錄建立 .tp-project。
+
+local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code、編輯與 Git 仍在本機。啟用 Claude Code 的 SessionStart 和 PreToolUse Hooks 可提醒和阻擋常見誤操作，普通終端的任意指令不會自動轉送。首次同步須另外確認。切換模式不會停止或搬移既有工作。
 
 ## 最小驗收
 
@@ -132,6 +144,7 @@ def render(rel, role):
         text = once(text, 'removers = {"jump": jump_remove, "claude": claude_remove}',
                     'removers = {"%s": %s_remove}' % (role, role))
         if role == "claude":
+            text = once(text, 'release["release"] != "R2.1.2"', f'release["release"] != "{RELEASE[role]}"')
             text = cut(text, "# ==== 轉送帳號 tp-relay", "# ==== 舊版 GPU 偵錯工具")
             text = cut(text, "# 跳板機的通道：", "TOOLS = ")
             text = cut(text, "def tunnel_names(", "def user_text(")
@@ -161,19 +174,19 @@ def build(dest):
             if role == "claude":
                 if any(b"def jp_" in src or b"def tunnel_start(" in src for src in files.values()):
                     raise ValueError("Unexpected admin functions")
-            note = f"# {role} / R2.1.2 / {protocol}\n\n請先從獨立渠道核對整包雜湊值。只展開到新的受控目錄，不要合併舊版。\n\n"
+            note = f"# {role} / {RELEASE[role]} / {protocol}\n\n請先從獨立渠道核對整包雜湊值。只展開到新的受控目錄，不要合併舊版。\n\n"
             note += "在本目錄執行 " + chr(96) + COMMANDS[role] + chr(96) + "。\n\n"
             if role in ("gpu", "switch"):
                 note += "第一次使用時輸入受信任的 VPN 私網位址。變更時在角色後面加 --set-server，依提示套用。不要編輯發佈包。\n\n"
             note += CARDS[role]
             files["START.md"] = note.encode()
-            manifest = {"role": role, "protocol": protocol, "release": "R2.1.2",
+            manifest = {"role": role, "protocol": protocol, "release": RELEASE[role],
                         "files": {name: sha(data) for name, data in files.items()}}
             files["release.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
             archive = Path(temp) / f"tp-{role}.zip"
             with ZipFile(archive, mode="x") as z:
                 for name, data in sorted(files.items()):
-                    info = ZipInfo("tp-gpu-kit/" + name, (2026, 12, 12, 0, 0, 0))
+                    info = ZipInfo("tp-gpu-kit/" + name, (2026, 12, 13 if role == "claude" else 12, 0, 0, 0))
                     info.create_system = 3
                     perm = 0o755 if name in ("claude-side/tp", "host/tp-gpu-vm") or name.endswith(".sh") else 0o644
                     info.external_attr = (0o100000 | perm) << 16
@@ -188,4 +201,4 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.1.2). Verify SHA256SUMS via a trusted channel.")
+    print(f"Created {len(ROLES)} independent archives (R2.2 distribution). Verify SHA256SUMS via a trusted channel.")
