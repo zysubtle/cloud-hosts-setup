@@ -21,6 +21,8 @@ else
 fi
 CMD=${1:-}
 MOVED=
+PREVIEW=
+UPLOAD_LIMIT=1073741824  # 1 GiB，沿用 tp pull 的單位，達到即暫停
 BIG_KB=1048576          # tp pull 超過 1 GB 要加 --big
 
 die() { printf 'tp: %s\n' "$*" >&2; exit 2; }
@@ -209,7 +211,9 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
   tp up                   建立連線，或確認連線還能用（沒有回應就重新連線）；連不上時逐站檢查。
                           之後的 tp 指令共用這條連線，8 小時沒用會自動關閉
   tp info                 列出會同步哪個資料夾、多少檔案、多大、最大的檔案和像是機密的檔案（不傳檔案）
+  tp data <資料集名稱>    查詢容器 /data 和本專案 data 下的同名項目，首次同步前也能查
   tp sync [--moved]       只同步，不執行。新的專案要先 tp sync 一次，其他指令才能用
+  tp sync --check         只比對待傳大小，會向容器送檔案清單，不上傳內容
   tp run  <指令>          同步後執行，等它跑完（確定 1 分鐘內結束的指令）。在這裡停止等待
                           （Ctrl-C、逾時、斷線）時，容器裡的指令也會被停掉
   tp bg   <名稱> <指令>   同步後在背景執行（訓練等長任務，或不確定要跑多久的），斷線也會繼續跑
@@ -220,12 +224,15 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
                           和 GPU、CPU、記憶體、磁碟現在還剩多少（都和所有同事共用）
   tp kill <名稱>          停止背景任務（先請它結束，30 秒後還在就強制停止）
   tp pull [--big] [路徑]  把容器裡的結果拉回這裡（預設 outputs；超過 1 GB 要加 --big）
-  tp push <路徑>          把不會自動同步的資料夾（例如 data）傳到容器
+  tp push [--check] <路徑>  手動上傳（例如 data）。--check 只比對待傳大小
   tp prune [--yes]        列出容器裡多出來的檔案（這裡刪掉或改名後留下的舊檔）；加 --yes 才刪除
   tp sh   [指令]          不同步，直接在容器的專案目錄開 shell 或執行指令
   tp down                 關閉連線
 
 注意：
+- 有同版資料就直接用。企業資料優先核對 GPU 端備份，公開資料優先請 GPU 端下載後匯入。
+- sync、run、bg、push、prune --yes 的待傳檔案合計達 1 GB（1,073,741,824 bytes）即停止並詢問
+  是否請 GPU 管理員匯入。未同意就停止。不可拆批規避，tp pull 的 --big 不能用於上傳。
 - 指令整段交給遠端 bash 解讀（和 ssh 一樣）。有引號、&&、管線時請整段加引號，
   例如：tp run "python train.py --epochs 1 && python eval.py"
 - 專案根目錄：從目前目錄往上找到的第一個有 .tp-project 檔的資料夾，否則是 git 的根目錄，否則是目前目錄。
@@ -289,7 +296,7 @@ origin_state() {
   remote_n "o=\$(cat $(q "$RDIR/.tp/origin") 2>/dev/null); if [ -z \"\$o\" ]; then echo new; elif [ \"\$o\" = $(q "$ROOT") ]; then echo same; else printf 'other:%s\\n' \"\$o\"; fi"
 }
 
-# need_origin claim：tp sync 用，容器裡還沒有記錄就記下這個資料夾。
+# need_origin claim：tp sync 用，通過容量檢查後才用 claim_origin 寫入記錄。
 # need_origin check：其他指令用，這個資料夾要已經用 tp sync 同步過。
 need_origin() {
   st=$(origin_state) || exit $?
@@ -304,6 +311,9 @@ need_origin() {
   - 同一個專案搬了位置（${st#other:} → ${ROOT}）：確認之後執行 tp sync --moved" ;;
     *) die "讀不到容器裡的專案資訊（${st}）" ;;
   esac
+}
+
+claim_origin() {
   remote_n "mkdir -p $(q "$RDIR/.tp") && printf '%s\\n' $(q "$ROOT") > $(q "$RDIR/.tp/origin")" || exit $?
   printf 'tp: 記下容器裡的 %s 對應這裡的 %s\n' "$RDIR" "$ROOT" >&2
 }
@@ -328,11 +338,63 @@ rsync_status() {   # rsync_status <結束碼> <做什麼>
   esac
 }
 
-do_sync() {   # do_sync claim|check（見 need_origin）
+# 每次傳送都用相同的來源、目的、排除與連結規則試跑。只計本次待傳的普通檔案，
+# 不計已匹配的檔案。使用檔案完整長度，不用磁碟佔用、壓縮量或網路封包大小。
+upload_limit() {
+  printf 'tp: 本次待傳 %s bytes，達到 1 GB（%s bytes）。已停止，未上傳、未刪檔、未啟動新任務。\n' "$1" "$UPLOAD_LIMIT" >&2
+  printf '%s' '是否請 GPU 伺服器的管理員將資料匯入容器？' >&2
+  if [ -t 0 ] && [ -t 2 ] && [ -z "$PREVIEW" ]; then
+    printf ' [y/N] ' >&2
+    answer=
+    IFS= read -r answer || answer=
+    case $answer in
+      y|Y|yes|YES|Yes|是) echo '請自行轉交以下需求，tp 沒有傳送通知。' >&2 ;;
+      *) echo '已取消，等你另行安排。' >&2; exit 2 ;;
+    esac
+  else
+    printf '\n%s\n' '請先詢問使用者。未同意就停止並等待安排，不得拆分或另行傳送。' >&2
+  fi
+  cat >&2 <<'EOF'
+若同意，請提供資料集名稱、版本、核准範圍及來源，不要附上原始資料或密鑰。
+企業資料優先用 GPU 端已有的備份。公開資料集優先由 GPU 端下載並核對後匯入。
+請管理員回覆可讀路徑（例如 /data/<名稱>）。核對後直接使用，將本機副本排除於同步範圍外。
+EOF
+  exit 2
+}
+
+checked_upload() {  # checked_upload 說明 rsync函式 [原本的rsync參數...]
+  label=$1
+  sender=$2
+  shift 2
+  report=$(LC_ALL=C "$sender" --dry-run --stats --no-h "$@" </dev/null) || {
+    code=$?
+    [ "$code" -ne 255 ] || exit 255
+    die "無法核對待傳大小（rsync 結束碼 $code），未上傳。"
+  }
+  # --no-h 關閉數字分組，不能把缺漏、重複或無法解析的統計當成 0。
+  bytes=$(printf '%s\n' "$report" | LC_ALL=C awk '
+    /^Total transferred file size:/ {
+      if ($0 !~ /^Total transferred file size: [0-9]+ bytes$/) bad=1
+      count++; n=$5
+    }
+    END { if (bad || count != 1) exit 1; print n }') ||
+    die "無法讀取 rsync 待傳檔案總大小，未上傳。"
+  [ "$bytes" -lt "$UPLOAD_LIMIT" ] || upload_limit "$bytes"
+  if [ -n "$PREVIEW" ]; then
+    printf 'tp: 本次待傳 %s bytes（低於 1 GB），僅比對，未上傳。\n' "$bytes"
+    return 0
+  fi
+  if [ "$CMD" = sync ] && [ "$st" != same ]; then
+    claim_origin
+  fi
+  printf 'tp: %s → %s:%s，待傳 %s bytes\n' "$label" "$TP_HOST" "$RDIR" "$bytes" >&2
+  "$sender" "$@" </dev/null
+  rsync_status $? "$label"
+}
+
+do_sync() {  # do_sync claim|check（見 need_origin）
   need_origin "$1"
-  printf 'tp: 同步 %s → %s:%s\n' "$ROOT" "$TP_HOST" "$RDIR" >&2
-  sync_rsync -a -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/" </dev/null
-  rsync_status $? 同步
+  checked_upload 同步 sync_rsync -a -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/"
 }
 
 human() { awk -v b="$1" 'BEGIN { split("B KB MB GB TB", u, " "); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }
@@ -353,7 +415,10 @@ cmd_info() {
   [ "$rst" -eq 0 ] || echo "（列檔案時 rsync 結束碼 ${rst}：$(tail -n 2 "$tmp/err" | tr '\n' ' ')）"
   n=$(wc -l < "$tmp/files" | tr -d ' ')
   total=$(awk '{ s += $1 } END { printf "%.0f", s }' "$tmp/files")
-  echo "會同步：$n 個檔案，共 $(human "$total")"
+  echo "本機同步範圍：$n 個檔案，共 $(human "$total")（尚未扣除容器已有的檔案）"
+  if [ "$rst" -eq 0 ] && [ "$total" -ge "$UPLOAD_LIMIT" ]; then
+    echo "本機範圍達 1 GB。先確認資料來源與排除規則，獲准比對後可用 tp sync --check。實際待傳達 1 GB 會停止並詢問是否請 GPU 管理員匯入。"
+  fi
   if [ "$n" -gt 0 ]; then
     echo "最大的檔案："
     sort -rn "$tmp/files" | head -n 5 | while read -r size name; do printf '  %10s  %s\n' "$(human "$size")" "$name"; done
@@ -375,11 +440,35 @@ cmd_info() {
   fi
 }
 
+# 不必建立專案或先同步。只查指定名稱，不列舉其他資料集，也不讀取實際內容。
+cmd_data() {
+  [ $# -eq 1 ] || die "用法：tp data <資料集名稱>（例如 tp data ecg-v2）"
+  case $1 in ''|.|..|*/*) die "請只填資料集名稱，不要加路徑。" ;; esac
+  plain "$1" || die "資料集名稱含空白或特殊字元。"
+  resolve
+  state=$(origin_state) || exit $?
+  # 同名但不同來源的專案不可當作自己的副本。
+  case $state in same) own=yes ;; new|other:*) own=no ;; *) die "無法確認專案狀態，請先核對。" ;; esac
+  shared=/data/$1
+  personal=$RDIR/data/$1
+  found=$(remote_n "if [ -r $(q "$shared") ]; then echo shared;
+    elif [ $own = yes ] && [ -r $(q "$personal") ]; then echo project;
+    else echo missing; fi") || exit $?
+  case $found in
+    shared) echo "已找到 $shared（唯讀）。先核對版本與完整性，相符就直接使用，不要重傳。" ;;
+    project) echo "已找到 $personal。先核對版本與完整性，相符就直接使用，不要重傳。" ;;
+    missing) echo "容器內未找到可讀的同名資料。GPU 端可能仍有企業備份，請核對。公開資料優先請 GPU 端下載後匯入。" ;;
+    *) die "無法確認容器資料狀態，請先核對。" ;;
+  esac
+}
+
 cmd_sync() {
+  case ${1:-} in --check) PREVIEW=1; shift ;; esac
   case ${1:-} in --moved) MOVED=1; shift ;; esac
-  [ $# -eq 0 ] || die "用法：tp sync [--moved]"
+  [ $# -eq 0 ] || die "用法：tp sync [--check] [--moved]"
   resolve
   do_sync claim
+  [ -z "$PREVIEW" ] || return 0
   echo "tp: 已同步到 $TP_HOST:$RDIR"
 }
 
@@ -820,30 +909,33 @@ cmd_pull() {
   echo "tp: 已拉回 $path"
 }
 
+push_rsync() {
+  rsync -a --mkpath "$links" --exclude=.DS_Store --exclude=__pycache__ --exclude=.git \
+    --exclude=.env --exclude='.env.*' --exclude='*.pem' --exclude='id_rsa*' --exclude='id_ecdsa*' \
+    --exclude='id_ed25519*' --exclude=.netrc --exclude=.aws --exclude=.ssh --exclude='credentials*.json' \
+    "$@"
+}
+
 cmd_push() {
-  [ $# -eq 1 ] || die "用法：tp push <路徑>"
+  case ${1:-} in --check) PREVIEW=1; shift ;; esac
+  [ $# -eq 1 ] || die "用法：tp push [--check] <路徑>"
   path=${1%/}
   check_path "$path"
   resolve
   need_origin check
   links=--copy-unsafe-links      # 指向外面的符號連結傳實際的內容（常見：data 連到別處的資料集）
   if [ -d "$ROOT/$path" ]; then
-    remote_n "mkdir -p $(q "$RDIR/$path")" || exit $?
     src=$ROOT/$path/
     dst=$TP_HOST:$RDIR/$path/
   elif [ -e "$ROOT/$path" ]; then
     [ ! -L "$ROOT/$path" ] || links=--copy-links
-    remote_n "mkdir -p $(q "$RDIR/$(dirname "$path")")" || exit $?
     src=$ROOT/$path
     dst=$TP_HOST:$RDIR/$(dirname "$path")/
   else
     die "找不到 $ROOT/$path"
   fi
-  rsync -a "$links" --exclude=.DS_Store --exclude=__pycache__ --exclude=.git \
-    --exclude=.env --exclude='.env.*' --exclude='*.pem' --exclude='id_rsa*' --exclude='id_ecdsa*' \
-    --exclude='id_ed25519*' --exclude=.netrc --exclude=.aws --exclude=.ssh --exclude='credentials*.json' \
-    -e "$TP_SSH" "$src" "$dst" </dev/null
-  rsync_status $? 上傳
+  checked_upload 上傳 push_rsync -e "$TP_SSH" "$src" "$dst"
+  [ -z "$PREVIEW" ] || return 0
   echo "tp: 已上傳 $path"
 }
 
@@ -868,8 +960,7 @@ cmd_prune() {
     echo "確認都可以刪掉之後執行：tp prune --yes（要留的結果先 tp pull 或改寫到 outputs/；背景任務還在寫檔案時不要執行）"
     exit 0
   fi
-  sync_rsync -a --delete -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/" </dev/null
-  rsync_status $? 刪除
+  checked_upload 清理並同步 sync_rsync -a --delete -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/"
   echo "tp: 已刪除容器裡多出來的檔案，並同步"
 }
 
@@ -972,6 +1063,7 @@ case $CMD in
   up)    cmd_up ;;
   down)  cmd_down ;;
   info)  cmd_info ${1+"$@"} ;;
+  data)  cmd_data ${1+"$@"} ;;
   sync)  cmd_sync ${1+"$@"} ;;
   run)   cmd_run ${1+"$@"} ;;
   bg)    cmd_bg ${1+"$@"} ;;

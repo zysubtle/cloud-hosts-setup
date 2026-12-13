@@ -26,8 +26,8 @@ ROLES = {
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
-# Only the Claude role changes in R2.2. Preserve all four other R2.1.2 archives byte-for-byte.
-RELEASE = {role: ("R2.2" if role == "claude" else "R2.1.2") for role in ROLES}
+# Only the Claude role changes in R2.2.1. Preserve all four other R2.1.2 archives byte-for-byte.
+RELEASE = {role: ("R2.2.1" if role == "claude" else "R2.1.2") for role in ROLES}
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -72,7 +72,7 @@ CARDS = {
 
 每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
 
-## R2.1.2 升級至 R2.2
+## R2.1.2 或 R2.2 升級至 R2.2.1
 
 若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令。程式會保留相容的設定和金鑰，合併 ~/.claude/settings.json 的個人 Hooks。請勿混放新舊檔案。
 
@@ -81,6 +81,12 @@ CARDS = {
 在 Claude 伺服器的專案根目錄執行 `tp mode`。選 1 僅 Claude、2 僅 GPU 容器、3 按需（預設）、0 不改。也可用 `tp mode local`、`tp mode gpu`、`tp mode auto`，以 `tp mode show` 查詢。切換後重新開啟 Claude Code。設定只存於該帳號的 ~/.config/tp/modes.json。非 Git 專案若要跨目錄使用，請先在根目錄建立 .tp-project。
 
 local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code、編輯與 Git 仍在本機。啟用 Claude Code 的 SessionStart 和 PreToolUse Hooks 可提醒和阻擋常見誤操作，普通終端的任意指令不會自動轉送。首次同步須另外確認。切換模式不會停止或搬移既有工作。
+
+## 要用資料集時
+
+先用 `tp data ecg-v2` 查詢指定名稱。核對版本後優先直接使用現有資料。企業資料優先核對 GPU 端備份，公開資料優先請管理員在 GPU 端下載並匯入。`local` 模式禁止查詢容器。
+
+核准後用 `tp sync --check` 或 `tp push --check data/ecg-v2` 只比對大小（會傳檔案清單）。`tp push` 需要專案先同步。每次待傳的新增及改動檔案合計低於 1 GB 才可上傳。達到 1 GB（1,073,741,824 bytes）就停止，詢問是否請 GPU 管理員匯入。選「是」只顯示交接說明，沒有自動通知。未同意就停止等待。請勿拆分傳送。管理員回覆路徑後，確認可讀、版本一致，將本機副本留在 data/ 或加入 .tpignore。
 
 ## 最小驗收
 
@@ -201,4 +207,4 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2 distribution). Verify SHA256SUMS via a trusted channel.")
+    print(f"Created {len(ROLES)} independent archives (R2.2.1 distribution). Verify SHA256SUMS via a trusted channel.")

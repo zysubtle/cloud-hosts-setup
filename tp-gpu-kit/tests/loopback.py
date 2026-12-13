@@ -95,6 +95,10 @@ def sshstation(name,ip,port,hostkey,clientpk,dest=None):
         r=run(['/usr/sbin/sshd','-T','-f',cfg,'-C','user='+user+',host=local,addr=127.0.0.1'])
         verify(name+' sshd -T, authorized key',all(x in r.stdout.splitlines() for x in ['maxsessions 0','allowtcpforwarding local','permitopen '+dest,'permitlisten none']) and ('permitopen="'+dest+'"') in (root/'tp-relay/authorized_keys').read_text())
     else:
+        # Use the same rsync on both sides when it is installed outside /usr/bin.
+        executable = shutil.which('rsync')
+        if executable and re.fullmatch(r'/[A-Za-z0-9_./-]+', executable):
+            lines.append(f'SetEnv PATH={Path(executable).parent}:/usr/bin:/bin')
         ak=root/'authorized_keys';ak.write_text(clientpk)
         params=(roles['gpu']/'container/sshd_config').read_text()
         for k in ('Port','HostKey','PidFile','AuthorizedKeysFile'):
@@ -154,8 +158,13 @@ def test(previous=None):
     client=load('client',roles['claude']/'claude-side.py')
     if previous:
         data = previous.read_bytes()
-        if hashlib.sha256(data).hexdigest() != '19d50b843fc7eb399542d769a41fe4b491d7b2161485fd98d1c8906d018d5c9f':
-            raise ValueError("Expected the original R2.1.2 tp-claude.zip")
+        previous_versions = {
+            '19d50b843fc7eb399542d769a41fe4b491d7b2161485fd98d1c8906d018d5c9f': 'R2.1.2',
+            'd0995a3968c7fdefa8a7695c533978776d1a01a080a73d253e68cdda2943fc77': 'R2.2',
+        }
+        version = previous_versions.get(hashlib.sha256(data).hexdigest())
+        if not version:
+            raise ValueError("Expected the original R2.1.2 or R2.2 tp-claude.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             archive.extractall(W/'old')
         old = W/'old/tp-gpu-kit'
@@ -222,7 +231,7 @@ def test(previous=None):
         invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
     u.HERE=str(W/'claude-machine/opt/tp-gpu')
     files = ['install-tp.py','site.code','tp','tp-mode.py']
-    verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == (files[:3] if previous else files))
+    verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == (files[:3] if previous and version == 'R2.1.2' else files))
     Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
     Path(u.CLAUDE_MD).write_text('UNRELATED_USER_TEXT\n')
     u.save_state(dict(name='audit',profile=u.CODE_VER))
@@ -233,7 +242,14 @@ def test(previous=None):
         settings = Path(u.HOME)/'.claude/settings.json'
         custom = {"hooks":[{"type":"command","command":"echo existing"}]}
         perms = {"allow":["Bash(tp info)"]}
-        settings.write_text(json.dumps({"hooks":{"SessionStart":[custom]}, "permissions":perms}))
+        existing = json.loads(settings.read_text()) if settings.exists() else {}
+        existing.setdefault('hooks', {}).setdefault('SessionStart', []).insert(0,custom)
+        existing['permissions'] = perms
+        settings.write_text(json.dumps(existing))
+        if version == 'R2.2':
+            mode_dir = Path(u.HOME)/'mode-test'
+            mode_dir.mkdir()
+            run([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
         os.close(client._LOCK)  # equivalent to the old administrator CLI exiting
         new_user.HERE = u.HERE
         client, u = new_client, new_user
@@ -242,6 +258,9 @@ def test(previous=None):
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         invoke(u,lambda:u.main(['install-tp.py']),[])
         if previous:
+            if version == 'R2.2':
+                verify('user project mode retained', 'local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
+                verify('no extra hooks after upgrade', json.loads(settings.read_text()) == existing)
             verify('key and access retained', key_before == Path(u.KEY).read_bytes() and state_before == u.load_state())
             cfg = json.loads(settings.read_text())
             verify('hooks and permissions retained', cfg['hooks']['SessionStart'][0] == custom and cfg['permissions'] == perms)
@@ -287,6 +306,9 @@ def test(previous=None):
     verify("user Python command", arbitrary.stdout.strip() == "63")
     failure = run([tp, 'sh', 'exit 7'], env=env, cwd=local, check=False)
     verify("program exit status", failure.returncode == 7)
+    (remote/'data'/'approved-v1').mkdir(parents=True)
+    verify('tp data finds a project dataset',str(remote/'data'/'approved-v1') in run([tp,'data','approved-v1'],env=env,cwd=local).stdout)
+    verify('missing dataset does not imply missing backup', '備份' in run([tp,'data','not-in-container'],env=env,cwd=local).stdout)
     # This proves actual bytes can travel over SFTP. Test rsync independently below.
     payload = local / 'sample.bin'
     payload.write_bytes(bytes(range(256)) * 32)
@@ -302,7 +324,8 @@ def test(previous=None):
         print('SKIP rsync data transfer: no rsync. Use already staged files for run, bg and wait.')
         bindir=W/'bin';bindir.mkdir()
         stub=bindir/'rsync'
-        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TP_LAB_ARGS"\n')
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TP_LAB_ARGS"\n'
+                        'case " $* " in *" --stats "*) echo "Total transferred file size: 0 bytes";; esac\n')
         stub.chmod(0o700)
         env['PATH']=str(bindir)+os.pathsep+env['PATH']
         args_file = W / "rsync-args"
@@ -333,6 +356,12 @@ def test(previous=None):
         (local/"data"/"item").write_text("PUSH-OK")
         run([tp,"push","data"],env=env,cwd=local)
         verify("actual push",(remote/"data/item").read_text()=="PUSH-OK")
+        with (local/"data"/"oversize").open("wb") as fd:
+            fd.truncate(1024**3)
+        blocked=run([tp,"push","data"],env=env,cwd=local,check=False)
+        verify("real rsync refuses 1 GiB before upload over SSH", blocked.returncode == 2 and
+               '1073741824' in blocked.stderr and '是否請 GPU' in blocked.stderr and not (remote/"data/oversize").exists())
+        # data/ is excluded by default. An ordinary project run still works.
         (remote/'outputs').mkdir()
         (remote/'outputs/report.txt').write_text('RESULT-OK')
         run([tp,'pull','outputs/report.txt'],env=env,cwd=local)
@@ -375,7 +404,7 @@ def available(ip,port):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2 tp-claude.zip for an upgrade rehearsal')
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2 or R2.2 tp-claude.zip for an upgrade rehearsal')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)

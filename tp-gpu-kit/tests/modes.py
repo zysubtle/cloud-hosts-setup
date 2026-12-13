@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R2.2 integration tests. Isolated homes, real client scripts, no external SSH."""
+"""R2.2.1 integration tests. Isolated homes, real client scripts, no external SSH."""
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
@@ -15,7 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 KIT = Path(__file__).resolve().parents[1]
-ROLES = "up down info sync run bg log wait ps kill pull push prune sh".split()
+ROLES = "up down info data sync run bg log wait ps kill pull push prune sh".split()
 
 
 class Modes(unittest.TestCase):
@@ -195,13 +195,18 @@ class Modes(unittest.TestCase):
         ctx = self.event()["additionalContext"]
         self.assertIn("tp mode = gpu", ctx)
         self.assertIn("tp info", ctx)
+        self.assertIn("tp data", ctx)
+        self.assertIn("1 GB", ctx)
+        self.assertIn("備份", ctx)
+        self.assertIn("公開資料", ctx)
+        self.assertIn("未同意", ctx)
         self.assertNotIn(str(self.root), ctx)
         for cmd in ("python train.py", "make", "pytest", "gcc a.c", "bash train.sh", "./run",
                     "ls; ./run", "git status && make", "tp ps | sh", "tp run foo && make",
                     'tp run "echo $(make)"', "tp mode auto", "env python eval.py", "tp ps\npytest"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
-        for cmd in ("git status", "git diff", "git -C . --no-pager log", "rg test", "cat main.c", "tp info", "tp mode show",
+        for cmd in ("git status", "git diff", "git -C . --no-pager log", "rg test", "cat main.c", "tp info", "tp data ecg-v2", "tp mode show",
                     "tp sync", 'tp run "make && ./run"', 'tp bg learn "python train.py"',
                     "tp wait learn", "tp pull outputs/metrics.json"):
             with self.subTest(cmd=cmd):

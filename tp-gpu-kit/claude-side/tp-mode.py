@@ -23,7 +23,7 @@ RULES = {
            "首次先 tp info，徵得使用者同意才 tp sync。連線失敗就停止並報告，禁止改在本機執行。",
     "auto": "依使用者及專案要求選擇。一般編輯、小測試留在本機，GPU 或長時間運算用 tp。首次同步仍須徵得使用者同意。",
 }
-REMOTE = frozenset("up down info sync run bg log wait ps kill pull push prune sh".split())
+REMOTE = frozenset("up down info data sync run bg log wait ps kill pull push prune sh".split())
 READ = frozenset("pwd ls cat head tail wc rg grep stat file du df which".split())
 GIT = frozenset("status log show diff ls-files rev-parse branch add commit restore switch checkout "
                 "stash pull fetch push merge rebase tag remote blame mv rm".split())
@@ -218,7 +218,10 @@ def hook(event):
         respond(name, BAD, deny=name == "PreToolUse")
         return
     if name == "SessionStart":
-        respond(name, f"tp mode = {mode}。{RULES[mode]} {MANUAL}")
+        data_rule = "" if mode == "local" else (
+            " 先用 tp data <名稱> 核對資料集。同版直接用，企業資料優先用 GPU 端備份，公開資料優先請 GPU 端下載。"
+            "待傳合計達 1 GB 時停止，詢問是否請 GPU 管理員匯入。未同意就等待，禁止拆分或改道傳送。")
+        respond(name, f"tp mode = {mode}。{RULES[mode]} {MANUAL}{data_rule}")
     else:
         reason = bash_reason(mode, event.get("tool_input", {}).get("command"))
         if reason:
