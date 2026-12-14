@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise the actual tp dispatcher in temporary directories, without a network."""
+"""Exercise the actual tp dispatcher in temporary directories, without a network.
+
+Uploads have no size limit: one rsync per transfer, a dry run only for --check."""
 import json
 import os
 from pathlib import Path
 import pty
+import select
 import shutil
 import subprocess as sp
 import tempfile
@@ -21,7 +24,7 @@ assert sys.argv[1] == "tp-gpu"
 cmd = " ".join(sys.argv[2:])
 with open(os.environ["SSH_TRACE"], "a") as log:
     print(json.dumps(cmd), file=log)
-if cmd.startswith(("o=", "mkdir -p ", "if [ -r ")):
+if cmd.startswith(("o=", "mkdir -p ", "if [ -r ", "if [ -L ")):
     cmd = cmd.replace("'/data/", "'" + os.environ["SHARED"] + "/")
     sys.exit(subprocess.call(["/bin/sh", "-c", cmd]))
 if cmd.startswith("rsync --server "):
@@ -69,7 +72,9 @@ class Uploads(unittest.TestCase):
         for path, body in [(self.base/"fake-ssh", SSH), (self.shim/"rsync", RSYNC)]:
             path.write_text(body)
             path.chmod(0o700)
-        self.env = dict(os.environ, HOME=str(self.project.parent), TP_HOST="tp-gpu",
+        # Claude Code sets CLAUDECODE for the commands it runs. Uploads behave the same with or without it.
+        clean = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        self.env = dict(clean, HOME=str(self.project.parent), TP_HOST="tp-gpu",
                         TP_BASE=str(self.dest.parent), TP_SSH=str(self.base/"fake-ssh"),
                         PATH=str(self.shim)+":"+os.environ["PATH"], TP_PROJECT="trial",
                         SHARED=str(self.shared), TRANSFER_TRACE=str(self.transfer),
@@ -95,113 +100,167 @@ class Uploads(unittest.TestCase):
             msg = result.stdout + result.stderr
         else:
             master, slave = pty.openpty()
+            out = b""
             try:
                 os.write(master, (reply+"\n").encode())
-                result = sp.run(cmd, cwd=self.project, env=env, stdin=slave, stderr=slave,
-                                stdout=slave, timeout=10)
-                msg = os.read(master, 8192).decode()
+                proc = sp.Popen(cmd, cwd=self.project, env=env, stdin=slave, stderr=slave, stdout=slave)
+                os.close(slave)
+                slave = None
+                while True:            # drain the terminal so that a long message cannot block tp
+                    ready, _, _ = select.select([master], [], [], 10)
+                    if not ready:
+                        proc.kill()
+                        self.fail("tp did not finish: " + out.decode(errors="replace"))
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:    # EIO: every copy of the terminal is closed
+                        break
+                    if not chunk:
+                        break
+                    out += chunk
+                result = proc
+                proc.wait(timeout=10)
+                msg = out.decode()
             finally:
                 os.close(master)
-                os.close(slave)
+                if slave is not None:
+                    os.close(slave)
         self.assertEqual(result.returncode, code, msg)
         return msg
 
-    def test_small_increment_of_large_project(self):
-        # The total file size in the trial report is >9 GB, the delta alone matters.
+    def sent(self):
+        """The real (not dry-run) transfers."""
+        return [a for a in self.calls() if "--dry-run" not in a and "-n" not in a]
+
+    def test_one_transfer_without_a_limit(self):
+        # No dry run, no question and no size check before a transfer, whatever the size or who runs it.
         (self.project/".tpignore").write_text("*.npy\n")
-        for size in (0, 1, LIMIT-1):
-            self.cli("sync", size=size)
-            trial, actual = self.calls()
-            self.assertIn("--dry-run", trial)
-            self.assertEqual([v for v in trial if v not in ("--dry-run","--stats","--no-h")], actual)
-            self.assertIn("--exclude=/data", actual)
-            self.assertIn("--exclude-from="+str(self.project/".tpignore"), actual)
+        cases = ((["sync"], 0), (["run", "echo DONE"], 98), (["bg", "job", "echo DONE"], 98),
+                 (["push", "data/ecg-v2"], 0), (["prune", "--yes"], 0))
+        for size in (0, LIMIT, 100*LIMIT):
+            for args, code in cases:
+                for who in ({}, {"CLAUDECODE": "1"}):
+                    with self.subTest(size=size, args=args, who=who):
+                        # The fake container runs no commands (98): the transfer came first.
+                        msg = self.cli(*args, size=size, code=code, **who)
+                        calls = self.calls()
+                        self.assertFalse([a for a in calls if "--dry-run" in a or "--stats" in a])
+                        self.assertEqual(len(calls), 2 if args[0] == "prune" else 1)
+                        sent = self.sent()
+                        self.assertEqual(len(sent), 1)
+                        self.assertNotIn("--info=progress2", sent[0])    # not a terminal
+                        self.assertIn(f"tp-gpu:{self.dest}", sent[0][-1])
+                        if args[0] != "push":
+                            self.assertIn("--exclude=/data", sent[0])
+                            self.assertIn("--exclude-from="+str(self.project/".tpignore"), sent[0])
+                        for word in ("選項", "1 GB", "未上傳", "管理員"):
+                            self.assertNotIn(word, msg)
+                        if code == 98:
+                            self.assertIn("echo DONE", self.ssh.read_text())
 
-    def test_block_at_and_above_limit_all_paths(self):
-        for size in (LIMIT, LIMIT+1, 100*LIMIT):
-            for args in (["sync"], ["run","echo NEVER"], ["bg","test","echo NEVER"],
-                         ["push","data/ecg-v2"], ["prune","--yes"]):
-                with self.subTest(amount=size, args=args):
-                    msg = self.cli(*args, size=size, code=2)
-                    self.assertIn(str(size), msg)
-                    self.assertIn("是否請 GPU", msg)
-                    self.assertIn("未同意", msg)
-                    self.assertTrue(all("--dry-run" in a or "-n" in a for a in self.calls()))
-                    self.assertEqual(len(self.ssh.read_text().splitlines()), 1)
-                    self.assertNotIn("NEVER", self.ssh.read_text())
+    def test_check_only_compares(self):
+        for args in (["sync", "--check"], ["push", "--check", "data/ecg-v2"]):
+            for size, shown in ((0, "0 B"), (LIMIT-1, "1024.0 MB"), (100*LIMIT, "100.0 GB")):
+                with self.subTest(args=args, size=size):
+                    msg = self.cli(*args, size=size)
+                    self.assertIn(f"本次待傳 {size} bytes（{shown}），僅比對，未上傳。", msg)
+                    calls = self.calls()
+                    self.assertEqual(len(calls), 1)
+                    self.assertIn("--dry-run", calls[0])
+                    self.assertEqual(self.sent(), [])
+                    self.assertNotIn("mkdir", self.ssh.read_text())
 
-    def test_first_sync_and_moved_have_no_early_claim(self):
+    def test_first_sync_and_moved(self):
         shutil.rmtree(self.dest)
-        self.cli("sync", size=LIMIT, code=2)
-        self.assertFalse(self.dest.exists())
         self.cli("sync","--check")
-        self.assertFalse(self.dest.exists())
+        self.assertFalse(self.dest.exists())        # --check never claims the container directory
         self.cli("sync")
         self.assertEqual(self.origin.read_text().strip(), str(self.project))
+        self.assertEqual(len(self.sent()), 1)
         self.origin.write_text("/another/project\n")
-        self.cli("sync", code=2)
+        self.assertIn("另一個資料夾", self.cli("sync", code=2))
         self.assertEqual(self.calls(), [])
-        self.cli("sync","--moved", size=LIMIT, code=2)
-        self.assertEqual(self.origin.read_text(), "/another/project\n")
         for args in (["--check","--moved"], ["--moved","--check"]):
             self.assertIn("僅比對", self.cli("sync", *args))
             self.assertEqual(self.origin.read_text(), "/another/project\n")
         self.cli("sync","--moved","extra", code=2)
         self.assertEqual(self.calls(), [])
-
-    def test_user_choices_never_upload(self):
-        for reply, line in (("y","沒有傳送通知"),("n","另行安排"),("","另行安排")):
-            msg = self.cli("push","data", size=LIMIT+1, code=2, reply=reply)
-            self.assertIn(line, msg)
-            self.assertEqual(len(self.calls()), 1)
-            self.assertIn("--dry-run", self.calls()[0])
-
-    def test_bad_stats_or_failed_preflight_cannot_proceed(self):
-        for raw in ("", "Total transferred file size: -1 bytes", "Total transferred file size: 1 GB",
-                    "Total transferred file size: 0 bytes\nTotal transferred file size: 3 bytes"):
-            self.cli("sync", STATS=raw, code=2)
-            self.assertEqual(len(self.calls()), 1)
-        for status in ("23","24","255"):
-            self.cli("run","echo NEVER",TEST_STATUS=status,code=255 if status=="255" else 2)
-            self.assertEqual(len(self.calls()), 1)
+        self.cli("sync","--moved")
+        self.assertEqual(self.origin.read_text().strip(), str(self.project))
+        self.assertEqual(len(self.sent()), 1)
+        shutil.rmtree(self.dest)
+        for args in (["run","echo NEVER"], ["push","data"]):     # never synced: refused before any transfer
+            self.assertIn("tp sync", self.cli(*args, code=2))
+            self.assertEqual(self.calls(), [])
             self.assertNotIn("NEVER", self.ssh.read_text())
 
-    def test_preflight_and_copy_failure_messages(self):
-        self.assertIn(".tpignore", self.cli("sync", TEST_STATUS="23", code=2))
-        msg = self.cli("push", "data/ecg-v2", TEST_STATUS="23", code=2)
+    def test_progress_only_in_a_terminal(self):
+        for args, code in ((["sync"], 0), (["push", "data/ecg-v2"], 0), (["prune", "--yes"], 0),
+                           (["run", "echo DONE"], 98), (["bg", "job", "echo DONE"], 98)):
+            for who in ({}, {"CLAUDECODE": "1"}):
+                with self.subTest(args=args, who=who):
+                    msg = self.cli(*args, reply="", code=code, **who)
+                    sent = self.sent()
+                    self.assertEqual(len(sent), 1)
+                    # run and bg sync before every command, mostly with nothing to send: no progress line.
+                    self.assertEqual("--info=progress2" in sent[0], args[0] in ("sync", "push", "prune"))
+                    self.assertNotIn("選項", msg)
+
+    def test_bad_stats_or_failed_check(self):
+        for raw in ("", "Total transferred file size: -1 bytes", "Total transferred file size: 1 GB",
+                    "Total transferred file size: 0 bytes\nTotal transferred file size: 3 bytes"):
+            self.assertIn("無法讀取", self.cli("sync", "--check", STATS=raw, code=2))
+            self.assertEqual(len(self.calls()), 1)
+        self.assertIn(".tpignore", self.cli("sync", "--check", TEST_STATUS="23", code=2))
+        msg = self.cli("push", "--check", "data/ecg-v2", TEST_STATUS="23", code=2)
         self.assertIn("讀不到", msg)
         self.assertNotIn(".tpignore", msg)    # tp push does not read .tpignore
-        self.assertIn("重試", self.cli("sync", TEST_STATUS="24", code=2))
-        for args in (["sync"], ["push", "data/ecg-v2"]):
-            self.assertIn("tp up", self.cli(*args, TEST_STATUS="255", code=255))
-            self.assertNotIn("mkdir", self.ssh.read_text())
-            # A connection lost during the copy itself keeps the documented 255.
-            self.assertIn("tp up", self.cli(*args, COPY_STATUS="255", code=255))
+        self.assertIn("重試", self.cli("sync", "--check", TEST_STATUS="24", code=2))
+        self.assertIn("tp up", self.cli("push", "--check", "data/ecg-v2", TEST_STATUS="255", code=255))
+        self.assertEqual(self.sent(), [])
 
-    def test_push_preview_link_and_exclusions(self):
+    def test_copy_failure_messages(self):
+        self.assertIn(".tpignore", self.cli("sync", COPY_STATUS="23", code=2))
+        msg = self.cli("push", "data/ecg-v2", COPY_STATUS="23", code=2)
+        self.assertIn("讀不到", msg)
+        self.assertNotIn(".tpignore", msg)    # tp push does not read .tpignore
+        self.assertIn("略過", self.cli("sync", COPY_STATUS="24"))
+        self.assertIn("rsync 結束碼 30", self.cli("sync", COPY_STATUS="30", code=2))
+        for args in (["sync"], ["push", "data/ecg-v2"]):
+            # A connection lost during the copy keeps the documented 255.
+            self.assertIn("tp up", self.cli(*args, COPY_STATUS="255", code=255))
+        # A failed sync never starts the command.
+        for status, code in (("23", 2), ("255", 255)):
+            self.cli("run", "echo NEVER", COPY_STATUS=status, code=code)
+            self.assertNotIn("NEVER", self.ssh.read_text())
+
+    def test_push_check_link_and_exclusions(self):
         dest = self.data/"target"
         dest.symlink_to(self.base/"input")
         (self.base/"input").write_text("data")
         msg = self.cli("push","--check","data/ecg-v2/target",size=4)
         self.assertIn("4 bytes", msg)
         self.assertEqual(len(self.calls()), 1)
-        preview = self.calls()[0]
-        self.assertIn("--copy-links", preview)
-        self.assertIn("--exclude=.env", preview)
-        # --mkpath needs rsync 3.2.3+. The parent is created after the check instead.
-        self.assertNotIn("--mkpath", preview)
+        check = self.calls()[0]
+        self.assertIn("--copy-links", check)
+        self.assertIn("--exclude=.env", check)
+        # --mkpath needs rsync 3.2.3+. The parent is created before the upload instead.
+        self.assertNotIn("--mkpath", check)
         self.assertNotIn("mkdir", self.ssh.read_text())
         self.assertFalse((self.dest/"data").exists())
-        self.cli("push","data/ecg-v2/target",size=4)
-        self.assertEqual(self.calls()[0], preview)
-        self.assertNotIn("--dry-run", self.calls()[1])
+        self.cli("push","data/ecg-v2/target")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0], [v for v in check if v not in ("--dry-run", "--stats", "--no-h")])
         self.assertTrue((self.dest/"data/ecg-v2").is_dir())
         self.assertEqual(sum("mkdir -p" in json.loads(row) for row in self.ssh.read_text().splitlines()), 1)
 
     def test_info_does_not_send_manifest_or_claim(self):
         shutil.rmtree(self.dest)
-        msg=self.cli("info")
-        self.assertIn("tp sync --check", msg)
+        msg = self.cli("info")
+        self.assertIn("1.0 GB", msg)          # the fake listing has one 1 GiB file: shown, nothing more
+        self.assertIn("example.dat", msg)
+        for word in ("停止", "選項", "上限"):
+            self.assertNotIn(word, msg)
         self.assertEqual(len(self.calls()), 1)
         self.assertNotIn("tp-gpu:", self.calls()[0][-1])
         self.assertFalse(self.dest.exists())
@@ -227,32 +286,112 @@ class Uploads(unittest.TestCase):
             self.cli(*args,code=2)
             self.assertEqual(self.calls(), [])
         self.cli("mode","local",reply="")  # typed in a terminal
-        for args in (["data","ecg"],["push","--check","data"],["sync","--check"]):
+        for args in (["data","ecg"],["push","--check","data"],["sync","--check"],["pull"],
+                     ["import-script","x","https://example.org/x.zip","-"]):
             self.cli(*args,code=2)
             self.assertFalse(self.ssh.exists())
             self.assertEqual(self.calls(), [])
+        self.assertFalse((self.project/"tp-import-x.sh").exists())
+
+    def test_pull_has_no_size_limit(self):
+        out = self.dest/"outputs"
+        out.mkdir()
+        with (out/"weights.bin").open("wb") as fd:
+            fd.truncate(3 * LIMIT)              # sparse: large, but takes no space
+        for args in (["pull"], ["pull", "--big"], ["pull", "outputs/weights.bin"], ["pull", "--big", "outputs"]):
+            with self.subTest(args=args):
+                self.assertIn("已拉回", self.cli(*args))
+                sent = self.sent()
+                self.assertEqual(len(sent), 1)
+                for flag in ("--safe-links", "--exclude=CLAUDE.md", "--exclude=CLAUDE.local.md", "--exclude=.claude"):
+                    self.assertIn(flag, sent[0])
+        self.cli("pull", "--big", "outputs", "extra", code=2)
+        self.cli("pull", "src", code=2)          # synced paths are never pulled back
+        # Unknown free space on this server: refused, nothing pulled.
+        df = self.shim/"df"
+        for body in ("exit 1", "echo 'Filesystem 1024-blocks Used Available'", "printf 'Filesystem 1024-blocks Used Available\\nfs 10 5 n/a\\n'"):
+            with self.subTest(df=body):
+                df.write_text("#!/bin/sh\n" + body + "\n")
+                df.chmod(0o700)
+                self.assertIn("讀不到", self.cli("pull", code=2))
+                self.assertEqual(self.sent(), [])
+        df.unlink()
+        # Still refused when this server's disk would be left with less than 1 GB.
+        try:
+            for i in range(4):
+                with (out/f"huge{i}").open("wb") as fd:
+                    fd.truncate(4 * 1024**4)
+        except OSError:
+            self.skipTest("this file system cannot hold sparse 4 TiB files")
+        msg = self.cli("pull", code=2)
+        self.assertIn("空間不夠", msg)
+        self.assertEqual(self.sent(), [])
+
+    def test_import_script_is_offline_and_checks_input(self):
+        sha = "AB" * 32
+        msg = self.cli("import-script", "--extract", "ecg-v3", "https://example.org/pub/ecg-v3.tar.gz", sha,
+                       "https://example.org/pub/README.txt", "-")
+        self.assertFalse(self.ssh.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertIn("/data/ecg-v3", msg)
+        self.assertIn("沒有官方 SHA-256", msg)
+        script = (self.project/"tp-import-ecg-v3.sh").read_text()
+        self.assertIn("NAME='ecg-v3'", script)
+        self.assertIn("EXTRACT=1", script)
+        self.assertIn(f"\n{sha.lower()} ecg-v3.tar.gz https://example.org/pub/ecg-v3.tar.gz\n", script)
+        self.assertIn("\n- README.txt https://example.org/pub/README.txt\n", script)
+        self.assertIn("VM=tpadmin@172.31.251.2", script)
+        self.assertIn("INCOMING=$DEST/.tp-incoming", script)       # staged, then renamed in one step
+        self.assertIn("sudo mv -T '$INCOMING/$NAME' '$DEST/$NAME'", script)
+        for shell in ("/bin/sh", "bash"):
+            if shutil.which(shell):
+                self.assertEqual(sp.run([shell, "-n", str(self.project/"tp-import-ecg-v3.sh")]).returncode, 0)
+        # Never overwritten.
+        self.assertIn("已經有", self.cli("import-script", "ecg-v3", "https://example.org/a.zip", "-", code=2))
+        self.assertIn("ecg-v3.tar.gz", (self.project/"tp-import-ecg-v3.sh").read_text())
+        url = "https://example.org/a.zip"
+        for args in (["x"], ["x", url], ["x", url, "-", url], ["--extract", "x", url],
+                     [".x", url, "-"], ["-x", url, "-"], ["a/b", url, "-"], ["x y", url, "-"],
+                     ["x", "http://example.org/a.zip", "-"], ["x", "ftp://example.org/a.zip", "-"],
+                     ["x", "https://example.org/", "-"], ["x", "https://example.org", "-"],
+                     ["x", "https://example.org/a b.zip", "-"], ["x", "https://example.org/a'.zip", "-"],
+                     ["x", "https://example.org/$(id).zip", "-"], ["x", "https://example.org/a.zip\n", "-"],
+                     ["x", "https://user:secret@example.org/a.zip", "-"],
+                     ["x", "https://example.org/a.zip?X-Amz-Signature=abc", "-"],
+                     ["x", "https://example.org/a.zip?token=abc", "-"],
+                     ["x", "https://example.org/.hidden", "-"], ["x", "https://example.org/-rf", "-"],
+                     ["x", url, "abc"], ["x", url, "g" * 64], ["x", url, "a" * 63],
+                     ["x", url, "-", "https://mirror.example.org/a.zip", "-"]):
+            with self.subTest(args=args):
+                self.cli("import-script", *args, code=2)
+                self.assertFalse((self.project/"tp-import-x.sh").exists())
+        # The query and fragment are not part of the file name.
+        self.cli("import-script", "y", "https://example.org/get/b.tar?version=2#top", "-")
+        self.assertIn("\n- b.tar https://example.org/get/b.tar?version=2#top\n",
+                      (self.project/"tp-import-y.sh").read_text())
 
     @unittest.skipUnless(shutil.which("rsync"), "requires real rsync")
-    def test_real_rsync_delta_and_aggregate(self):
+    def test_real_rsync_delta_and_check(self):
         # A local remote-shell adapter invokes the actual rsync sender and receiver.
         self.env["PATH"] = os.environ["PATH"]
         a, b = self.project/"a", self.project/"b"
         for path in (a, b):
             with path.open("wb") as fd:
                 fd.truncate(LIMIT//2)
-        self.assertIn(str(LIMIT), self.cli("sync",code=2))
+        self.assertIn(f"本次待傳 {LIMIT} bytes", self.cli("sync","--check"))
         self.assertFalse((self.dest/"a").exists())
         for path in (a,b):
-            os.link(path, self.dest/path.name)
+            os.link(path, self.dest/path.name)      # already there: only the delta counts
         (self.project/"readme").write_text("init")
-        self.assertIn("4 bytes",self.cli("sync","--check"))
+        self.assertIn("本次待傳 4 bytes", self.cli("sync","--check"))
+        self.assertFalse((self.dest/"readme").exists())
         self.cli("sync")
         self.assertEqual((self.dest/"readme").read_text(), "init")
+        self.assertIn("本次待傳 0 bytes", self.cli("sync","--check"))
         self.cli("push","--check","data/ecg-v2")
         self.assertFalse((self.dest/"data").exists())
         self.cli("push","data/ecg-v2")
         self.assertEqual((self.dest/"data/ecg-v2/record").read_text(),"dummy")
-
 
     @unittest.skipUnless(shutil.which("rsync"), "requires real rsync")
     def test_real_first_sync_changed_data_and_prune(self):
@@ -265,17 +404,21 @@ class Uploads(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(self.origin.read_text().strip(), str(self.project))
         self.assertEqual((self.dest/item.name).read_text(), "test")
-        with item.open("wb") as fd:
-            fd.truncate(LIMIT+1)
+        item.write_text("changed")
         extra = self.dest/"stale.txt"
-        extra.write_text("must remain")
-        for args in (["sync"], ["run","echo NEVER"], ["bg","test","echo NEVER"], ["prune","--yes"]):
-            self.assertIn(str(LIMIT+1), self.cli(*args,code=2))
-            self.assertTrue(extra.exists())
-            self.assertEqual((self.dest/item.name).read_text(), "test")
-        (self.project/".tpignore").write_text("input.txt\n")
+        extra.write_text("left behind")
         self.cli("sync")
-        self.assertEqual((self.dest/item.name).read_text(), "test")
+        self.assertEqual((self.dest/item.name).read_text(), "changed")
+        self.assertTrue(extra.exists())              # sync never deletes
+        self.assertIn("stale.txt", self.cli("prune"))
+        self.assertTrue(extra.exists())
+        self.cli("prune","--yes")
+        self.assertFalse(extra.exists())
+        self.assertTrue((self.dest/".tp/origin").exists())    # tp's own record survives --delete
+        (self.project/".tpignore").write_text("input.txt\n")
+        item.write_text("ignored")
+        self.cli("sync")
+        self.assertEqual((self.dest/item.name).read_text(), "changed")
 
     @unittest.skipUnless(shutil.which("rsync"), "requires real rsync")
     def test_real_push_creates_missing_parents_after_check(self):
@@ -298,19 +441,19 @@ class Uploads(unittest.TestCase):
     def test_real_push_external_link_and_exclusions(self):
         self.env["PATH"] = os.environ["PATH"]
         outside = self.base/"external"
-        with outside.open("wb") as fd:
-            fd.truncate(LIMIT)
+        outside.write_text("OUTSIDE")
         (self.data/"record").unlink()
         (self.data/".env").symlink_to(outside)
         (self.data/"linked").symlink_to(outside)
-        for args in (["push","data"],["push","data/ecg-v2/linked"]):
-            self.assertIn(str(LIMIT),self.cli(*args,code=2))
-            self.assertFalse((self.dest/"data").exists())
-        (self.data/"linked").unlink()
-        (self.data/"record").write_text("small")
+        # A link that points outside the project is sent as the file it points to; .env never is.
+        self.assertIn("本次待傳 7 bytes", self.cli("push","--check","data"))
+        self.assertFalse((self.dest/"data").exists())
         self.cli("push","data")
-        self.assertFalse((self.dest/"data/ecg-v2/.env").exists())
-        self.assertEqual((self.dest/"data/ecg-v2/record").read_text(),"small")
+        self.assertFalse((self.dest/"data/ecg-v2/linked").is_symlink())
+        self.assertEqual((self.dest/"data/ecg-v2/linked").read_text(),"OUTSIDE")
+        self.assertFalse(os.path.lexists(self.dest/"data/ecg-v2/.env"))
+        self.cli("push","data/ecg-v2/linked")
+        self.assertEqual((self.dest/"data/ecg-v2/linked").read_text(),"OUTSIDE")
 
 
 if __name__ == "__main__":

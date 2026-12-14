@@ -28,7 +28,7 @@ RULES = {
            "首次先 tp info，徵得使用者同意才 tp sync。連線失敗就停止並報告，禁止改在本機執行。",
     "auto": "依使用者及專案要求選擇。一般編輯、小測試留在本機，GPU 或長時間運算用 tp。首次同步仍須徵得使用者同意。",
 }
-REMOTE = frozenset("up down info data sync run bg log wait ps kill pull push prune sh".split())
+REMOTE = frozenset("up down info data import-script sync run bg log wait ps kill pull push prune sh".split())
 READ = frozenset("pwd ls cat head tail wc rg grep stat file du df which".split())
 GIT = frozenset("status log show diff ls-files rev-parse branch add commit restore switch checkout "
                 "stash pull fetch push merge rebase tag remote blame mv rm".split())
@@ -41,8 +41,23 @@ MANUAL = "請由使用者在專案終端執行 tp mode，Claude 不得自行變�
 MODE_CHANGE = re.compile(r"(?<![\w.-])tp(?:-mode\.py)?[\"']?\s+[\"']?mode[\"']?\s+[\"']?(?:local|gpu|auto)(?![\w.-])")
 STORE = re.compile(r"\.config/tp(?![\w.-])|\.local/bin/tp-mode\.py")
 GUARDED = "這是 tp 的專案模式設定或 tp 程式本身，Claude 不得修改、刪除或直接執行（可用 cat、ls 讀取）。" + MANUAL
-TERMINAL = ("tp: 變更模式要由使用者本人在終端執行 tp mode。目前的標準輸入不是終端"
-            "（例如由 Claude Code 執行），未修改。")
+TERMINAL = ("tp: 變更模式要由使用者本人在終端執行 tp mode。目前不是使用者的終端"
+            "（標準輸入不是終端，或是由 Claude Code 執行），未修改。")
+# 變更模式（tp mode）只接受使用者自己的終端，tp 的其他指令都不需要終端。下面是常見的「假終端」：
+# 讓指令以為接在終端上（script、tmux、expect、python 的 pty 等），或經 ssh -t 另開終端。只是防誤用，不是沙箱。
+TTY_DRIVERS = frozenset("script unbuffer expect empty socat tmux screen byobu dtach abduco zellij faketty".split())
+# 這些之後的字仍可能是要執行的程式，例如 sudo -u me script …、timeout 60 expect …、env A=1 tmux …
+PREFIXES = frozenset("sudo doas env nohup exec command builtin time nice ionice setsid stdbuf timeout taskset chrt "
+                     "xargs then do else if elif while until ! {".split())
+OPERATORS = ";&|()<>\n"
+ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+PTY_CODE = re.compile(r"(?i)\bpty\s*\.\s*(?:spawn|fork|openpty)|\b(?:openpty|forkpty|pexpect|ptyprocess|node-pty)\b|io::pty")
+TP_WORD = re.compile(r"(?<![\w.-])tp(?![\w.-])")
+SSH_TTY = re.compile(r"-[A-Za-np-z]*t[A-Za-z]*")              # ssh -t、-tt、-At（-o… 另外看 RequestTTY）
+SSH_REQUEST_TTY = re.compile(r"(?i)requesttty\W*(?:yes|force|auto)")
+FAKE_TTY = ("變更模式（tp mode）只能由使用者本人在自己的終端執行，tp 的其他指令直接執行即可，不需要終端。"
+            "Claude 不得用 script、tmux、screen、expect、pty、ssh -t 等方式模擬終端或代為輸入。"
+            "（只是要讀取或搜尋時，請改用 Grep 工具或單一的唯讀指令。）")
 REPAIR = "請修正內容，或把檔案改名保存後用 tp mode 重新設定。"
 FOR_USER = "修正前 tp 不會連線，Claude 也只能執行唯讀指令和 Git（不會改用 auto）。"
 FOR_CLAUDE = "修正前一律從嚴：只能執行唯讀指令和 Git（不會改用 auto）。請告知使用者在終端處理，Claude 不得自行修改。"
@@ -198,8 +213,8 @@ def cli(root, key, source, args, current):
     if args == ["show"]:
         describe(root, key, source, current)
         return
-    # Claude Code runs commands without a terminal. Only the user switches modes.
-    if not sys.stdin.isatty():
+    # Claude Code runs commands without a terminal and sets CLAUDECODE. Only the user switches modes.
+    if not sys.stdin.isatty() or os.environ.get("CLAUDECODE"):
         if not args:
             describe(root, key, source, current)
         reject(TERMINAL)
@@ -274,6 +289,43 @@ def git_ok(args):
                    for a in args[1:])
 
 
+def fakes_terminal(command, depth=0):
+    """True when a Bash command seems to run tp under a pseudo-terminal (best effort), for example
+    script -qc 'tp sync' /dev/null, tmux new -d 'tp push data', expect, python -c 'pty.spawn(...)' or ssh -tt."""
+    if depth == 0:
+        if not TP_WORD.search(command):
+            return False
+        if PTY_CODE.search(command):
+            return True
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=OPERATORS)
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()            # unbalanced quotes: look at the plain words
+    start, sticky, ssh = True, False, False
+    for tok in tokens:
+        if tok and not tok.strip(OPERATORS):
+            start, sticky, ssh = True, False, False
+            continue
+        if ssh and (SSH_TTY.fullmatch(tok) or SSH_REQUEST_TTY.search(tok)):
+            return True
+        # Quoted commands, e.g. bash -c '...', ssh host '...', tmux new '...'
+        if (depth < 3 and tok != command and any(c in tok for c in " \t" + OPERATORS)
+                and fakes_terminal(tok, depth + 1)):
+            return True
+        if not start or ASSIGN.fullmatch(tok) or tok.startswith("-"):
+            continue
+        name = os.path.basename(tok)
+        if name in TTY_DRIVERS:
+            return True
+        ssh = ssh or name == "ssh"
+        sticky = sticky or name in PREFIXES
+        start = sticky
+    return False
+
+
 def bash_reason(mode, command):
     """A guard against mistakes, not a shell sandbox. Never auto-approve a tool."""
     if not isinstance(command, str) or not command.strip():
@@ -291,6 +343,11 @@ def bash_reason(mode, command):
         return MANUAL + "（只是要搜尋這段文字時，請改用 Grep 工具。）"
     reader = (not problem and bool(tokens) and tokens[0] in READ
               and not any(t.startswith("--pre") for t in tokens[1:]))
+    # A single tp, read-only or Git command starts no other local program.
+    simple = not problem and bool(tokens) and (
+        reader or tokens[0] in TP_NAMES or (tokens[0] == "git" and git_ok(tokens[1:])))
+    if not simple and fakes_terminal(command):
+        return FAKE_TTY
     if STORE.search(command) and not reader:
         return GUARDED
     if mode == "local" and tp and tokens[1:] not in (["mode", "show"], ["help"], ["--help"], ["-h"]):
@@ -363,8 +420,10 @@ def hook(event):
     if name == "SessionStart":
         inherited = "（沿用上層資料夾的設定）" if source is not None and source != root else ""
         extra = "" if mode == "local" else (
-            " 先用 tp data <名稱> 核對資料集。同版直接用，企業資料優先用 GPU 端備份，公開資料優先請 GPU 端下載。"
-            "待傳合計達 1 GB 時停止，詢問是否請 GPU 管理員匯入。未同意就等待，禁止拆分或改道傳送。")
+            " 資料集放在 GPU 端，結果按需用 tp pull 拉回（只拉需要的檔案）。"
+            "先用 tp data <名稱> 核對資料集，同版直接用；企業資料優先用 GPU 端備份；公開資料集可用 tp import-script "
+            "產生下載匯入腳本，交給 GPU 管理員。用 tp push 上傳資料前先問使用者。上傳沒有大小上限，"
+            "可能要傳好幾分鐘的 tp push、tp sync 用 Bash 工具的背景執行（run_in_background）。")
         if mode == "gpu":
             extra = " " + QUOTING + extra
         respond(name, f"tp mode = {mode}{inherited}。{RULES[mode]} {MANUAL}{extra}")

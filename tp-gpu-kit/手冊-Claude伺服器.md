@@ -1,4 +1,4 @@
-# Claude 伺服器 · R2.2.2 管理手冊
+# Claude 伺服器 · R2.2.3 管理手冊
 
 ## 安裝前
 
@@ -6,17 +6,19 @@
 
 請網路管理員獨立確認本機到跳板的來源位址。若地址、主機身分或權限有疑問，先停止開通。在獨立管理端核對舊資料，包含帳戶、SSH 設定、歷史日誌、專案、同步資料與備份。不要刪除進度檔略過檢查。
 
-## 從 R2.1.2、R2.2 或 R2.2.1 更新
+## 從 R2.1.2、R2.2、R2.2.1 或 R2.2.2 更新
 
 1. 已開通的環境只更新 Claude 角色。先保全既有設定與金鑰。核對新版 `tp-claude.zip` 摘要，展開到新的受控目錄。跳板、Switch、構建機和 GPU 端沿用已部署的版本，不必重建容器。
-2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.2/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方列出的四個檔案。
-3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並把 tp 的 Hooks（`SessionStart` 一組，`PreToolUse` 的 Bash 和編輯工具各一組）合併到 `~/.claude/settings.json`，從舊版升級時只補上缺少的一組。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。`settings.json` 是符號連結時不改寫，安裝程式會印出要手動合併的內容；`~/.claude/CLAUDE.md` 是符號連結時會停下，並說明怎麼換成一般檔案。
-4. 先用一個無敏感資料的測試專案。在終端用 `tp mode local` 後確認 `tp ps` 被拒絕。改為 `tp mode gpu`，核對 `tp mode show` 並重新開啟 Claude Code，在 `/hooks` 確認 `SessionStart` 和 `PreToolUse`（Bash、編輯工具）。請 Claude 執行 `tp mode auto`，應被拒絕。按 `START.md` 完成首次同步與容器測試，最後按需選 `tp mode auto`。每次切換後重開 Claude Code。
+2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.3/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方列出的四個檔案。
+3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並把 tp 的 Hooks（`SessionStart` 一組，`PreToolUse` 的 Bash 和編輯工具各一組）合併到 `~/.claude/settings.json`，從舊版升級時只補上缺少的一組（R2.2.3 沒有新增 Hooks，從 R2.2.2 升級時不改動 `settings.json`）。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。`settings.json` 是符號連結時不改寫，安裝程式會印出要手動合併的內容；`~/.claude/CLAUDE.md` 是符號連結時會停下，並說明怎麼換成一般檔案。
+4. 先用一個無敏感資料的測試專案。在終端用 `tp mode local` 後確認 `tp ps` 被拒絕。改為 `tp mode gpu`，核對 `tp mode show` 並重新開啟 Claude Code，在 `/hooks` 確認 `SessionStart` 和 `PreToolUse`（Bash、編輯工具）。請 Claude 執行 `tp mode auto`，應被拒絕（R2.2.3 起，在 Claude Code 裡執行時即使有終端也會拒絕）。按 `START.md` 完成首次同步與容器測試，最後按需選 `tp mode auto`。每次切換後重開 Claude Code。
 5. `local` 的遠端限制和「切換模式須在終端」由 `tp` 執行。`gpu` 對 Claude Code 的 Bash 指令依賴 Hooks，無法強制攔截手動終端、其他工具或外部服務。安裝、更新個人工具仍會測試連線。
 
-## 上傳檢查
+## 上傳測試
 
-先在測試專案的 `gpu` 或 `auto` 模式核對 `tp data <名稱>`、`tp sync --check` 和 `tp push --check <路徑>`。比對會傳送清單，請使用測試檔案。達 1 GB 時不再啟動新任務，確認已出現詢問訊息且沒有上傳。只在已同步的專案測試 `tp push`。詳細交接方式見 `手冊-用戶.md`。
+先在測試專案的 `gpu` 或 `auto` 模式核對 `tp data <名稱>`、`tp sync --check` 和 `tp push --check <路徑>`。比對會傳送清單，請使用測試檔案。只在已同步的專案測試 `tp push`。
+
+R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp push`，確認直接傳完、沒有詢問或選單，傳完後 `tp push --check` 顯示待傳 0 bytes。在自己的終端執行 `tp push` 時會顯示進度。`tp import-script` 只在目前目錄產生腳本，不連線。`tp pull` 也沒有大小上限，只在這台拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕。同事上傳的資料放在 VM 的磁碟上，所有容器共用，剩餘空間由 GPU 伺服器的管理員定期查看。詳細用法見 `手冊-用戶.md`，管理員執行下載匯入腳本的方式見 `手冊-GPU伺服器.md`。
 
 ## 初次部署
 

@@ -26,9 +26,9 @@ ROLES = {
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
-# R2.2.2 changes the Claude role and gpu-side.py, which the Switch, GPU and build roles share.
-# The jump archive stays byte-for-byte identical to R2.1.2.
-RELEASE = {role: ("R2.1.2" if role == "jump" else "R2.2.2") for role in ROLES}
+# R2.2.3 changes only the Claude role. The Switch, GPU and build archives stay byte-for-byte
+# identical to R2.2.2, and the jump archive to R2.1.2.
+RELEASE = {role: {"jump": "R2.1.2", "claude": "R2.2.3"}.get(role, "R2.2.2") for role in ROLES}
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -85,9 +85,13 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
 
-## 從 R2.1.2、R2.2 或 R2.2.1 升級至 R2.2.2
+## 從 R2.1.2、R2.2、R2.2.1 或 R2.2.2 升級至 R2.2.3
 
-若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令。程式會保留相容的設定、金鑰和專案模式，在 ~/.claude/settings.json 補上個人 Hooks（R2.2.2 新增編輯工具的檢查），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。
+若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令，換上新的 tp 和 CLAUDE.md 規則。程式會保留相容的設定、金鑰和專案模式，在 ~/.claude/settings.json 補上缺少的個人 Hooks（R2.2.2 新增編輯工具的檢查；R2.2.3 沒有新增，從 R2.2.2 升級時不會改動 settings.json），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。Switch、GPU、構建機和跳板不用更新。
+
+## R2.2.3 的變動
+
+資料集放在 GPU 端，這台留程式和文件，結果按需拉回。上傳（tp sync、run、bg、push、prune --yes）和 `tp pull` 都取消大小上限。新增 `tp import-script`，為公開資料集產生下載匯入腳本，交給 GPU 管理員；腳本先傳到暫存目錄，傳完才改名成容器看得到的 /data/<名稱>，同名已存在時停止。`tp mode` 由 Claude Code 執行時一律不能切換。
 
 ## 選擇專案的執行位置
 
@@ -99,7 +103,9 @@ local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code
 
 先用 `tp data ecg-v2` 查詢指定名稱。核對版本後優先直接使用現有資料。企業資料優先核對 GPU 端備份，公開資料優先請管理員在 GPU 端下載並匯入。`local` 模式禁止查詢容器。
 
-核准後用 `tp sync --check` 或 `tp push --check data/ecg-v2` 只比對大小（會傳檔案清單）。`tp push` 需要專案先同步。每次待傳的新增及改動檔案合計低於 1 GB 才可上傳。達到 1 GB（1,073,741,824 bytes）就停止，詢問是否請 GPU 管理員匯入。選「是」只顯示交接說明，沒有自動通知。未同意就停止等待。請勿拆分傳送。管理員回覆路徑後，確認可讀、版本一致，將本機副本留在 data/ 或加入 .tpignore。
+只有這台有的資料才上傳：專案根目錄的 data/ 不會自動同步，用 `tp push data/ecg-v2` 上傳，上傳前先問使用者。`tp push` 需要專案先同步。上傳沒有大小上限，不先試算，也不中途詢問；想先知道要傳多少，用 `tp sync --check` 或 `tp push --check data/ecg-v2`（會傳檔案清單，不上傳內容）。中斷了就再執行一次，傳完的檔案不重傳。容器磁碟是所有同事共用的，多人要用的資料請管理員匯入共用的 /data。管理員回覆路徑後，確認可讀、版本一致，將本機副本留在 data/ 或加入 .tpignore。
+
+公開資料集需要下載時，執行 `tp import-script mnist <官方網址> <官方 SHA-256> …`（壓縮檔要解開時在名稱前加 `--extract`，官方沒有校驗值時填 `-`），把產生的 `tp-import-mnist.sh` 交給 GPU 管理員。這個指令只在本機產生檔案，不連線、不通知任何人。管理員在 GPU 伺服器執行 `sh tp-import-mnist.sh <暫存目錄>`，下載、核對後匯入，容器裡的路徑是 `/data/mnist`。`tp pull` 拉回沒有大小上限，只在 Claude 伺服器的磁碟拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕；只拉需要的檔案。
 
 ## 最小驗收
 
@@ -222,4 +228,5 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.2 distribution). Verify SHA256SUMS via a trusted channel.")
+    print(f"Created {len(ROLES)} independent archives (R2.2.3 distribution: Claude R2.2.3, jump R2.1.2, others R2.2.2)."
+          " Verify SHA256SUMS via a trusted channel.")

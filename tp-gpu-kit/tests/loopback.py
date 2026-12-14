@@ -28,6 +28,8 @@ sys.dont_write_bytecode=True
 if os.geteuid()==0 or not __debug__:
     raise RuntimeError("Use a non-root disposable Linux test account without -O")
 user=pwd.getpwuid(os.getuid()).pw_name
+# Claude Code sets CLAUDECODE for its commands; tp then treats them as not typed by the user. This test plays the user.
+os.environ.pop('CLAUDECODE',None)
 
 
 def run(cmd,env=None,cwd=None,check=True):
@@ -123,6 +125,32 @@ def sshstation(name,ip,port,hostkey,clientpk,dest=None):
     return launch(name,['/usr/sbin/sshd','-D','-e','-f',cfg])
 
 
+def answered(cmd, answer, env, cwd):
+    """The user runs cmd in a terminal (stdin, stdout and stderr) and types answer at the prompt."""
+    master, slave = pty.openpty()
+    data = b""
+    try:
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        os.write(master, (answer + "\n").encode())
+        p = sp.Popen([str(x) for x in cmd], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
+                     start_new_session=True)
+        try:
+            end = time.monotonic() + 30
+            while p.poll() is None and time.monotonic() < end:
+                if select.select([master], [], [], 0.1)[0]:
+                    data += os.read(master, 16384)
+            while select.select([master], [], [], 0)[0]:
+                data += os.read(master, 16384)
+            return p.poll(), data.decode(errors="replace")
+        finally:
+            stop(p)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def interactive(tp, env, cwd):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 99, 0, 0))
@@ -174,10 +202,11 @@ def test(previous=None):
             '19d50b843fc7eb399542d769a41fe4b491d7b2161485fd98d1c8906d018d5c9f': 'R2.1.2',
             'd0995a3968c7fdefa8a7695c533978776d1a01a080a73d253e68cdda2943fc77': 'R2.2',
             '5047eb0e823083dc125efd3347ccb25d6c43ce53c77803d837e6064c6cc58596': 'R2.2.1',
+            'f46640fe16e0b429ef4d2331bcaf94ef2cc5234b919cce737f9b94f036ae6e6f': 'R2.2.2',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
-            raise ValueError("Expected the original R2.1.2, R2.2 or R2.2.1 tp-claude.zip")
+            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1 or R2.2.2 tp-claude.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             archive.extractall(W/'old')
         old = W/'old/tp-gpu-kit'
@@ -273,11 +302,14 @@ def test(previous=None):
         if previous:
             if version != 'R2.1.2':
                 verify('user project mode retained', 'local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
-                # Only the new file-tool group is added. Existing groups stay as they were.
+                # R2.2 and R2.2.1 only get the file-tool group (new in R2.2.2). Existing groups stay as they were.
                 expected = json.loads(json.dumps(existing))
-                expected['hooks']['PreToolUse'].append({"matcher":"Edit|Write|MultiEdit|NotebookEdit",
-                                                        "hooks":[{"type":"command","command":u.HOOK_COMMAND}]})
-                verify('only the file-tool hook added on upgrade', json.loads(settings.read_text()) == expected)
+                if version in ('R2.2', 'R2.2.1'):
+                    expected['hooks']['PreToolUse'].append({"matcher":"Edit|Write|MultiEdit|NotebookEdit",
+                                                            "hooks":[{"type":"command","command":u.HOOK_COMMAND}]})
+                    verify('only the file-tool hook added on upgrade', json.loads(settings.read_text()) == expected)
+                else:
+                    verify('settings unchanged on upgrade', json.loads(settings.read_text()) == expected)
             verify('key and access retained', key_before == Path(u.KEY).read_bytes() and state_before == u.load_state())
             cfg = json.loads(settings.read_text())
             verify('hooks and permissions retained', cfg['hooks']['SessionStart'][0] == custom and cfg['permissions'] == perms)
@@ -375,11 +407,20 @@ def test(previous=None):
         (local/"data"/"item").write_text("PUSH-OK")
         run([tp,"push","data"],env=env,cwd=local)
         verify("actual push",(remote/"data/item").read_text()=="PUSH-OK")
+        # No upload size limit: 1 GiB goes through as Claude Code would run it (no terminal, no question).
         with (local/"data"/"oversize").open("wb") as fd:
             fd.truncate(1024**3)
-        blocked=run([tp,"push","data"],env=env,cwd=local,check=False)
-        verify("real rsync refuses 1 GiB before upload over SSH", blocked.returncode == 2 and
-               '1073741824' in blocked.stderr and '是否請 GPU' in blocked.stderr and not (remote/"data/oversize").exists())
+        sent=run([tp,"push","data"],env={**env,'CLAUDECODE':'1'},cwd=local)
+        verify("1 GiB push over SSH without a limit or a question", (remote/"data/oversize").stat().st_size == 1024**3
+               and '選項' not in sent.stderr and 'xfr#' not in sent.stdout)
+        checked=run([tp,"push","--check","data"],env=env,cwd=local)
+        verify("push --check after the upload", '本次待傳 0 bytes' in checked.stdout)
+        # In the user's terminal, tp push shows rsync's overall progress.
+        (local/"data"/"later").write_text("LATER-OK")
+        code, shown = answered([tp,"push","data"], "", env, local)
+        verify("progress in a terminal", code == 0 and 'xfr#' in shown and
+               (remote/"data/later").read_text() == "LATER-OK", shown[-600:])
+        (remote/"data/oversize").unlink()
         # data/ is excluded by default. An ordinary project run still works.
         (remote/'outputs').mkdir()
         (remote/'outputs/report.txt').write_text('RESULT-OK')
@@ -423,7 +464,7 @@ def available(ip,port):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2 or R2.2.1 tp-claude.zip for an upgrade rehearsal')
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2, R2.2.1 or R2.2.2 tp-claude.zip for an upgrade rehearsal')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)

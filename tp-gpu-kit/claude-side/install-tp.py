@@ -335,11 +335,12 @@ CLAUDE_BLOCK = """\
 - 專案的 CLAUDE.md 指定了在哪裡處理（例如全部在這台、全部在 GPU 容器）時，照專案的規定，不用上面的判斷。
 
 資料集處理（需要在 GPU 容器使用資料時，local 禁止查遠端）
-- 先確認所需的名稱與版本。若已有獲准路徑就直接核對，否則用 `tp data <名稱>` 查容器內的唯讀 /data 和本專案 data。名稱相同不保證版本相同，先核對版本或摘要。若相符就直接讀容器內的路徑，不要重傳。查不到也不代表 GPU 主機沒有備份，不要自行存取宿主機。
+- 資料集放在 GPU 端，這台留程式和文件。先確認所需的名稱與版本。若已有獲准路徑就直接核對，否則用 `tp data <名稱>` 查容器內的唯讀 /data 和本專案 data。名稱相同不保證版本相同，先核對版本或摘要。若相符就直接讀容器內的路徑，不要重傳。查不到也不代表 GPU 主機沒有備份，不要自行存取宿主機。
 - 企業資料通常兩地都有備份，優先請使用者確認 GPU 端已有的那份。公開資料集無論大小都優先請 GPU 管理員在 GPU 端依官方來源下載、核對版本和校驗值，再匯入容器。不要預設先下載到 Claude 伺服器，容器本身不能上網。
-- GPU 端確實缺少且獲准同步時，先核對範圍。`tp sync --check` 或 `tp push --check <路徑>` 只比對，會傳檔案清單，請先取得同意。按整批新增或需更新的檔案大小合計，低於 1 GB 才可由此傳送。放在專案 data/ 的資料不會自動同步，使用 `tp push <路徑>` 前另問使用者。
-- 已知需要傳送的資料達 1 GB（1,073,741,824 bytes），或 tp 提示達到上限時，立即停止。向使用者列出資料集與待傳量，明確詢問「是否請 GPU 伺服器管理員將資料匯入容器？」使用者拒絕、未答或不確定就等待另行安排。不得拆批、壓縮、改走其他工具或用 --big 規避。不得擅自通知他人。
-- 同意請管理員處理時，整理名稱、版本、核准範圍、備份來源或官方下載網址、校驗值（如有）供使用者轉交。等管理員回覆可讀路徑，再核對版本與可讀性。必要時經使用者同意將本機副本加入 .tpignore，避免再同步。切勿把只准個人使用的資料放進全員共用目錄。
+- 公開資料集要請管理員下載時，用 `tp import-script <名稱> <網址> <SHA-256> [<網址> <SHA-256> …]` 產生下載匯入腳本（壓縮檔要解開時在名稱前加 `--extract`），請使用者轉交 GPU 伺服器的管理員。這個指令只在這台產生檔案，不連線、不通知任何人。網址和 SHA-256 只用官方公布的；官方沒有校驗值時填 `-` 並告訴使用者。不得自行編造網址或校驗值，也不要用含金鑰或簽章的私密連結。
+- GPU 端確實缺少、只有這台有的資料才上傳。放在專案 data/ 的資料不會自動同步，用 `tp push <路徑>` 上傳，上傳前先問使用者（說明要傳的路徑和大小）。上傳沒有大小上限。`tp push --check <路徑>`、`tp sync --check` 只比對要傳多少、不上傳，但會傳檔案清單，也要先取得同意。
+- 可能要傳好幾分鐘的 `tp push`、`tp sync` 用 Bash 工具的背景執行（run_in_background），等完成的通知，不要反覆執行 `sleep` 等它。中斷了就再執行一次：傳完的檔案不會重傳，沒傳完的那個檔案從頭再傳。
+- 請管理員處理時，整理名稱、版本、核准範圍、備份來源或官方下載網址、校驗值（如有）供使用者轉交；公開資料集附上 `tp import-script` 產生的腳本。等管理員回覆可讀路徑，再核對版本與可讀性。必要時經使用者同意將本機副本加入 .tpignore，避免再同步。切勿把只准個人使用的資料放進全員共用目錄。
 
 第一次在某個專案使用：一定要先得到使用者同意
 - 先執行 `tp info`（不會傳任何東西）：它列出會同步哪個資料夾、到容器的哪裡、多少檔案、多大、最大的檔案、檔名像機密的檔案。
@@ -354,7 +355,7 @@ CLAUDE_BLOCK = """\
 - `tp run`、`tp bg` 會先把專案同步過去（以這裡為準：容器裡的同名檔案會被覆蓋），然後在容器裡對應目前子資料夾的位置執行。程式一律改這裡的檔案，不要在容器裡改。`tp sh "<指令>"` 不同步，直接在容器執行（看檔案、查環境用）。
 - 背景任務在跑的時候執行 `tp run`、`tp bg`，改過的檔案會同步過去，正在跑的任務之後讀到的就是新的版本。
 - 不會自動同步：任何一層的 `.git .venv __pycache__ .claude`、機密檔案（`.env`、`*.pem`、`id_rsa*` 等）、專案根目錄的 `data/ outputs/ runs/ checkpoints/ wandb/ venv/`，以及 `.tpignore` 列出的路徑。資料傳送依上方資料集規則辦理。
-- 結果寫到專案的 `outputs/`，模型權重寫到 `checkpoints/`。`tp pull` 只能拉這些不會同步的路徑；只拉需要的檔案（例如 `tp pull outputs/metrics.json`），不要整批拉回模型權重。超過 1 GB 會被拒絕，使用者同意了才加 `--big`。
+- 結果寫到專案的 `outputs/`，模型權重寫到 `checkpoints/`。`tp pull` 只能拉這些不會同步的路徑，沒有大小上限；這台的磁碟拉完會剩不到 1 GB，或讀不到剩餘空間時會拒絕。只拉需要的檔案（例如 `tp pull outputs/metrics.json`、要看的圖）。小的文字結果也可以直接用 `tp sh "cat outputs/metrics.json"` 看。模型權重和原始資料留在容器裡用，使用者要求才拉回。
 - 在這裡刪掉或改名的檔案，舊檔還留在容器裡，程式可能誤用到。`tp prune` 會列出這些檔案；使用者確認後才執行 `tp prune --yes`。
 
 限制
@@ -975,7 +976,7 @@ def settings_plan(removing=False):
             if rest or not group["hooks"]:
                 result.append({**group, "hooks": rest})
         if not removing:
-            # Upgrades from R2.2 and R2.2.1 add the file-tool group here.
+            # Upgrades from R2.2 and R2.2.1 add the file-tool group here (R2.2.2 already has it; R2.2.3 adds none).
             for condition in conditions:
                 if condition not in found:
                     result.append({**condition, "hooks": [entry]})
@@ -1465,7 +1466,8 @@ def install():
     say("   在已獲准使用容器的 auto 或 gpu 專案執行 tp ps 確認 GPU 狀態。")
     say("2. 重新開啟 Claude Code，跟它說「用 GPU 容器跑」。第一次在某個專案使用時，它會先執行 tp info，")
     say("   告訴你會把哪個資料夾同步到 GPU 容器，你同意後才執行 tp sync。")
-    say("資料先用 tp data <名稱> 查詢。本次待傳達 1 GB 會停止，並詢問是否請 GPU 管理員匯入。")
+    say("資料集放在 GPU 端：先用 tp data <名稱> 查詢；只有這台有的資料用 tp push 上傳（沒有大小上限）；")
+    say("公開資料集可用 tp import-script 產生下載匯入腳本，交給 GPU 管理員。")
     say("3. Claude 第一次執行各個 tp 指令時會問你是否允許。tp sync、tp push 會把檔案傳到 GPU 容器，請看清楚再允許；")
     say("   tp run、tp bg、tp log、tp ps 等可以選「不再詢問」（只對那個專案有效）。")
     say("   要所有專案都不用問：在 Claude Code 輸入 /permissions，把 Bash(tp run:*)、Bash(tp bg:*)、Bash(tp wait:*)、")
