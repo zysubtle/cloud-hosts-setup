@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""R2.2.2 integration tests. Isolated homes, real client scripts, no external SSH."""
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import stat
+import subprocess as sp
+import tempfile
+import termios
+import unittest
+from unittest.mock import patch
+import zipfile
+
+KIT = Path(__file__).resolve().parents[1]
+ROLES = "up down info data sync run bg log wait ps kill pull push prune sh".split()
+
+
+class Modes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        sp.run(["/usr/bin/python3", "-IB", KIT/"build-roles.py", "--out", base/"zips"],
+               check=True, capture_output=True)
+        with zipfile.ZipFile(base/"zips/tp-claude.zip") as z:
+            z.extractall(base)
+        cls.src = base/"tp-gpu-kit/claude-side"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.w = Path(tmp.name)
+        self.home = self.w / "user"
+        self.root = self.w / "my projects" / "project"
+        self.sub = self.root / "src"
+        self.sub.mkdir(parents=True)
+        self.home.mkdir()
+        sp.run(["git", "init", "-q", self.root], check=True)
+        self.db = self.home/".config/tp/modes.json"
+        self.settings = self.home/".claude/settings.json"
+        self.trace = self.w/"calls"
+        shim = self.w/"no-ssh"
+        shim.write_text('#!/bin/sh\necho invoked >> "$TEST_TRACE"\nexit 255\n')
+        shim.chmod(0o700)
+        self.env = dict(os.environ, HOME=str(self.home), TP_SSH=str(shim), TEST_TRACE=str(self.trace))
+        self.tp = self.src/"tp"
+        self.runner = self.src/"tp-mode.py"
+        with patch.dict(os.environ, self.env):
+            spec = importlib.util.spec_from_file_location("installer", self.src/"install-tp.py")
+            self.u = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.u)
+
+    def cli(self, *args, cwd=None, home=None, stdin="", ok=True, tty=False, **extra):
+        env = dict(self.env, HOME=str(home or self.home), **extra)
+        cmd = ["/bin/sh", self.tp, *args]
+        if not tty:
+            r = sp.run(cmd, input=stdin, env=env, cwd=cwd or self.root,
+                       text=True, capture_output=True, timeout=7)
+        else:
+            # Only a terminal may change modes. Ctrl-D after the typed lines ends the input.
+            master, slave = pty.openpty()
+            try:
+                attrs = termios.tcgetattr(slave)
+                attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                os.write(master, (stdin + "\x04").encode())
+                r = sp.run(cmd, stdin=slave, env=env, cwd=cwd or self.root,
+                           text=True, capture_output=True, timeout=7)
+            finally:
+                os.close(master)
+                os.close(slave)
+        self.assertEqual(r.returncode == 0, ok, (args, r.stdout, r.stderr))
+        self.assertNotIn("Traceback", r.stderr)
+        return r.stdout + r.stderr
+
+    def mode(self, *args, **kw):
+        """tp mode as the user types it in a terminal."""
+        return self.cli("mode", *args, tty=True, **kw)
+
+    def event(self, cmd=None, *, cwd=None, tool="Bash", tool_input=None, via_settings=False):
+        name = "SessionStart" if cmd is None and tool_input is None else "PreToolUse"
+        payload = {"hook_event_name": name, "cwd": str(cwd or self.sub), "session_id": "test",
+                   "tool_name": tool, "tool_input": {"command": cmd} if tool_input is None else tool_input}
+        if via_settings:
+            # The group Claude Code would pick for this event and tool.
+            groups = json.loads(self.settings.read_text())["hooks"][name]
+            hook = next(g["hooks"][0] for g in groups if "tp-mode.py" in json.dumps(g)
+                        and (name == "SessionStart" or re.fullmatch(g["matcher"], tool)))
+            args = ["/bin/sh", "-c", hook["command"]]
+        else:
+            args = ["/usr/bin/python3", "-IB", self.runner, "hook"]
+        r = sp.run(args, input=json.dumps(payload), env=self.env, cwd=self.w, timeout=7,
+                   capture_output=True, text=True, check=True)
+        self.assertFalse(r.stderr)
+        if not r.stdout:
+            return {}
+        response = json.loads(r.stdout)["hookSpecificOutput"]
+        self.assertEqual(response.pop("hookEventName"), name)
+        return response
+
+    def install(self):
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()):
+            plan = self.u.settings_plan()
+            self.u.install_tp()
+            self.u.ensure_claude_md()
+            self.u.install_hooks(plan)
+        self.tp = self.home/".local/bin/tp"
+
+    def test_default_no_writes_or_network(self):
+        self.assertIn("auto", self.cli("mode", "show"))
+        self.assertIn("auto", self.event()["additionalContext"])
+        self.assertIn("tp mode", self.cli("help"))
+        self.assertFalse(list(self.home.iterdir()))
+        self.assertFalse(self.trace.exists())
+
+    def test_menu(self):
+        for key, mode in enumerate(("local", "gpu", "auto"), 1):
+            self.assertIn("目前模式：" + mode, self.mode(stdin=f"X\n{key}\n"))
+            self.assertEqual(json.loads(self.db.read_text()), {str(self.root): mode})
+        self.assertFalse(self.trace.exists())
+
+    def test_menu_cancel_invalid_and_eof(self):
+        self.mode("local")
+        original = self.db.read_bytes()
+        for value in ("0\n", "\n", "", "abc\n"):
+            self.assertIn("未修改", self.mode(stdin=value))
+        for args in (["bad"], ["gpu", "more"], ["show", "local"]):
+            self.cli("mode", *args, ok=False)
+        self.assertEqual(original, self.db.read_bytes())
+
+    def test_git_subdir_symlink_and_alias(self):
+        self.mode("local", cwd=self.sub)
+        alias = self.w/"alias"
+        alias.symlink_to(self.sub)
+        self.assertIn("local", self.cli("mode", "show", cwd=alias, TP_PROJECT="another"))
+        self.assertIn("local", self.event(cwd=alias)["additionalContext"])
+        self.assertEqual(set(p.name for p in self.root.iterdir()), {".git", "src"})
+
+    def test_tp_project_marker(self):
+        self.mode("local")
+        (self.sub/".tp-project").write_text("different-name\n")
+        inner = self.sub/"child"
+        inner.mkdir()
+        self.mode("gpu", cwd=inner)
+        self.assertIn("gpu", self.event(cwd=self.sub)["additionalContext"])
+        self.assertIn("local", self.cli("mode", "show"))
+        self.assertEqual(json.loads(self.db.read_text()), {str(self.root):"local", str(self.sub):"gpu"})
+
+    def test_users_paths_and_no_repo(self):
+        other = self.w/"other/project"
+        other.mkdir(parents=True)
+        second = self.w/"user2"
+        second.mkdir()
+        self.mode("local")
+        self.mode("gpu", cwd=other)
+        self.assertIn("gpu", self.cli("mode", "show", cwd=other))
+        self.assertIn("auto", self.cli("mode", "show", home=second))
+        self.mode("gpu", home=second)
+        self.assertIn("local", self.cli("mode", "show"))
+        self.assertIn("gpu", self.cli("mode", "show", home=second))
+        self.mode("local", cwd=self.home, ok=False)
+
+    def test_plain_subfolder_inherits_without_extending_transfers(self):
+        top = self.w/"plain"
+        leaf = top/"scripts"
+        leaf.mkdir(parents=True)
+        self.mode("local", cwd=top)
+        self.cli("sync", cwd=leaf, ok=False)
+        self.assertIn("local", self.event(cwd=leaf)["additionalContext"])
+        self.assertFalse(self.trace.exists())
+        self.mode("gpu", cwd=leaf)
+        self.assertIn("gpu", self.cli("mode", "show", cwd=top))
+        out = sp.check_output(["/usr/bin/python3", "-IB", self.runner, "check", "sync"],
+                              env=self.env, cwd=leaf, text=True)
+        self.assertEqual(out.strip(), str(leaf))
+        (leaf/".tp-project").touch()
+        shown = self.cli("mode", "show", cwd=leaf)
+        self.assertIn("目前模式：gpu", shown)
+        self.assertIn(f"沿用上層 {top} 的設定", shown)
+
+    def test_atomic_concurrent_saves(self):
+        dirs = [self.w/f"repo-{n}" for n in range(12)]
+        for p in dirs:
+            p.mkdir()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda p: self.mode("local", cwd=p), dirs))
+        self.assertEqual(json.loads(self.db.read_text()), {str(p):"local" for p in dirs})
+        self.assertEqual(stat.S_IMODE(self.db.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.db.parent.stat().st_mode), 0o700)
+        self.assertEqual(list(self.db.parent.iterdir()), [self.db])
+
+    def test_no_remote_in_local(self):
+        self.mode("local")
+        for cmd in ROLES:
+            with self.subTest(cmd=cmd):
+                self.assertIn("local", self.cli(cmd, "demo", cwd=self.sub, ok=False))
+        self.assertFalse(self.trace.exists())
+        self.assertIsNone(self.event("python3 test.py").get("permissionDecision"))
+        self.assertEqual(self.event("tp sync")["permissionDecision"], "deny")
+        self.assertEqual(self.event("tp mode show"), {})
+
+    def test_offline_gpu_has_no_local_fallback(self):
+        self.mode("gpu")
+        for args in (["run", "touch never"], ["bg", "demo", "touch never"], ["sh", "touch never"]):
+            self.cli(*args, ok=False)
+        self.assertEqual(len(self.trace.read_text().splitlines()), 3)
+        self.assertFalse((self.root/"never").exists())
+        self.mode("auto")
+        self.cli("run","touch never",ok=False)
+        self.assertEqual(len(self.trace.read_text().splitlines()), 4)
+        self.assertFalse((self.root/"never").exists())
+
+    def test_gpu_pretool_and_context(self):
+        self.mode("gpu")
+        ctx = self.event()["additionalContext"]
+        self.assertIn("tp mode = gpu", ctx)
+        self.assertIn("tp info", ctx)
+        self.assertIn("tp data", ctx)
+        self.assertIn("1 GB", ctx)
+        self.assertIn("備份", ctx)
+        self.assertIn("公開資料", ctx)
+        self.assertIn("未同意", ctx)
+        self.assertNotIn(str(self.root), ctx)
+        for cmd in ("python train.py", "make", "pytest", "gcc a.c", "bash train.sh", "./run",
+                    "ls; ./run", "git status && make", "tp ps | sh", "tp run foo && make",
+                    'tp run "echo $(make)"', "tp mode auto", "env python eval.py", "tp ps\npytest"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
+        for cmd in ("git status", "git diff", "git -C . --no-pager log", "rg test", "cat main.c", "tp info", "tp data ecg-v2", "tp mode show",
+                    "tp sync", 'tp run "make && ./run"', 'tp bg learn "python train.py"',
+                    "tp wait learn", "tp pull outputs/metrics.json"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        self.assertEqual(self.event("cmd", tool="Edit"), {})
+
+    def test_mode_change_is_manual_and_auto_is_permissive(self):
+        self.assertEqual(self.event("tp mode gpu")["permissionDecision"], "deny")
+        self.assertEqual(self.event("python3 -m pytest && echo done"), {})
+        self.mode("gpu")
+        self.assertEqual(self.event("make")["permissionDecision"], "deny")
+        self.mode("auto")
+        self.assertIn("auto", self.event()["additionalContext"])
+        self.assertEqual(self.event("make"), {})
+
+    def test_bad_mode_config_does_not_fall_back(self):
+        self.mode("local")
+        for text in ("{", "[]", '{"/tmp":"other"}', '{"relative":"gpu"}',
+                     '{"/x":"gpu","/x":"auto"}'):
+            self.db.write_text(text)
+            self.mode("auto", ok=False)
+            self.cli("sync", ok=False)
+            self.assertEqual(self.db.read_text(), text)
+        self.assertIn("modes.json", self.event()["additionalContext"])
+        self.assertEqual(self.event("pytest")["permissionDecision"], "deny")
+        self.assertFalse(self.trace.exists())
+        for cmd in ("tp sync", "python3 test.py", "tp mode auto", "ls; make"):
+            self.assertIn("modes.json", self.event(cmd)["permissionDecisionReason"])
+        for cmd in ("git status", "ls -la", "cat main.c", "tp mode show"):
+            self.assertEqual(self.event(cmd), {})
+
+    def test_links_rejected(self):
+        self.db.parent.mkdir(parents=True, mode=0o700)
+        target = self.w/"protected"
+        target.write_text("{}")
+        self.db.symlink_to(target)
+        self.assertIn("符號連結", self.mode("gpu", ok=False))
+        self.cli("run", "true", ok=False)
+        self.assertEqual(target.read_text(), "{}")
+        self.assertFalse(self.trace.exists())
+
+    def test_personal_install_idempotency_hook_and_removal(self):
+        existing = {"permissions":{"deny":["Bash(other *)"]}, "hooks":{
+            "SessionStart":[{"hooks":[{"type":"command","command":"echo mine"}]}],
+            "PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"true"}]}]}}
+        self.settings.parent.mkdir()
+        self.settings.write_text(json.dumps(existing))
+        self.install()
+        self.mode("gpu")
+        before = self.settings.read_bytes()
+        self.install()
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertIn("gpu", self.event(via_settings=True)["additionalContext"])
+        self.assertEqual(self.event("python train.py",via_settings=True)["permissionDecision"], "deny")
+        self.assertEqual(self.event('tp run "make"', via_settings=True), {})
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.u.remove_main(True), 0)
+        self.assertEqual(json.loads(self.settings.read_text()), existing)
+        self.assertFalse(self.tp.exists())
+        self.assertFalse(Path(self.u.MODE_HELPER).exists())
+        self.assertTrue(self.db.exists())
+
+    def test_invalid_settings_preserved(self):
+        self.settings.parent.mkdir()
+        for s in ("not json", "[]", '{"timeout":NaN}', '{"a":1,"a":2}', '{"hooks":[]}', '{"hooks":{"PreToolUse":[5]}}'):
+            self.settings.write_text(s)
+            with self.assertRaises(self.u.Fail):
+                self.install()
+            self.assertEqual(self.settings.read_text(), s)
+            self.assertFalse((self.home/".local/bin/tp").exists())
+
+    def test_no_settings_clobber(self):
+        self.settings.parent.mkdir()
+        self.settings.write_text('{"disableAllHooks":true,"other":2}')
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan = self.u.settings_plan()
+        self.settings.write_text('{"new":1}')
+        with self.assertRaises(self.u.Fail):
+            self.u.install_hooks(plan)
+        self.assertEqual(json.loads(self.settings.read_text()), {"new":1})
+        self.settings.unlink()
+        (self.home/".claude").rmdir()
+        (self.home/".claude").symlink_to(self.w/"dotfiles", target_is_directory=True)
+        (self.w/"dotfiles").mkdir()
+        with self.assertRaises(self.u.Fail):
+            self.install()
+        self.assertEqual(list((self.w/"dotfiles").iterdir()), [])
+
+
+    def test_mode_change_needs_terminal(self):
+        for args in (["gpu"], ["local"], []):
+            out = self.cli("mode", *args, ok=False)
+            self.assertIn("終端", out)
+            self.assertNotIn("請輸入選項", out)
+        self.assertIn("目前模式：auto", self.cli("mode", ok=False))
+        r = sp.run(["/bin/sh", self.tp, "mode", "auto"], stdin=sp.DEVNULL, env=self.env, cwd=self.root,
+                   capture_output=True, text=True, timeout=7)
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(self.db.exists())
+        self.assertIn("auto", self.cli("mode", "show"))
+        self.mode("gpu")
+        self.assertIn("目前模式：gpu", self.cli("mode", "show"))
+
+    def test_gpu_quoting_rules(self):
+        self.mode("gpu")
+        self.assertIn("單引號", self.event()["additionalContext"])
+        for cmd in ("tp run 'for f in a b; do echo $f; done'", "tp sh 'echo $PATH'", "grep -n 'foo$' a.py",
+                    "git commit -m 'fix $x'", "grep '|' a", "rg 'a|b' src", "tp run 'line1\nline2'",
+                    "tp bg learn 'python a.py > outputs/log 2>&1'", 'tp run "echo \\$HOME"',
+                    "~/.local/bin/tp ps", f"{self.home}/.local/bin/tp ps", "git rebase -i HEAD~2"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        for cmd, why in (('tp run "echo $HOME"', "單引號"), ("echo `id`", "單引號"), ("ls $HOME", "單引號"),
+                         ("tp ps | sh", "; & |"), ("tp run 'x' 2>&1", "; & |"), ("(tp ps)", "; & |"),
+                         ("tp ps\npytest", "換行"), ("tp run \\\n x", "換行"), ("tp run 'open", "引號"),
+                         ("./tp run x", "tp run"), ("FOO=1 tp ps", "tp run"),
+                         ("git rebase -x make HEAD~1", "tp run"), ("git rebase --exec=make HEAD~1", "tp run"),
+                         ("git -c core.pager=sh log", "tp run"), ("git fetch --upload-pack=x origin", "tp run")):
+            with self.subTest(cmd=cmd):
+                result = self.event(cmd)
+                self.assertEqual(result["permissionDecision"], "deny")
+                self.assertIn(why, result["permissionDecisionReason"])
+
+    def test_mode_change_text_is_manual_in_every_mode(self):
+        commands = ("cd . && tp mode auto", "sh -c 'tp mode gpu'", "script -qc \"tp mode local\" /dev/null",
+                    "python3 ~/.local/bin/tp-mode.py mode auto", "x=1; tp 'mode' 'auto'", "tp mode")
+        for value in ("auto", "local", "gpu"):
+            self.mode(value)
+            for cmd in commands:
+                with self.subTest(mode=value, cmd=cmd):
+                    result = self.event(cmd)
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    self.assertIn("tp mode", result["permissionDecisionReason"])
+            self.assertEqual(self.event("tp mode show"), {})
+            self.assertIn("Grep", self.event('rg "tp mode auto" docs')["permissionDecisionReason"])
+        self.assertEqual(json.loads(self.db.read_text()), {str(self.root): "gpu"})
+
+    def test_nested_projects_follow_saved_parent(self):
+        nested = self.root/"tools"
+        nested.mkdir()
+        (nested/".tp-project").touch()
+        repo = self.root/"vendor"
+        sp.run(["git", "init", "-q", repo], check=True)
+        self.mode("local")
+        for path in (nested, repo):
+            with self.subTest(path=path):
+                self.assertIn("tp mode = local（沿用上層資料夾的設定）", self.event(cwd=path)["additionalContext"])
+                self.assertEqual(self.event("tp sync", cwd=path)["permissionDecision"], "deny")
+                out = self.cli("sync", cwd=path, ok=False)
+                self.assertIn(f"沿用 {self.root} 的設定", out)
+                shown = self.cli("mode", "show", cwd=path)
+                self.assertIn(f"專案路徑：{path}", shown)
+                self.assertIn(f"沿用上層 {self.root} 的設定", shown)
+        self.assertFalse(self.trace.exists())
+        self.mode("gpu", cwd=nested)
+        self.assertNotIn("沿用", self.cli("mode", "show", cwd=nested))
+        self.assertEqual(json.loads(self.db.read_text()), {str(self.root): "local", str(nested): "gpu"})
+        self.assertIn("tp mode = gpu。", self.event(cwd=nested)["additionalContext"])
+        self.assertIn("local", self.cli("mode", "show", cwd=repo))
+        fresh = self.w/"fresh"
+        fresh.mkdir()
+        self.assertIn("尚未設定", self.cli("mode", "show", cwd=fresh))
+
+    def test_file_tools_and_shell_cannot_rewrite_mode_store(self):
+        self.mode("local")
+        (self.w/"link").symlink_to(self.home/".config/tp", target_is_directory=True)
+        bin_dir = self.home/".local/bin"
+        guarded = (("Edit", {"file_path": str(self.db)}), ("Write", {"file_path": ".config/tp/modes.json"}),
+                   ("MultiEdit", {"file_path": "~/.config/tp/new.json"}), ("Write", {"file_path": str(self.db.parent)}),
+                   ("Edit", {"file_path": str(self.w/"link/modes.json")}), ("Write", {"file_path": "relative"}),
+                   ("NotebookEdit", {"notebook_path": str(bin_dir/"tp-mode.py")}),
+                   ("Edit", {"file_path": str(bin_dir/"tp")}))
+        allowed = (("Edit", {"file_path": str(self.root/"main.py")}), ("Write", {"file_path": str(self.home/".config/x")}),
+                   ("Edit", {}), ("Read", {"file_path": str(self.db)}), ("Edit", {"file_path": str(bin_dir/"tpx")}))
+        for broken in (False, True):
+            if broken:
+                self.db.write_text("{")
+            for tool, data in guarded:
+                with self.subTest(tool=tool, data=data, broken=broken):
+                    cwd = self.home if data.get("file_path") in (".config/tp/modes.json", "relative") else None
+                    if data.get("file_path") == "relative":
+                        cwd = self.home/".config/tp"
+                    result = self.event(tool=tool, tool_input=data, cwd=cwd)
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    self.assertIn("tp mode", result["permissionDecisionReason"])
+            for tool, data in allowed:
+                with self.subTest(tool=tool, data=data, broken=broken):
+                    self.assertEqual(self.event(tool=tool, tool_input=data), {})
+        self.db.write_text(json.dumps({str(self.root): "auto"}))
+        for cmd in ("rm ~/.config/tp/modes.json", "echo {} > ~/.config/tp/modes.json", "mv ~/.config/tp x",
+                    "sed -i s/local/auto/ ~/.config/tp/modes.json", "chmod 777 ~/.config/tp",
+                    "python3 ~/.local/bin/tp-mode.py check sync"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
+        for cmd in ("cat ~/.config/tp/modes.json", "ls -la ~/.config/tp", "grep -rn '.config/tp' src"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+
+    def test_mode_store_errors_are_specific(self):
+        self.mode("local")
+        good = self.db.read_text()
+        cases = (("{", "第 1 行"), ('{\n"a":', "第 2 行"), ("[]", "內容不符"), ('{"/x":"gpu","/x":"auto"}', "重複"),
+                 (b"\xff\xfe", "UTF-8"), ('{"/x":"fast"}', "內容不符"))
+        for text, why in cases:
+            with self.subTest(text=text):
+                (self.db.write_bytes if isinstance(text, bytes) else self.db.write_text)(text)
+                for out in (self.cli("mode", "show", ok=False), self.cli("sync", ok=False)):
+                    self.assertIn(why, out)
+                    self.assertIn("modes.json", out)
+                self.assertIn(why, self.event()["additionalContext"])
+                self.assertIn(why, self.event("make")["permissionDecisionReason"])
+        self.db.write_text(good)
+        os.chmod(self.db, 0o666)
+        self.assertIn("chmod 600", self.cli("sync", ok=False))
+        os.chmod(self.db, 0o600)
+        os.chmod(self.db.parent, 0o777)
+        self.assertIn("chmod 700", self.cli("sync", ok=False))
+        os.chmod(self.db.parent, 0o700)
+        os.link(self.db, self.w/"hard")
+        self.assertIn("硬連結", self.cli("sync", ok=False))
+        (self.w/"hard").unlink()
+        self.db.unlink()
+        self.db.mkdir()
+        self.assertIn("不是一般檔案", self.cli("sync", ok=False))
+        self.assertIn("不是一般檔案", self.event()["additionalContext"])
+        self.db.rmdir()
+        self.assertIn("auto", self.cli("mode", "show"))
+        self.assertFalse(self.trace.exists())
+
+    def test_upgrade_adds_file_tool_hook_and_keeps_user_hooks(self):
+        entry = {"type": "command", "command": self.u.HOOK_COMMAND}
+        mine = {"type": "command", "command": "echo mine"}
+        r221 = {"hooks": {"SessionStart": [{"hooks": [mine]}, {"hooks": [entry]}],
+                          "PreToolUse": [{"matcher": "Bash", "hooks": [entry, entry]},
+                                         {"matcher": "Edit", "hooks": [mine]}]}}
+        self.settings.parent.mkdir()
+        self.settings.write_text(json.dumps(r221))
+        self.install()
+        hooks = json.loads(self.settings.read_text())["hooks"]
+        self.assertEqual(hooks["SessionStart"], r221["hooks"]["SessionStart"])
+        self.assertEqual(hooks["PreToolUse"], [{"matcher": "Bash", "hooks": [entry]},
+                                               {"matcher": "Edit", "hooks": [mine]},
+                                               {"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [entry]}])
+        before = self.settings.read_bytes()
+        self.install()
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(self.event(tool="Write", tool_input={"file_path": str(self.db)}, via_settings=True)
+                         ["permissionDecision"], "deny")
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.u.remove_main(True), 0)
+        self.assertEqual(json.loads(self.settings.read_text()),
+                         {"hooks": {"SessionStart": [{"hooks": [mine]}], "PreToolUse": [{"matcher": "Edit", "hooks": [mine]}]}})
+        changed = {"hooks": {"PreToolUse": [{"matcher": "Bash|Edit", "hooks": [entry]}]}}
+        self.settings.write_text(json.dumps(changed))
+        with self.assertRaises(self.u.Fail):
+            self.install()
+        self.assertEqual(json.loads(self.settings.read_text()), changed)
+
+    def test_linked_settings_installs_tp_and_prints_hooks(self):
+        self.settings.parent.mkdir()
+        real = self.w/"dotfiles-settings.json"
+        real.write_text('{"theme":"dark"}\n')
+        self.settings.symlink_to(real)
+        out = io.StringIO()
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
+            plan = self.u.settings_plan()
+            self.u.install_tp()
+            self.u.ensure_claude_md()
+            self.u.install_hooks(plan)
+        self.assertIsNone(plan)
+        self.assertEqual(real.read_text(), '{"theme":"dark"}\n')
+        self.assertTrue(self.settings.is_symlink())
+        self.assertTrue((self.home/".local/bin/tp").exists())
+        self.assertIn("tp mode", (self.home/".claude/CLAUDE.md").read_text())
+        text = out.getvalue()
+        self.assertIn("符號連結", text)
+        snippet = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        self.assertEqual([g.get("matcher") for g in snippet["hooks"]["PreToolUse"]],
+                         ["Bash", "Edit|Write|MultiEdit|NotebookEdit"])
+        self.assertEqual(snippet["hooks"]["SessionStart"][0]["hooks"][0]["command"], self.u.HOOK_COMMAND)
+        # The user merged the hooks by hand; removal must keep the helper they still point to.
+        real.write_text(json.dumps({"theme": "dark", **snippet}))
+        out = io.StringIO()
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
+            self.u.remove_main(True)
+        self.assertIn("tp-mode.py", out.getvalue())
+        self.assertTrue(Path(self.u.MODE_HELPER).exists())
+        self.assertEqual(json.loads(real.read_text())["hooks"], snippet["hooks"])
+
+    def test_linked_claude_md_has_specific_message(self):
+        (self.home/".claude").mkdir()
+        target = self.w/"dotfiles-claude.md"
+        target.write_text("# mine\n")
+        (self.home/".claude/CLAUDE.md").symlink_to(target)
+        with patch.dict(os.environ, self.env), self.assertRaises(self.u.Fail) as caught:
+            self.u.check_old_ssh_files()
+        self.assertIn("CLAUDE.md 是符號連結", str(caught.exception))
+        self.assertEqual(target.read_text(), "# mine\n")
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

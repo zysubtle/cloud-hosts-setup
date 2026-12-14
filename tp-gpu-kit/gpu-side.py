@@ -2575,7 +2575,11 @@ def gpu_vm(st):
 
 
 def vm_ssh_cmd():
-    return (f"ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='{APT_SITES}' tpadmin@{VM_IP}")
+    # OpenSSH 8.7–9.1（含 Ubuntu 22.04 的 8.9p1）會漏掉 PermitRemoteOpen 的第一個項目，9.2 才修正。
+    # 第一個網站寫兩次：舊版漏掉一個仍放行四個網站，新版重複項目無害。
+    sites = APT_SITES.split()
+    allowed = " ".join(sites[:1] + sites)
+    return (f"ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='{allowed}' tpadmin@{VM_IP}")
 
 
 def gpu_handoff(st):

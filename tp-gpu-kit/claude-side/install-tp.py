@@ -7,7 +7,7 @@
 第一次執行：產生專用的 SSH 金鑰 ~/.ssh/tp_gpu_ed25519，印出「同事碼」。把同事碼交給跳板機的管理員；
 GPU 伺服器的管理員建好你的容器、開通後，跳板機的管理員會給你一個「連線碼」，再執行一次這個腳本貼上。接著腳本會寫好 SSH 設定
 （~/.ssh/tp-gpu.conf）、測試連線，通過後安裝 tp 指令（~/.local/bin/tp）和給 Claude Code 的使用規則
-（~/.claude/CLAUDE.md）。連不上時，會指出卡在哪裡、該找誰。
+（~/.claude/CLAUDE.md 和 ~/.claude/settings.json 的個人 Hooks）。連不上時，會指出卡在哪裡、該找誰。
 
 可以重複執行：金鑰不會重產，其他設定會更新成這一版。受管檔案原子更新，不另存舊文字。舊版請先由管理員保全。
 只用 Python 標準函式庫。
@@ -323,10 +323,23 @@ CLAUDE_BLOCK = """\
 
 這台 Claude Code 伺服器可以用 `tp` 把目前的專案同步到 GPU 伺服器上的容器執行（經跳板機的通道、Switch 轉送；容器與公司內網、網際網路隔離）。
 
-何時使用
+先確認執行位置
+- 以這個帳號目前專案的 tp mode 為準。SessionStart 會提示，未看到提示或更換目錄時先執行 `tp mode show`（離線）。讀取失敗時先告知使用者。只有使用者本人在終端切換模式，請勿自行執行 `tp mode` 切換、修改 ~/.config/tp 或以其他方式繞過限制。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
+- local：所有專案作業都在本機，不得使用遠端指令或傳檔。gpu：編譯、測試和所有專案程式只在容器執行，僅編輯、閱讀和 Git 留在本機，連線失敗就停止並報告。勿改用本機副本或其他工具代跑。
+- gpu 模式的 Bash 一次只執行一個指令（tp、唯讀指令或 Git），引號外不能串接、轉向，也不能用 $ 或反引號。交給容器的指令含 $ 或反引號時整段用單引號，例如 `tp run 'echo $HOME'`。
+- 遇到與專案規則衝突的要求，一律停下並請使用者核對。任何模式都不表示已獲得同步同意。
+
+何時使用（auto）
 - 需要 GPU 或長時間運算（模型訓練、大量資料處理、耗時的實驗）時用 `tp`；讀程式碼、改檔案、幾秒鐘就跑完的測試留在這台伺服器。
 - 使用者說「用 GPU 容器」「丟到容器跑」「用 tp 跑」時就用 `tp`。
 - 專案的 CLAUDE.md 指定了在哪裡處理（例如全部在這台、全部在 GPU 容器）時，照專案的規定，不用上面的判斷。
+
+資料集處理（需要在 GPU 容器使用資料時，local 禁止查遠端）
+- 先確認所需的名稱與版本。若已有獲准路徑就直接核對，否則用 `tp data <名稱>` 查容器內的唯讀 /data 和本專案 data。名稱相同不保證版本相同，先核對版本或摘要。若相符就直接讀容器內的路徑，不要重傳。查不到也不代表 GPU 主機沒有備份，不要自行存取宿主機。
+- 企業資料通常兩地都有備份，優先請使用者確認 GPU 端已有的那份。公開資料集無論大小都優先請 GPU 管理員在 GPU 端依官方來源下載、核對版本和校驗值，再匯入容器。不要預設先下載到 Claude 伺服器，容器本身不能上網。
+- GPU 端確實缺少且獲准同步時，先核對範圍。`tp sync --check` 或 `tp push --check <路徑>` 只比對，會傳檔案清單，請先取得同意。按整批新增或需更新的檔案大小合計，低於 1 GB 才可由此傳送。放在專案 data/ 的資料不會自動同步，使用 `tp push <路徑>` 前另問使用者。
+- 已知需要傳送的資料達 1 GB（1,073,741,824 bytes），或 tp 提示達到上限時，立即停止。向使用者列出資料集與待傳量，明確詢問「是否請 GPU 伺服器管理員將資料匯入容器？」使用者拒絕、未答或不確定就等待另行安排。不得拆批、壓縮、改走其他工具或用 --big 規避。不得擅自通知他人。
+- 同意請管理員處理時，整理名稱、版本、核准範圍、備份來源或官方下載網址、校驗值（如有）供使用者轉交。等管理員回覆可讀路徑，再核對版本與可讀性。必要時經使用者同意將本機副本加入 .tpignore，避免再同步。切勿把只准個人使用的資料放進全員共用目錄。
 
 第一次在某個專案使用：一定要先得到使用者同意
 - 先執行 `tp info`（不會傳任何東西）：它列出會同步哪個資料夾、到容器的哪裡、多少檔案、多大、最大的檔案、檔名像機密的檔案。
@@ -340,10 +353,9 @@ CLAUDE_BLOCK = """\
 - `tp wait` 返回後看「tp: 背景任務 <名稱> …」那一行：「結束碼 0（成功）」才是跑完；「出錯」「已停止」時用 `tp log <名稱> 100` 看原因；「可能卡住了」時任務還在跑，看 `tp log`、`tp ps`（GPU 使用量、CPU 負載）判斷要繼續等（照訊息裡的指令再執行一次 `tp wait`，會再等同樣的分鐘數）還是停掉，判斷不了就問使用者。其他時候用 `tp log <名稱> [行數]` 看輸出、`tp ps` 看狀態、`tp kill <名稱>` 停止。
 - `tp run`、`tp bg` 會先把專案同步過去（以這裡為準：容器裡的同名檔案會被覆蓋），然後在容器裡對應目前子資料夾的位置執行。程式一律改這裡的檔案，不要在容器裡改。`tp sh "<指令>"` 不同步，直接在容器執行（看檔案、查環境用）。
 - 背景任務在跑的時候執行 `tp run`、`tp bg`，改過的檔案會同步過去，正在跑的任務之後讀到的就是新的版本。
-- 不會自動同步：任何一層的 `.git .venv __pycache__ .claude`、機密檔案（`.env`、`*.pem`、`id_rsa*` 等）、專案根目錄的 `data/ outputs/ runs/ checkpoints/ wandb/ venv/`，以及 `.tpignore` 列出的路徑。需要時用 `tp push <路徑>` 傳上去；傳資料前先問使用者。
+- 不會自動同步：任何一層的 `.git .venv __pycache__ .claude`、機密檔案（`.env`、`*.pem`、`id_rsa*` 等）、專案根目錄的 `data/ outputs/ runs/ checkpoints/ wandb/ venv/`，以及 `.tpignore` 列出的路徑。資料傳送依上方資料集規則辦理。
 - 結果寫到專案的 `outputs/`，模型權重寫到 `checkpoints/`。`tp pull` 只能拉這些不會同步的路徑；只拉需要的檔案（例如 `tp pull outputs/metrics.json`），不要整批拉回模型權重。超過 1 GB 會被拒絕，使用者同意了才加 `--big`。
 - 在這裡刪掉或改名的檔案，舊檔還留在容器裡，程式可能誤用到。`tp prune` 會列出這些檔案；使用者確認後才執行 `tp prune --yes`。
-- 核准給 Claude 處理的資料集（如果有）在容器的 `/data`，唯讀。
 
 限制
 - 資源：GPU、CPU、VM 的記憶體和磁碟都和所有同事共用，每個容器另有記憶體上限（容器的 `/tmp` 和家目錄放在記憶體裡，也算在內）；GPU 的可用量和顯示記憶體、核心數、記憶體上限都看 `tp ps`。跑大任務前先 `tp ps` 看現在還剩多少，照剩下的量決定 batch size、資料一次讀進記憶體還是分批讀；DataLoader 的 num_workers 和 numpy、PyTorch 的執行緒數（預設會用滿所有核心）不要超過空著的核心數，留一些給同事。剩下的不夠、GPU 被別人的任務佔用、顯示記憶體不足（CUDA out of memory）或記憶體不足（程式被系統強制結束，結束碼 137）時，告訴使用者，不要一直重試。
@@ -683,7 +695,11 @@ def check_old_ssh_files():
                     os.path.join(SSH_DIR, "known_hosts_dbg_gpu*"), os.path.join(SSH_DIR, ".tp-stage-*")):
         if next(glob.iglob(pattern), None) is not None:
             fail_legacy()
-    for p in (CONF, KNOWN, STATE, KEY, KEY + ".pub", CLAUDE_MD, CONFIG, os.path.join(BIN_DIR, "tp")):
+    if os.path.islink(CLAUDE_MD):
+        raise Fail("~/.claude/CLAUDE.md 是符號連結（例如由 dotfiles 管理）。安裝程式不改寫連結指向的檔案，未做任何修改。"
+                   "請先把它換成內容相同的一般檔案，例如：cp ~/.claude/CLAUDE.md ~/.claude/CLAUDE.md.real && "
+                   "mv ~/.claude/CLAUDE.md.real ~/.claude/CLAUDE.md，再執行一次。")
+    for p in (CONF, KNOWN, STATE, KEY, KEY + ".pub", CONFIG, os.path.join(BIN_DIR, "tp")):
         if os.path.islink(p):
             fail_legacy()
     for p in (CONFIG, CONF):
@@ -882,8 +898,133 @@ def connection_test(site, acc):
 
 # ---- tp、PATH、CLAUDE.md ----
 
+# ---- Claude Code hooks (user settings, no project-local configuration) ----
+SETTINGS = os.path.join(HOME, ".claude", "settings.json")
+MODE_HELPER = os.path.join(BIN_DIR, "tp-mode.py")
+MODE_MARK = '"""tp-gpu project modes.'
+MODE_FILE = os.path.join(HOME, ".config", "tp", "modes.json")
+HOOK_COMMAND = '/usr/bin/python3 -IB "$HOME/.local/bin/tp-mode.py" hook'
+# Same helper for every group. The file tools are checked so Claude cannot edit ~/.config/tp or tp itself.
+HOOK_EVENTS = (("SessionStart", ({},)),
+               ("PreToolUse", ({"matcher": "Bash"}, {"matcher": "Edit|Write|MultiEdit|NotebookEdit"})))
+
+
+def _unique_pairs(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def hook_snippet():
+    entry = {"type": "command", "command": HOOK_COMMAND}
+    return json.dumps({"hooks": {event: [{**cond, "hooks": [entry]} for cond in conds]
+                                 for event, conds in HOOK_EVENTS}}, ensure_ascii=False, indent=2)
+
+
+def settings_plan(removing=False):
+    """Return original/new settings, or None when settings.json is a link (merged by hand,
+    never written through). Validate first and never discard unrelated hooks."""
+    parent = os.path.dirname(SETTINGS)
+    if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent)):
+        raise Fail("~/.claude 不是獨立目錄，未修改。")
+    if os.path.islink(SETTINGS):
+        return None
+    old = None
+    data = {}
+    if os.path.lexists(SETTINGS):
+        st = os.lstat(SETTINGS)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+            raise Fail("~/.claude/settings.json 不是本人獨立的一般檔案，未修改。")
+        try:
+            with open(SETTINGS, encoding="utf-8") as f:
+                old = f.read()
+            data = json.loads(old, object_pairs_hook=_unique_pairs)
+            json.dumps(data, allow_nan=False)
+            if not isinstance(data, dict):
+                raise ValueError()
+        except (ValueError, RecursionError):
+            raise Fail("~/.claude/settings.json 無法安全合併，請檢查 JSON 格式及重複鍵。原檔未修改。") from None
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise Fail("settings.json 的 hooks 應為物件，未修改。")
+    if not removing and data.get("disableAllHooks"):
+        warn("Claude Code 已停用 Hooks。將保留原設定，啟用前只會有 tp 自身的檢查。")
+    changed = False
+    entry = {"type": "command", "command": HOOK_COMMAND}
+    for event, conditions in HOOK_EVENTS:
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise Fail(f"settings.json 的 {event} 格式異常，未修改。")
+        result = []
+        found = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise Fail(f"settings.json 的 {event} 項目格式異常，未修改。")
+            condition = {k: v for k, v in group.items() if k != "hooks"}
+            rest = []
+            for item in group["hooks"]:
+                if item != entry:
+                    rest.append(item)
+                elif removing or condition in found:
+                    changed = True
+                elif condition not in conditions:
+                    raise Fail(f"既有 tp 的 {event} 條件已被修改，請先核對。")
+                else:
+                    found.append(condition)
+                    rest.append(item)
+            if rest or not group["hooks"]:
+                result.append({**group, "hooks": rest})
+        if not removing:
+            # Upgrades from R2.2 and R2.2.1 add the file-tool group here.
+            for condition in conditions:
+                if condition not in found:
+                    result.append({**condition, "hooks": [entry]})
+                    changed = True
+        if result:
+            hooks[event] = result
+        elif groups:
+            hooks.pop(event, None)
+    if not changed:
+        return old, old
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    return old, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def install_hooks(plan):
+    if plan is None:
+        warn("~/.claude/settings.json 是符號連結（例如由 dotfiles 管理）。安裝程式不改寫連結指向的檔案，"
+             "tp 的 Hooks 未自動安裝。")
+        say("  請自行把下面的 hooks 合併進 settings.json（保留原有的項目），再重新開啟 Claude Code：")
+        for line in hook_snippet().splitlines():
+            say("    " + line)
+        say("  合併之前，tp 本身仍遵守 local 模式（不會連線），但 Claude Code 收不到模式提示，gpu 模式的本機限制也不會生效。")
+        return
+    old, new = plan
+    if old == new:
+        return
+    if read(SETTINGS) != old:
+        raise Fail("settings.json 已由其他程式變更，請核對後重試。")
+    if old is None:
+        put(SETTINGS, new)
+    else:
+        rewrite(SETTINGS, new)
+    ok("已更新 ~/.claude/settings.json 中 tp 的 SessionStart 和 PreToolUse（Bash、編輯工具）規則")
+
+
+
 def install_tp():
     os.makedirs(BIN_DIR, exist_ok=True)
+    with open(os.path.join(HERE, "tp-mode.py"), encoding="utf-8") as f:
+        helper = f.read()
+    if MODE_MARK not in helper:
+        raise Fail("缺少配套的 tp-mode.py，請重新核對 Claude 角色包。")
+    if os.path.lexists(MODE_HELPER) and (os.path.islink(MODE_HELPER)
+            or not os.path.isfile(MODE_HELPER) or MODE_MARK not in (read(MODE_HELPER) or "")):
+        raise Fail("既有 tp-mode.py 並非本工具，未覆蓋。")
+    put(MODE_HELPER, helper, 0o600)
     with open(os.path.join(HERE, "tp"), encoding="utf-8") as f:
         text = f.read()
     dst = os.path.join(BIN_DIR, "tp")
@@ -1075,6 +1216,31 @@ def find_removals():
 
     if os.path.exists(CONF):
         add("關掉 tp 和容器之間還開著的 SSH 連線（讓 tp 指令連得快的那條，沒有用時最多留 8 小時）", close_master)
+    remove_helper = False
+    try:
+        plan = settings_plan(removing=True)
+        linked = plan is None and "tp-mode.py" in (read(SETTINGS) or "")
+    except (OSError, Fail) as exc:
+        problems.append(str(exc))
+        # Keep the referenced program available if the settings need manual repair.
+    else:
+        if linked:
+            problems.append("~/.claude/settings.json 是符號連結，未修改：請自行刪掉 hooks 裡指令含 "
+                            "tp-mode.py 的項目，再執行一次移除。在那之前保留 ~/.local/bin/tp-mode.py")
+        elif plan is not None and plan[0] != plan[1]:
+            add("~/.claude/settings.json 的 tp 個人 Hooks", lambda: install_hooks(plan))
+        remove_helper = (not linked and not os.path.islink(MODE_HELPER) and os.path.isfile(MODE_HELPER)
+                         and MODE_MARK in (read(MODE_HELPER) or ""))
+        if remove_helper:
+            def drop_helper():
+                if "tp-mode.py" in (read(SETTINGS) or ""):
+                    raise Fail("仍有 Hook 使用 tp-mode.py，未移除檔案。")
+                rm(MODE_HELPER)
+            add("tp 模式工具 ~/.local/bin/tp-mode.py", drop_helper)
+    if (os.path.isfile(MODE_FILE) and not os.path.islink(MODE_FILE)
+            and not os.path.islink(os.path.dirname(MODE_FILE))):
+        extra.append(("本帳號所有專案的執行模式 ~/.config/tp/modes.json",
+                      lambda: (os.unlink(MODE_FILE), _rmdir(os.path.dirname(MODE_FILE)))))
     tp = os.path.join(BIN_DIR, "tp")
     ours = TP_MARK in (read(tp) or "")
     if ours or os.path.exists(tp + ".tp-new"):
@@ -1099,7 +1265,12 @@ def find_removals():
         add("tp 的 SSH 設定、主機金鑰和專用金鑰：" + "、".join(home_path(f) for f in mine)
             + "（之後要再用，得重新安裝、用新的同事碼登記）", lambda: [rm(f) for f in mine])
     rcs = [f for f in RC_FILES if PATH_MARK in (read(f) or "")]
-    others = sorted(set(os.listdir(BIN_DIR)) - {"tp.tp-new"} - ({"tp"} if ours else set())) if os.path.isdir(BIN_DIR) else []
+    managed = {"tp.tp-new"}
+    if ours:
+        managed.add("tp")
+    if remove_helper:
+        managed.add("tp-mode.py")
+    others = sorted(set(os.listdir(BIN_DIR)) - managed) if os.path.isdir(BIN_DIR) else []
     if rcs and others:
         notes.append(f"{'、'.join(home_path(f) for f in rcs)} 裡把 ~/.local/bin 加進 PATH 的那一行（{PATH_MARK}）留著："
                      f"~/.local/bin 裡還有別的程式（{'、'.join(others[:5])}{' 等' if len(others) > 5 else ''}），刪了可能找不到它們")
@@ -1210,7 +1381,7 @@ def remove_main(assume_yes):
         say(f"- {label}")
         try:
             fn()
-        except OSError as e:
+        except (OSError, Fail) as e:
             problems.append(f"{label}：{e}")
             warn(f"沒有做完：{e}")
     say()
@@ -1281,20 +1452,27 @@ def install():
         elif c == "3":
             show_user_code(name, pub, again=True)
     say()
+    hook_plan = settings_plan()
     install_tp()
     new_path = ensure_path()
     ensure_claude_md()
+    install_hooks(hook_plan)
     st["done"] = True
     save_state(st)
     say()
     say("==== 完成 ====")
-    say("1. 進到任一個專案資料夾執行：tp ps   → 看得到 GPU 就成功了")
+    say("1. 在專案目錄用 tp mode 設定執行位置（預設 auto），tp mode show 查看。切換後重開 Claude Code。")
+    say("   在已獲准使用容器的 auto 或 gpu 專案執行 tp ps 確認 GPU 狀態。")
     say("2. 重新開啟 Claude Code，跟它說「用 GPU 容器跑」。第一次在某個專案使用時，它會先執行 tp info，")
     say("   告訴你會把哪個資料夾同步到 GPU 容器，你同意後才執行 tp sync。")
+    say("資料先用 tp data <名稱> 查詢。本次待傳達 1 GB 會停止，並詢問是否請 GPU 管理員匯入。")
     say("3. Claude 第一次執行各個 tp 指令時會問你是否允許。tp sync、tp push 會把檔案傳到 GPU 容器，請看清楚再允許；")
     say("   tp run、tp bg、tp log、tp ps 等可以選「不再詢問」（只對那個專案有效）。")
     say("   要所有專案都不用問：在 Claude Code 輸入 /permissions，把 Bash(tp run:*)、Bash(tp bg:*)、Bash(tp wait:*)、")
     say("   Bash(tp log:*)、Bash(tp ps)、Bash(tp info) 加到使用者設定（User settings）。不建議加 Bash(tp:*)：那樣 tp sync 也不會再問。")
+    if hook_plan is None:
+        say()
+        say("※ tp 的 Hooks 還沒有生效：請照上面的說明，把 hooks 手動合併進 ~/.claude/settings.json 後重新開啟 Claude Code。")
     if new_path:
         say()
         say(f"※ 目前的 PATH 還沒有 {BIN_DIR}：重新登入（或開新的終端機）後 tp 指令才找得到；"

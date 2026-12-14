@@ -20,12 +20,15 @@ VM = BASE + ["container/" + s for s in (
     "Dockerfile", "compose.yaml", "check-containers.py", "firewall.sh",
     "systemd/tp-gpu-firewall.timer", "systemd/tp-gpu-firewall.service", "systemd/tp-gpu.service")]
 ROLES = {
-    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp"],
+    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp", "claude-side/tp-mode.py"],
     "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service"] + RELAY,
     "switch": ["gpu-side.py"] + RELAY,
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
+# R2.2.2 changes the Claude role and gpu-side.py, which the Switch, GPU and build roles share.
+# The jump archive stays byte-for-byte identical to R2.1.2.
+RELEASE = {role: ("R2.1.2" if role == "jump" else "R2.2.2") for role in ROLES}
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -49,12 +52,16 @@ CARDS = {
 1. 和 GPU 管理員核對 GPU 宿主機的 VPN 私網 IPv4，宿主機、VM 和本機要填同一個值。收到跳板管理員的 `JUMP` 後依提示登記。填跳板能連到本機的位址和 SSH 埠，把 `SWITCH` 回交跳板管理員。選 6 可重印。
 2. 和 GPU 宿主機管理員約定測試時間。對方啟動「現在偵測」並看到等待訊息後，請在 3 分鐘內選 5。此時目的埠可能還沒啟動，請對方確認收到的來源正確。逾時時，等對方重開偵測後再選 5。
 3. 每位同事各做一次。收到 VM 管理員的 `GRANT` 後選 1 登記，成功後把同一份 `GRANT` 單獨轉交跳板管理員。若代碼有誤請退回核對，不要手改。
+
+R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本角色的功能不變。已部署的不需要更新。
 """,
     "build": """## 首次建置
 
 1. 先確認 Linux amd64 Docker 引擎、執行權限、軟體來源和磁碟空間。第一次選 1 建置完整共用映像，選 2 只處理額外套件。可在聯合部署前完成。
 2. 等腳本成功結束。將此次的 `tp-gpu-base.tar.gz` 另交 GPU 管理員，經獨立可信管道傳送本次 SHA-256。建置失敗時，舊檔可能仍在，不能僅因檔名存在就交付。
 3. 保留本機映像、輸出檔和摘要，直到 VM 完成驗收。無需交付本機憑證、整個安裝目錄或其他角色包。
+
+R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本角色的功能不變。已部署的不需要更新。
 """,
     "gpu": """## 宿主機、VM 與首位同事
 
@@ -63,12 +70,36 @@ CARDS = {
 3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
 5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+
+## R2.2.2 的變動
+
+Ubuntu 22.04 的 OpenSSH（8.9p1）會漏掉 `PermitRemoteOpen` 的第一個項目，舊版印出的維護連線指令因此擋下 archive.ubuntu.com，VM 裡的 `apt update` 失敗。本版把第一個網站寫兩次。已部署的宿主機和 VM 不需要重裝，之後開維護連線時，在宿主機改用下面的指令：
+
+```sh
+ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.com:80 archive.ubuntu.com:80 security.ubuntu.com:80 download.docker.com:443 nvidia.github.io:443' tpadmin@172.31.251.2
+```
 """,
     "claude": r"""## 管理員與第一位使用者
 
 管理員先確認此機沒有其他角色的管理憑證或舊資料，安裝時只接收跳板管理員提供的 `SITE`。不要把完整管理資料放到本機。
 
 每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
+
+## 從 R2.1.2、R2.2 或 R2.2.1 升級至 R2.2.2
+
+若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令。程式會保留相容的設定、金鑰和專案模式，在 ~/.claude/settings.json 補上個人 Hooks（R2.2.2 新增編輯工具的檢查），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。
+
+## 選擇專案的執行位置
+
+由使用者本人在 Claude 伺服器的專案根目錄，於終端執行 `tp mode`。選 1 僅 Claude、2 僅 GPU 容器、3 按需（預設）、0 不改。也可用 `tp mode local`、`tp mode gpu`、`tp mode auto`，以 `tp mode show` 查詢。沒有終端時（例如由 Claude Code 執行）只能查詢，不能切換。切換後重新開啟 Claude Code。設定只存於該帳號的 ~/.config/tp/modes.json。非 Git 專案若要跨目錄使用，請先在根目錄建立 .tp-project。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
+
+local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code、編輯與 Git 仍在本機；交給容器的指令含 $ 或反引號時整段用單引號。啟用 Claude Code 的 SessionStart 和 PreToolUse Hooks 可提醒和阻擋常見誤操作，並防止 Claude 修改 ~/.config/tp；普通終端的任意指令不會自動轉送。首次同步須另外確認。切換模式不會停止或搬移既有工作。
+
+## 要用資料集時
+
+先用 `tp data ecg-v2` 查詢指定名稱。核對版本後優先直接使用現有資料。企業資料優先核對 GPU 端備份，公開資料優先請管理員在 GPU 端下載並匯入。`local` 模式禁止查詢容器。
+
+核准後用 `tp sync --check` 或 `tp push --check data/ecg-v2` 只比對大小（會傳檔案清單）。`tp push` 需要專案先同步。每次待傳的新增及改動檔案合計低於 1 GB 才可上傳。達到 1 GB（1,073,741,824 bytes）就停止，詢問是否請 GPU 管理員匯入。選「是」只顯示交接說明，沒有自動通知。未同意就停止等待。請勿拆分傳送。管理員回覆路徑後，確認可讀、版本一致，將本機副本留在 data/ 或加入 .tpignore。
 
 ## 最小驗收
 
@@ -124,6 +155,8 @@ def render(rel, role):
     text = p.read_text(encoding="utf-8")
     if rel in ("claude-side.py", "gpu-side.py"):
         text = once(text, 'DEPLOY_ROLE = "source"', f'DEPLOY_ROLE = "{role}"')
+    if rel == "gpu-side.py":
+        text = once(text, 'release["release"] != "R2.1.2"', f'release["release"] != "{RELEASE[role]}"')
     if rel == "claude-side.py":
         # Omit entire functions on the opposite side. Markers are checked by index().
         text = cut(text, "def detect_role(", "def main(argv):")
@@ -132,6 +165,7 @@ def render(rel, role):
         text = once(text, 'removers = {"jump": jump_remove, "claude": claude_remove}',
                     'removers = {"%s": %s_remove}' % (role, role))
         if role == "claude":
+            text = once(text, 'release["release"] != "R2.1.2"', f'release["release"] != "{RELEASE[role]}"')
             text = cut(text, "# ==== 轉送帳號 tp-relay", "# ==== 舊版 GPU 偵錯工具")
             text = cut(text, "# 跳板機的通道：", "TOOLS = ")
             text = cut(text, "def tunnel_names(", "def user_text(")
@@ -161,19 +195,19 @@ def build(dest):
             if role == "claude":
                 if any(b"def jp_" in src or b"def tunnel_start(" in src for src in files.values()):
                     raise ValueError("Unexpected admin functions")
-            note = f"# {role} / R2.1.2 / {protocol}\n\n請先從獨立渠道核對整包雜湊值。只展開到新的受控目錄，不要合併舊版。\n\n"
+            note = f"# {role} / {RELEASE[role]} / {protocol}\n\n請先從獨立渠道核對整包雜湊值。只展開到新的受控目錄，不要合併舊版。\n\n"
             note += "在本目錄執行 " + chr(96) + COMMANDS[role] + chr(96) + "。\n\n"
             if role in ("gpu", "switch"):
                 note += "第一次使用時輸入受信任的 VPN 私網位址。變更時在角色後面加 --set-server，依提示套用。不要編輯發佈包。\n\n"
             note += CARDS[role]
             files["START.md"] = note.encode()
-            manifest = {"role": role, "protocol": protocol, "release": "R2.1.2",
+            manifest = {"role": role, "protocol": protocol, "release": RELEASE[role],
                         "files": {name: sha(data) for name, data in files.items()}}
             files["release.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
             archive = Path(temp) / f"tp-{role}.zip"
             with ZipFile(archive, mode="x") as z:
                 for name, data in sorted(files.items()):
-                    info = ZipInfo("tp-gpu-kit/" + name, (2026, 12, 12, 0, 0, 0))
+                    info = ZipInfo("tp-gpu-kit/" + name, (2026, 12, 12 if role == "jump" else 14, 0, 0, 0))
                     info.create_system = 3
                     perm = 0o755 if name in ("claude-side/tp", "host/tp-gpu-vm") or name.endswith(".sh") else 0o644
                     info.external_attr = (0o100000 | perm) << 16
@@ -188,4 +222,4 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.1.2). Verify SHA256SUMS via a trusted channel.")
+    print(f"Created {len(ROLES)} independent archives (R2.2.2 distribution). Verify SHA256SUMS via a trusted channel.")

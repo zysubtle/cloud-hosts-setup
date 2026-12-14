@@ -1,6 +1,8 @@
 """Linux-only, disposable non-root test account. No external listeners or machine changes."""
 from pathlib import Path
+import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -31,6 +33,18 @@ user=pwd.getpwuid(os.getuid()).pw_name
 def run(cmd,env=None,cwd=None,check=True):
     r=sp.run([str(x) for x in cmd],cwd=cwd,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=12,text=True)
     if check and r.returncode:
+        raise Exception(str(cmd[:3])+' exit '+str(r.returncode)+' '+r.stdout[:800]+' '+r.stderr[:800])
+    return r
+
+
+def typed(cmd,env=None,cwd=None):
+    """Mode changes need a terminal, as when the user types them."""
+    master,slave=pty.openpty()
+    try:
+        r=sp.run([str(x) for x in cmd],cwd=cwd,env=env,stdin=slave,capture_output=True,timeout=12,text=True)
+    finally:
+        os.close(slave);os.close(master)
+    if r.returncode:
         raise Exception(str(cmd[:3])+' exit '+str(r.returncode)+' '+r.stdout[:800]+' '+r.stderr[:800])
     return r
 
@@ -93,6 +107,10 @@ def sshstation(name,ip,port,hostkey,clientpk,dest=None):
         r=run(['/usr/sbin/sshd','-T','-f',cfg,'-C','user='+user+',host=local,addr=127.0.0.1'])
         verify(name+' sshd -T, authorized key',all(x in r.stdout.splitlines() for x in ['maxsessions 0','allowtcpforwarding local','permitopen '+dest,'permitlisten none']) and ('permitopen="'+dest+'"') in (root/'tp-relay/authorized_keys').read_text())
     else:
+        # Use the same rsync on both sides when it is installed outside /usr/bin.
+        executable = shutil.which('rsync')
+        if executable and re.fullmatch(r'/[A-Za-z0-9_./-]+', executable):
+            lines.append(f'SetEnv PATH={Path(executable).parent}:/usr/bin:/bin')
         ak=root/'authorized_keys';ak.write_text(clientpk)
         params=(roles['gpu']/'container/sshd_config').read_text()
         for k in ('Port','HostKey','PidFile','AuthorizedKeysFile'):
@@ -134,7 +152,7 @@ def interactive(tp, env, cwd):
         os.close(master)
 
 
-def test():
+def test(previous=None):
     global roles
     release=W/'zips'
     run([sys.executable,'-I',K/'build-roles.py','--out',release])
@@ -150,6 +168,22 @@ def test():
     u=load('user',roles['claude']/'claude-side/install-tp.py')
     os.environ['TP_SETUP_TEST']=str(W/'claude-machine')
     client=load('client',roles['claude']/'claude-side.py')
+    if previous:
+        data = previous.read_bytes()
+        previous_versions = {
+            '19d50b843fc7eb399542d769a41fe4b491d7b2161485fd98d1c8906d018d5c9f': 'R2.1.2',
+            'd0995a3968c7fdefa8a7695c533978776d1a01a080a73d253e68cdda2943fc77': 'R2.2',
+            '5047eb0e823083dc125efd3347ccb25d6c43ce53c77803d837e6064c6cc58596': 'R2.2.1',
+        }
+        version = previous_versions.get(hashlib.sha256(data).hexdigest())
+        if not version:
+            raise ValueError("Expected the original R2.1.2, R2.2 or R2.2.1 tp-claude.zip")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            archive.extractall(W/'old')
+        old = W/'old/tp-gpu-kit'
+        new_client, new_user = client, u
+        client = load('legacy_admin', old/'claude-side.py')
+        u = load('legacy_user', old/'claude-side/install-tp.py')
     assert c.TEST and client.TEST and not u.SAME_HOME
     verify('release integrity and role isolation',c.verify_release() and client.verify_release() and
                                 not hasattr(client,'jump_role') and not hasattr(c,'claude_role'))
@@ -209,13 +243,46 @@ def test():
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(client,'cl_tools',lambda st:None)):
         invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
     u.HERE=str(W/'claude-machine/opt/tp-gpu')
-    verify('only three client files installed',sorted(x.name for x in Path(u.HERE).iterdir())==['install-tp.py','site.code','tp'])
+    files = ['install-tp.py','site.code','tp','tp-mode.py']
+    verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == (files[:3] if previous and version == 'R2.1.2' else files))
     Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
     Path(u.CLAUDE_MD).write_text('UNRELATED_USER_TEXT\n')
     u.save_state(dict(name='audit',profile=u.CODE_VER))
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         invoke(u,lambda:u.main(['install-tp.py']),[c.code_encode('ACCESS',acc)])
+    if previous:
+        key_before, state_before = Path(u.KEY).read_bytes(), u.load_state()
+        settings = Path(u.HOME)/'.claude/settings.json'
+        custom = {"hooks":[{"type":"command","command":"echo existing"}]}
+        perms = {"allow":["Bash(tp info)"]}
+        existing = json.loads(settings.read_text()) if settings.exists() else {}
+        existing.setdefault('hooks', {}).setdefault('SessionStart', []).insert(0,custom)
+        existing['permissions'] = perms
+        settings.write_text(json.dumps(existing))
+        if version != 'R2.1.2':
+            mode_dir = Path(u.HOME)/'mode-test'
+            mode_dir.mkdir()
+            typed([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
+        os.close(client._LOCK)  # equivalent to the old administrator CLI exiting
+        new_user.HERE = u.HERE
+        client, u = new_client, new_user
+        invoke(client,lambda:client.main(['claude-side.py','claude']),['2','q'])
+        verify('admin menu 2 updates Claude files', sorted(x.name for x in Path(u.HERE).iterdir()) == files)
+    with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         invoke(u,lambda:u.main(['install-tp.py']),[])
+        if previous:
+            if version != 'R2.1.2':
+                verify('user project mode retained', 'local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
+                # Only the new file-tool group is added. Existing groups stay as they were.
+                expected = json.loads(json.dumps(existing))
+                expected['hooks']['PreToolUse'].append({"matcher":"Edit|Write|MultiEdit|NotebookEdit",
+                                                        "hooks":[{"type":"command","command":u.HOOK_COMMAND}]})
+                verify('only the file-tool hook added on upgrade', json.loads(settings.read_text()) == expected)
+            verify('key and access retained', key_before == Path(u.KEY).read_bytes() and state_before == u.load_state())
+            cfg = json.loads(settings.read_text())
+            verify('hooks and permissions retained', cfg['hooks']['SessionStart'][0] == custom and cfg['permissions'] == perms)
+            invoke(u,lambda:u.main(['install-tp.py']),[])
+            verify('repeat user setup after upgrade', json.loads(settings.read_text()) == cfg)
     verify('user content retained, no new history copies',Path(u.CLAUDE_MD).read_text().startswith('UNRELATED_USER_TEXT\n') and not list((W/'client').rglob('*.bak*')))
     sshbase=['ssh','-F',u.CONF,'-o','ControlMaster=no','-o','ControlPath=none']
     for alias,h,pt in [('tp-hop1',J,jp),('tp-gpu','127.0.0.1',entry)]:
@@ -240,6 +307,16 @@ def test():
     (remote/'fixture.txt').write_text(tag+'\n')
     (remote/'.tp/logs/audit.log').write_text(tag+'\n')
     env={**os.environ,'TP_SSH':' '.join(sshbase),'TP_BASE':str(remote.parent)}
+    verify('default auto', 'auto' in run([tp,'mode','show'], env=env,cwd=local).stdout)
+    refused=run([tp,'mode','local'],env=env,cwd=local,check=False)
+    verify('mode change needs a terminal', refused.returncode==2 and 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
+    typed([tp,'mode','local'],env=env,cwd=local)
+    refused=run([tp,'sh','cat fixture.txt'],env=env,cwd=local,check=False)
+    verify('local refuses even with a working channel', refused.returncode==2 and tag not in refused.stdout and 'local' in refused.stderr)
+    typed([tp,'mode','gpu'],env=env,cwd=local)
+    verify('gpu uses the live endpoint', tag in run([tp,'sh','cat fixture.txt'],env=env,cwd=local).stdout)
+    typed([tp,'mode','auto'],env=env,cwd=local)
+    verify('auto restored', 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
     for args in [['sh','cat fixture.txt'],['log','audit'],['sh','cat fixture.txt 1>&2']]:
         z=run([tp,*args],env=env,cwd=local)
         verify('tp '+args[0],tag in z.stdout+z.stderr)
@@ -248,6 +325,9 @@ def test():
     verify("user Python command", arbitrary.stdout.strip() == "63")
     failure = run([tp, 'sh', 'exit 7'], env=env, cwd=local, check=False)
     verify("program exit status", failure.returncode == 7)
+    (remote/'data'/'approved-v1').mkdir(parents=True)
+    verify('tp data finds a project dataset',str(remote/'data'/'approved-v1') in run([tp,'data','approved-v1'],env=env,cwd=local).stdout)
+    verify('missing dataset does not imply missing backup', '備份' in run([tp,'data','not-in-container'],env=env,cwd=local).stdout)
     # This proves actual bytes can travel over SFTP. Test rsync independently below.
     payload = local / 'sample.bin'
     payload.write_bytes(bytes(range(256)) * 32)
@@ -263,7 +343,8 @@ def test():
         print('SKIP rsync data transfer: no rsync. Use already staged files for run, bg and wait.')
         bindir=W/'bin';bindir.mkdir()
         stub=bindir/'rsync'
-        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TP_LAB_ARGS"\n')
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TP_LAB_ARGS"\n'
+                        'case " $* " in *" --stats "*) echo "Total transferred file size: 0 bytes";; esac\n')
         stub.chmod(0o700)
         env['PATH']=str(bindir)+os.pathsep+env['PATH']
         args_file = W / "rsync-args"
@@ -294,6 +375,12 @@ def test():
         (local/"data"/"item").write_text("PUSH-OK")
         run([tp,"push","data"],env=env,cwd=local)
         verify("actual push",(remote/"data/item").read_text()=="PUSH-OK")
+        with (local/"data"/"oversize").open("wb") as fd:
+            fd.truncate(1024**3)
+        blocked=run([tp,"push","data"],env=env,cwd=local,check=False)
+        verify("real rsync refuses 1 GiB before upload over SSH", blocked.returncode == 2 and
+               '1073741824' in blocked.stderr and '是否請 GPU' in blocked.stderr and not (remote/"data/oversize").exists())
+        # data/ is excluded by default. An ordinary project run still works.
         (remote/'outputs').mkdir()
         (remote/'outputs/report.txt').write_text('RESULT-OK')
         run([tp,'pull','outputs/report.txt'],env=env,cwd=local)
@@ -335,9 +422,12 @@ def available(ip,port):
 
 
 if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2 or R2.2.1 tp-claude.zip for an upgrade rehearsal')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)
-        try:test()
+        try:test(args.upgrade_from)
         except Exception:
             for f in W.glob('*.log'): print(f.name, f.read_text()[-420:])
             raise

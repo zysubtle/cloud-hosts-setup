@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import unittest
@@ -360,6 +361,11 @@ class FirstRun(unittest.TestCase):
             self.assertNotIn("<",line)
             subprocess.run(["sh","-n"],input=line,text=True,check=True)
         self.assertIn("PermitRemoteOpen=",lines[-1])
+        # OpenSSH 8.7–9.1 drop the first entry. After that loss all four sites must remain.
+        allowed=shlex.split(lines[-1].split("PermitRemoteOpen=",1)[1])[0].split()
+        self.assertEqual(allowed[0],allowed[1])
+        self.assertEqual(set(allowed[1:]),set(g.APT_SITES.split()))
+        self.assertEqual(len(allowed[1:]),4)
 
     def test_bad_runtime_data_preserved(self):
         g=self.g
