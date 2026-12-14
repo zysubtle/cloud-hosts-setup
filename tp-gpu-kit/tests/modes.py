@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R2.2.3 integration tests. Isolated homes, real client scripts, no external SSH."""
+"""R2.2.4 integration tests. Isolated homes, real client scripts, no external SSH."""
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
@@ -117,17 +117,67 @@ class Modes(unittest.TestCase):
         self.tp = self.home/".local/bin/tp"
 
     def test_default_no_writes_or_network(self):
-        self.assertIn("auto", self.cli("mode", "show"))
-        self.assertIn("auto", self.event()["additionalContext"])
+        shown = self.cli("mode", "show")
+        self.assertIn("目前模式：gpu", shown)
+        self.assertIn("尚未設定，使用預設的 gpu", shown)
+        self.assertIn("tp mode = gpu（預設）", self.event()["additionalContext"])
         self.assertIn("tp mode", self.cli("help"))
+        self.assertNotIn("auto", self.cli("help"))
         self.assertFalse(list(self.home.iterdir()))
         self.assertFalse(self.trace.exists())
 
     def test_menu(self):
-        for key, mode in enumerate(("local", "gpu", "auto"), 1):
-            self.assertIn("目前模式：" + mode, self.mode(stdin=f"X\n{key}\n"))
+        out = self.mode(stdin="0\n")
+        self.assertIn("1. 僅在 Claude 伺服器執行（local）", out)
+        self.assertIn("2. 專案程式在 GPU 容器執行（gpu，預設）", out)
+        self.assertNotIn("3.", out)
+        self.assertNotIn("auto", out)
+        for key, mode in enumerate(("local", "gpu"), 1):
+            out = self.mode(stdin=f"X\n3\n{key}\n")
+            self.assertEqual(out.count("請輸入 1、2 或 0。"), 2)
+            self.assertIn("目前模式：" + mode, out)
             self.assertEqual(json.loads(self.db.read_text()), {str(self.root): mode})
         self.assertFalse(self.trace.exists())
+
+    def test_auto_is_gone_and_saved_auto_reads_as_gpu(self):
+        for args, why in ((["auto"], "取消了 auto"), ([], "請輸入 1、2 或 0。")):
+            self.assertIn(why, self.mode(*args, stdin="3\n", ok=not args))
+            self.assertFalse(self.db.exists())
+        # R2.2.3 and earlier could save auto. It reads as gpu, and the next save writes gpu back.
+        other = self.w/"other"
+        fresh = self.w/"fresh"
+        other.mkdir()
+        fresh.mkdir()
+        self.mode("local", cwd=other)
+        self.db.write_text(json.dumps({str(self.root): "auto", str(other): "local"}))
+        shown = self.cli("mode", "show")
+        self.assertIn("目前模式：gpu", shown)
+        self.assertNotIn("尚未設定", shown)
+        self.assertIn("tp mode = gpu。", self.event()["additionalContext"])
+        self.assertEqual(self.event("make")["permissionDecision"], "deny")
+        self.assertEqual(self.event("tp sync"), {})
+        out = sp.check_output(["/usr/bin/python3", "-IB", self.runner, "check", "sync"],
+                              env=self.env, cwd=self.sub, text=True)
+        self.assertEqual(out.strip(), str(self.root))
+        self.mode("local", cwd=fresh)
+        self.assertEqual(json.loads(self.db.read_text()),
+                         {str(self.root): "gpu", str(other): "local", str(fresh): "local"})
+        self.assertFalse(self.trace.exists())
+
+    def test_home_is_not_a_project(self):
+        ctx = self.event(cwd=self.home)["additionalContext"]
+        self.assertIn("tp mode = gpu（預設）", ctx)
+        self.assertIn("家目錄", ctx)
+        self.assertNotIn("家目錄", self.event()["additionalContext"])
+        for cmd in ("cd ../my\\ projects/project", "mkdir new-project", "git clone https://example.org/r.git",
+                    "rm -rf old-project", "ls -la"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd, cwd=self.home), {})
+        for cmd in ("chmod -R 700 .", "mv .config .config-old", "rm -rf .local", "python3 a.py"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd, cwd=self.home)["permissionDecision"], "deny")
+        self.assertIn("專案目錄", self.mode("local", cwd=self.home, ok=False))
+        self.assertFalse(self.db.exists())
 
     def test_menu_cancel_invalid_and_eof(self):
         self.mode("local")
@@ -163,11 +213,12 @@ class Modes(unittest.TestCase):
         second.mkdir()
         self.mode("local")
         self.mode("gpu", cwd=other)
-        self.assertIn("gpu", self.cli("mode", "show", cwd=other))
-        self.assertIn("auto", self.cli("mode", "show", home=second))
-        self.mode("gpu", home=second)
-        self.assertIn("local", self.cli("mode", "show"))
-        self.assertIn("gpu", self.cli("mode", "show", home=second))
+        self.assertIn("目前模式：gpu", self.cli("mode", "show", cwd=other))
+        self.assertIn("使用預設的 gpu", self.cli("mode", "show", home=second))
+        self.mode("local", home=second, cwd=other)
+        self.assertIn("目前模式：local", self.cli("mode", "show"))
+        self.assertIn("目前模式：local", self.cli("mode", "show", home=second, cwd=other))
+        self.assertIn("目前模式：gpu", self.cli("mode", "show", cwd=other))
         self.mode("local", cwd=self.home, ok=False)
 
     def test_plain_subfolder_inherits_without_extending_transfers(self):
@@ -210,12 +261,13 @@ class Modes(unittest.TestCase):
         self.assertEqual(self.event("tp mode show"), {})
 
     def test_offline_gpu_has_no_local_fallback(self):
-        self.mode("gpu")
+        # No setting means gpu: no local fallback either.
         for args in (["run", "touch never"], ["bg", "demo", "touch never"], ["sh", "touch never"]):
             self.cli(*args, ok=False)
         self.assertEqual(len(self.trace.read_text().splitlines()), 3)
         self.assertFalse((self.root/"never").exists())
-        self.mode("auto")
+        self.assertFalse(self.db.exists())
+        self.mode("gpu")
         self.cli("run","touch never",ok=False)
         self.assertEqual(len(self.trace.read_text().splitlines()), 4)
         self.assertFalse((self.root/"never").exists())
@@ -251,29 +303,74 @@ class Modes(unittest.TestCase):
                 self.assertEqual(self.event(cmd), {})
         self.assertEqual(self.event("cmd", tool="Edit"), {})
 
-    def test_mode_change_is_manual_and_auto_is_permissive(self):
+    def test_default_gpu_allows_file_commands_but_no_programs(self):
+        self.assertIn("tp mode = gpu（預設）", self.event()["additionalContext"])
+        self.assertIn("mkdir", self.event()["additionalContext"])
+        allowed = ("mkdir -p outputs/plots", "rmdir empty", "touch notes.md", "rm -rf build", "mv a.py b.py",
+                   "cp -r src backup", "ln -s ../shared data", "chmod +x run.sh", "cd ..", "cd",
+                   "git init", "git init -q sub", "git clone https://example.org/repo.git",
+                   "git clone -b dev --depth 1 https://example.org/repo.git work",
+                   "cp ~/.config/other.json .", "mkdir -p ~/.local/share/x", "rm -rf 'my tp'",
+                   "mkdir -p src/{models,data}", "rm -rf ~/.cache/{pip,torch}", "mkdir -p runs/exp{1..3}",
+                   "rm -rf ckpt/{01..10..3}", "touch {a..c}.txt")
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        programs = ("python3 a.py", "sed -i s/a/b/ main.c", "find . -name '*.pyc' -delete", "tar xf a.tar",
+                    "unzip a.zip", "mkdir a && cd a", "rm -rf build; make", "cp a b | sh", "cd src && make",
+                    "git clone -u ./x https://example.org/r.git", "git clone --upload-pack=./x u",
+                    "git clone --template=./t u", "git clone -c core.sshCommand=./x u",
+                    "git clone --config=core.fsmonitor=./x u", "git init --template ./t", "git config core.pager x")
+        for cmd in programs:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
+        (self.home/".config").mkdir()        # as on a real account; the mode store itself is not there yet
+        tp_files = ("rm -rf ~/.config", "rm ~/.local/bin/tp", "cp x ~/.local/bin/", "mv ~/.local/bin/tp-mode.py .",
+                    "ln -sf ./x ~/.local/bin/tp", "chmod -R 755 ~", "rm -rf ~/.c*", "rm -rf /",
+                    "rm -rf ~/.{config,cache}", "mv ~/.{cfg,con{f,fig}} x", "rm -rf ~/{.,x}local",
+                    "cp --target-directory=~/.local/bin x", "mv -t ~/.local/bin x", f"touch {self.home}/.config/tp/x",
+                    "rm -rf ~/.conf{i..i}g", "rm -rf ~/.loca{k..m}", "rm ~/.local/bin/t{o..q}",
+                    "rm x{0..99999999999999999999999}",    # too many words to check: refused, not crashed
+                    "rm -rf ~-", "cp notes.md ~", "mv a.txt ~/")      # the home folder holds the tp files
+        for cmd in tp_files:
+            with self.subTest(cmd=cmd):
+                result = self.event(cmd)
+                self.assertEqual(result["permissionDecision"], "deny")
+                self.assertIn("tp 程式", result["permissionDecisionReason"])
+        local_bin = self.home/".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        for name in ("tp", "tp-mode.py"):         # as installed, so that * finds them
+            (local_bin/name).touch()
+        for cmd in ("rm ~+/tp", "rm tp", "chmod 000 .", "rm *"):
+            with self.subTest(cmd=cmd, cwd=local_bin):
+                self.assertIn("包含它們的資料夾", self.event(cmd, cwd=local_bin)["permissionDecisionReason"])
+        self.assertFalse(self.db.exists())
+
+    def test_mode_change_is_manual_and_local_is_permissive(self):
         self.assertEqual(self.event("tp mode gpu")["permissionDecision"], "deny")
+        self.assertEqual(self.event("make")["permissionDecision"], "deny")
+        self.mode("local")
+        self.assertIn("tp mode = local", self.event()["additionalContext"])
         self.assertEqual(self.event("python3 -m pytest && echo done"), {})
+        self.assertEqual(self.event("make"), {})
         self.mode("gpu")
         self.assertEqual(self.event("make")["permissionDecision"], "deny")
-        self.mode("auto")
-        self.assertIn("auto", self.event()["additionalContext"])
-        self.assertEqual(self.event("make"), {})
 
     def test_bad_mode_config_does_not_fall_back(self):
         self.mode("local")
-        for text in ("{", "[]", '{"/tmp":"other"}', '{"relative":"gpu"}',
-                     '{"/x":"gpu","/x":"auto"}'):
+        for text in ("{", "[]", '{"/tmp":"other"}', '{"relative":"gpu"}', '{"/x":"Auto"}',
+                     '{"/x":"gpu","/x":"local"}'):
             self.db.write_text(text)
-            self.mode("auto", ok=False)
+            self.mode("gpu", ok=False)
             self.cli("sync", ok=False)
             self.assertEqual(self.db.read_text(), text)
         self.assertIn("modes.json", self.event()["additionalContext"])
+        self.assertIn("不會改用預設的 gpu", self.event()["additionalContext"])
         self.assertEqual(self.event("pytest")["permissionDecision"], "deny")
         self.assertFalse(self.trace.exists())
-        for cmd in ("tp sync", "python3 test.py", "tp mode auto", "ls; make"):
+        for cmd in ("tp sync", "python3 test.py", "tp mode gpu", "ls; make", "rm ~/.local/bin/tp"):
             self.assertIn("modes.json", self.event(cmd)["permissionDecisionReason"])
-        for cmd in ("git status", "ls -la", "cat main.c", "tp mode show"):
+        for cmd in ("git status", "ls -la", "cat main.c", "tp mode show", "mkdir -p outputs", "mv a b"):
             self.assertEqual(self.event(cmd), {})
 
     def test_links_rejected(self):
@@ -339,18 +436,18 @@ class Modes(unittest.TestCase):
             out = self.cli("mode", *args, ok=False)
             self.assertIn("終端", out)
             self.assertNotIn("請輸入選項", out)
-        self.assertIn("目前模式：auto", self.cli("mode", ok=False))
-        r = sp.run(["/bin/sh", self.tp, "mode", "auto"], stdin=sp.DEVNULL, env=self.env, cwd=self.root,
+        self.assertIn("目前模式：gpu", self.cli("mode", ok=False))
+        r = sp.run(["/bin/sh", self.tp, "mode", "local"], stdin=sp.DEVNULL, env=self.env, cwd=self.root,
                    capture_output=True, text=True, timeout=7)
         self.assertEqual(r.returncode, 2)
         self.assertFalse(self.db.exists())
-        self.assertIn("auto", self.cli("mode", "show"))
-        self.mode("gpu")
-        self.assertIn("目前模式：gpu", self.cli("mode", "show"))
+        self.assertIn("尚未設定", self.cli("mode", "show"))
+        self.mode("local")
+        self.assertIn("目前模式：local", self.cli("mode", "show"))
         # A terminal opened by Claude Code (script, expect ...) is not the user's.
-        out = self.mode("local", ok=False, CLAUDECODE="1")
+        out = self.mode("gpu", ok=False, CLAUDECODE="1")
         self.assertIn("Claude Code", out)
-        self.assertIn("目前模式：gpu", self.cli("mode", "show"))
+        self.assertIn("目前模式：local", self.cli("mode", "show"))
 
     def test_no_fake_terminal_for_tp_in_any_mode(self):
         fake = ("script -qc 'tp sync' /dev/null", "cd src && script -q -c \"tp push data\" /dev/null",
@@ -362,11 +459,11 @@ class Modes(unittest.TestCase):
                 "python3 - <<'EOF'\nimport pexpect\npexpect.spawn('tp sync')\nEOF",
                 "ssh -tt localhost 'cd /p && tp sync'", "ssh -o RequestTTY=force localhost tp sync")
         plain = ('git commit -m "tp: fix script"', "grep -rn script tp/", "tmux ls", "screen -ls",
-                 "rg -n 'pty.spawn' src", 'tp run "python -c \'import pty\'"', "ssh -T git@example.org")
-        for value in ("auto", "gpu", "local", "broken"):
+                 "rg -n 'pty.spawn' src", "ssh -T git@example.org", "mv tp tp-old")
+        for value in ("default", "gpu", "local", "broken"):
             if value == "broken":
                 self.db.write_text("{")
-            else:
+            elif value != "default":
                 self.mode(value)
             for cmd in fake:
                 with self.subTest(mode=value, cmd=cmd):
@@ -374,10 +471,14 @@ class Modes(unittest.TestCase):
                     self.assertEqual(result["permissionDecision"], "deny")
                     if value != "broken":
                         self.assertIn("模擬終端", result["permissionDecisionReason"])
-            if value == "auto":
-                for cmd in plain:
-                    with self.subTest(mode=value, cmd=cmd):
-                        self.assertEqual(self.event(cmd), {})
+            for cmd in plain:
+                with self.subTest(mode=value, cmd=cmd):
+                    result = self.event(cmd)
+                    self.assertNotIn("模擬終端", result.get("permissionDecisionReason", ""))
+                    if value == "local":
+                        self.assertEqual(result, {})
+            if value in ("default", "gpu"):
+                self.assertEqual(self.event('tp run "python -c \'import pty\'"'), {})
 
     def test_gpu_quoting_rules(self):
         self.mode("gpu")
@@ -402,8 +503,9 @@ class Modes(unittest.TestCase):
     def test_mode_change_text_is_manual_in_every_mode(self):
         commands = ("cd . && tp mode auto", "sh -c 'tp mode gpu'", "script -qc \"tp mode local\" /dev/null",
                     "python3 ~/.local/bin/tp-mode.py mode auto", "x=1; tp 'mode' 'auto'", "tp mode")
-        for value in ("auto", "local", "gpu"):
-            self.mode(value)
+        for value in ("default", "local", "gpu"):
+            if value != "default":
+                self.mode(value)
             for cmd in commands:
                 with self.subTest(mode=value, cmd=cmd):
                     result = self.event(cmd)
@@ -464,20 +566,24 @@ class Modes(unittest.TestCase):
             for tool, data in allowed:
                 with self.subTest(tool=tool, data=data, broken=broken):
                     self.assertEqual(self.event(tool=tool, tool_input=data), {})
-        self.db.write_text(json.dumps({str(self.root): "auto"}))
-        for cmd in ("rm ~/.config/tp/modes.json", "echo {} > ~/.config/tp/modes.json", "mv ~/.config/tp x",
-                    "sed -i s/local/auto/ ~/.config/tp/modes.json", "chmod 777 ~/.config/tp",
-                    "python3 ~/.local/bin/tp-mode.py check sync"):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
-        for cmd in ("cat ~/.config/tp/modes.json", "ls -la ~/.config/tp", "grep -rn '.config/tp' src"):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(self.event(cmd), {})
+        for value in ("local", "gpu"):
+            self.db.write_text(json.dumps({str(self.root): value}))
+            for cmd in ("rm ~/.config/tp/modes.json", "echo {} > ~/.config/tp/modes.json", "mv ~/.config/tp x",
+                        "sed -i s/local/gpu/ ~/.config/tp/modes.json", "chmod 777 ~/.config/tp",
+                        "python3 ~/.local/bin/tp-mode.py check sync", "rm ~/.local/bin/tp", "mv ~/.config ~/.cfg",
+                        "cp ./tp ~/.local/bin/tp", "ln -sf ~/x ~/.local/bin/tp-mode.py", "rm -rf ~/.local/bin"):
+                with self.subTest(mode=value, cmd=cmd):
+                    self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
+            self.assertEqual(self.event("rm -rf .config/tp", cwd=self.home)["permissionDecision"], "deny")
+            for cmd in ("cat ~/.config/tp/modes.json", "ls -la ~/.config/tp", "grep -rn '.config/tp' src",
+                        "mkdir -p ~/.config/other", "rm -rf build"):
+                with self.subTest(mode=value, cmd=cmd):
+                    self.assertEqual(self.event(cmd), {})
 
     def test_mode_store_errors_are_specific(self):
         self.mode("local")
         good = self.db.read_text()
-        cases = (("{", "第 1 行"), ('{\n"a":', "第 2 行"), ("[]", "內容不符"), ('{"/x":"gpu","/x":"auto"}', "重複"),
+        cases = (("{", "第 1 行"), ('{\n"a":', "第 2 行"), ("[]", "內容不符"), ('{"/x":"gpu","/x":"local"}', "重複"),
                  (b"\xff\xfe", "UTF-8"), ('{"/x":"fast"}', "內容不符"))
         for text, why in cases:
             with self.subTest(text=text):
@@ -502,7 +608,7 @@ class Modes(unittest.TestCase):
         self.assertIn("不是一般檔案", self.cli("sync", ok=False))
         self.assertIn("不是一般檔案", self.event()["additionalContext"])
         self.db.rmdir()
-        self.assertIn("auto", self.cli("mode", "show"))
+        self.assertIn("使用預設的 gpu", self.cli("mode", "show"))
         self.assertFalse(self.trace.exists())
 
     def test_upgrade_adds_file_tool_hook_and_keeps_user_hooks(self):

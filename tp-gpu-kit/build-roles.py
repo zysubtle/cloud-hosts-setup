@@ -26,9 +26,9 @@ ROLES = {
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
-# R2.2.3 changes only the Claude role. The Switch, GPU and build archives stay byte-for-byte
+# R2.2.3 and R2.2.4 change only the Claude role. The Switch, GPU and build archives stay byte-for-byte
 # identical to R2.2.2, and the jump archive to R2.1.2.
-RELEASE = {role: {"jump": "R2.1.2", "claude": "R2.2.3"}.get(role, "R2.2.2") for role in ROLES}
+RELEASE = {role: {"jump": "R2.1.2", "claude": "R2.2.4"}.get(role, "R2.2.2") for role in ROLES}
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -85,19 +85,21 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
 
-## 從 R2.1.2、R2.2、R2.2.1 或 R2.2.2 升級至 R2.2.3
+## 從 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 升級至 R2.2.4
 
-若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令，換上新的 tp 和 CLAUDE.md 規則。程式會保留相容的設定、金鑰和專案模式，在 ~/.claude/settings.json 補上缺少的個人 Hooks（R2.2.2 新增編輯工具的檢查；R2.2.3 沒有新增，從 R2.2.2 升級時不會改動 settings.json），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。Switch、GPU、構建機和跳板不用更新。
+若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令，換上新的 tp 和 CLAUDE.md 規則。程式會保留相容的設定、金鑰和專案模式（原本設成 auto 的專案當作 gpu），在 ~/.claude/settings.json 補上缺少的個人 Hooks（R2.2.2 新增編輯工具的檢查；R2.2.3、R2.2.4 沒有新增，從 R2.2.2 以後的版本升級時不會改動 settings.json），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。Switch、GPU、構建機和跳板不用更新。
 
-## R2.2.3 的變動
+## R2.2.4 的變動
 
-資料集放在 GPU 端，這台留程式和文件，結果按需拉回。上傳（tp sync、run、bg、push、prune --yes）和 `tp pull` 都取消大小上限。新增 `tp import-script`，為公開資料集產生下載匯入腳本，交給 GPU 管理員；腳本先傳到暫存目錄，傳完才改名成容器看得到的 /data/<名稱>，同名已存在時停止；匯入時產生檔案清單（每個檔案的 SHA-256）並印出摘要值。新增 `tp data --verify <名稱> <摘要值>`，在容器裡逐一核對 /data 的資料集。`tp mode` 由 Claude Code 執行時一律不能切換。
+預設模式改為 gpu，取消 auto：沒有設定的專案，專案程式（含編譯、測試，只需要 CPU 的也一樣）一律經 tp 在 GPU 容器執行，原本設成 auto 的專案也當作 gpu。只在這台處理的專案改用 `tp mode local`。gpu 模式的 Claude 在這台除了讀寫檔案和 Git，也可以整理檔案（cd、mkdir、rmdir、touch、rm、mv、cp、ln、chmod）和用 git init、git clone 建立專案，但碰到 ~/.config/tp、tp 程式本身或包含它們的資料夾（例如家目錄）的仍會被擋下。在家目錄開啟 Claude Code 時，SessionStart 會提示先進入專案資料夾。
+
+從 R2.2.2 以前升級的，另見 R2.2.3 的變動：上傳和 `tp pull` 取消大小上限，新增 `tp import-script` 和 `tp data --verify`（說明見下方「要用資料集時」）。
 
 ## 選擇專案的執行位置
 
-由使用者本人在 Claude 伺服器的專案根目錄，於終端執行 `tp mode`。選 1 僅 Claude、2 僅 GPU 容器、3 按需（預設）、0 不改。也可用 `tp mode local`、`tp mode gpu`、`tp mode auto`，以 `tp mode show` 查詢。沒有終端時（例如由 Claude Code 執行）只能查詢，不能切換。切換後重新開啟 Claude Code。設定只存於該帳號的 ~/.config/tp/modes.json。非 Git 專案若要跨目錄使用，請先在根目錄建立 .tp-project。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
+沒有設定的專案是 gpu。要改時由使用者本人在 Claude 伺服器的專案根目錄，於終端執行 `tp mode`。選 1 僅在 Claude 伺服器執行（local）、2 專案程式在 GPU 容器執行（gpu，預設）、0 不改。也可用 `tp mode local`、`tp mode gpu`，以 `tp mode show` 查詢。沒有終端時（例如由 Claude Code 執行）只能查詢，不能切換。切換後重新開啟 Claude Code。設定只存於該帳號的 ~/.config/tp/modes.json。非 Git 專案若要跨目錄使用，請先在根目錄建立 .tp-project。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
 
-local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code、編輯與 Git 仍在本機；交給容器的指令含 $ 或反引號時整段用單引號。啟用 Claude Code 的 SessionStart 和 PreToolUse Hooks 可提醒和阻擋常見誤操作，並防止 Claude 修改 ~/.config/tp；普通終端的任意指令不會自動轉送。首次同步須另外確認。切換模式不會停止或搬移既有工作。
+local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code、編輯、整理檔案與 Git 仍在本機；交給容器的指令含 $ 或反引號時整段用單引號。啟用 Claude Code 的 SessionStart 和 PreToolUse Hooks 可提醒和阻擋常見誤操作，並防止 Claude 修改 ~/.config/tp；普通終端的任意指令不會自動轉送。首次同步須另外確認。切換模式不會停止或搬移既有工作。
 
 ## 要用資料集時
 
@@ -228,5 +230,5 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.3 distribution: Claude R2.2.3, jump R2.1.2, others R2.2.2)."
+    print(f"Created {len(ROLES)} independent archives (R2.2.4 distribution: Claude R2.2.4, jump R2.1.2, others R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

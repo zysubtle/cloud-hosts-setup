@@ -1,42 +1,41 @@
 # cloud-hosts-setup
 
-## tp-gpu-kit R2.2.3
+## tp-gpu-kit R2.2.4
 
-[下载 Mac 管理包](releases/tp-gpu-r2.2.3-mac.zip?raw=true) · [单独下载 Claude 角色包](tp-gpu-kit/packages/tp-claude.zip?raw=true) · [安装与升级](tp-gpu-r2.2.3-mac/README.md) · [用户手册](tp-gpu-kit/手冊-用戶.md) · [安装复核记录](tp-gpu-r2.2.3-mac/INSTALL-REVIEW.md)
+[下载 Mac 管理包](releases/tp-gpu-r2.2.4-mac.zip?raw=true) · [单独下载 Claude 角色包](tp-gpu-kit/packages/tp-claude.zip?raw=true) · [安装与升级](tp-gpu-r2.2.4-mac/README.md) · [用户手册](tp-gpu-kit/手冊-用戶.md) · [安装复核记录](tp-gpu-r2.2.4-mac/INSTALL-REVIEW.md)
 
-同事在 Claude 服务器的终端进入项目目录，运行 `tp mode` 选择项目程序的执行位置。切换须由本人在终端执行，Claude Code 只能用 `tp mode show` 查询。模式按个人账号和项目绝对路径保存，设置与查询均不联网、不上传文件、不修改项目。子目录另有 `.git` 或 `.tp-project` 而未单独设置时，沿用上层目录的模式。切换后请重新打开 Claude Code。
+R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需选择的 `auto`。没有设置或原来设为 `auto` 的项目都是 `gpu`；极少数只在 Claude 服务器处理的项目，由同事本人在终端进入项目目录执行 `tp mode local`（或运行 `tp mode` 选 1）。切换须由本人在终端执行，Claude Code 只能用 `tp mode show` 查询。模式按个人账号和项目绝对路径保存，设置与查询均不联网、不上传文件、不修改项目。子目录另有 `.git` 或 `.tp-project` 而未单独设置时，沿用上层目录的模式。切换后请重新打开 Claude Code。
 
 | 选择 | 命令 | 程序执行位置 |
 | --- | --- | --- |
 | 1 | `tp mode local` | 仅 Claude 服务器。`tp` 在连接前拒绝所有远端操作。 |
-| 2 | `tp mode gpu` | 仅 GPU 容器，包括编译、测试和 CPU 任务。Claude Code、编辑和 Git 保留在 Claude 服务器。 |
-| 3 | `tp mode auto` | 默认按需选择。轻量测试留在 Claude 服务器，GPU 或耗时计算交给容器。 |
+| 2 | `tp mode gpu` | 默认。项目程序都在 GPU 容器执行，包括编译、测试和只需 CPU 的任务。Claude Code、编辑、整理文件和 Git 保留在 Claude 服务器。 |
 | 0 | 直接回车也可 | 退出菜单，保留原模式。 |
 
-`gpu` 模式用 Claude Code 的 `SessionStart` 和 `PreToolUse` Hooks 提醒并阻止常见的 Bash 误操作，各模式都阻止 Claude 修改 `~/.config/tp`。交给容器的命令含 `$` 或反引号时，整段用单引号，例如 `tp run 'echo $HOME'`。连接失败时应停止。普通终端仍需明确使用 `tp run "命令"` 在容器执行。初次同步请先核对 `tp info` 并征得同意，再执行 `tp sync`。
+`gpu` 模式用 Claude Code 的 `SessionStart` 和 `PreToolUse` Hooks 提醒并阻止常见的 Bash 误操作：本机只放行 `tp`、只读命令、整理文件（`cd`、`mkdir`、`mv`、`cp`、`rm` 等）和 Git（含 `git init`、`git clone`）。各模式都阻止 Claude 修改 `~/.config/tp` 和 tp 程序。交给容器的命令含 `$` 或反引号时，整段用单引号，例如 `tp run 'echo $HOME'`。连接失败时应停止，不改在本机执行。普通终端仍需明确使用 `tp run "命令"` 在容器执行。初次同步请先核对 `tp info` 并征得同意，再执行 `tp sync`。
 
 ### GPU 端需要数据时
 
-1. **数据放在 GPU 端。** 原始数据和用到数据的计算都在 GPU 端，Claude 服务器保留代码和文档，结果按需用 `tp pull` 拉回。要让某个文件夹下的项目都只在 GPU 容器计算，同事在该上层文件夹执行一次 `tp mode gpu`；默认的 `auto` 不变。
+1. **数据放在 GPU 端。** 原始数据和用到数据的计算都在 GPU 端，Claude 服务器保留代码和文档，结果按需用 `tp pull` 拉回。默认的 `gpu` 已经是这样：项目程序都经 `tp` 在 GPU 容器执行。
 2. **先查已有副本。** 在 Claude 服务器的项目目录执行 `tp data ecg-v2`（替换为实际名称）。会按名称检查容器的 `/data` 和当前项目的 `data`，首次同步前也能查。它列出文件数和大小。`/data` 的数据集首次使用前，用 `tp data --verify ecg-v2 <摘要值>` 在容器里逐一核对每个文件的 SHA-256，摘要值由 GPU 管理员导入后回复；相符后直接使用，不再重传。查不到时先核对 GPU 端的企业备份。公开数据集优先请 GPU 管理员在 GPU 端从官方来源下载、校验后导入：用 `tp import-script <名称> <官方网址> <SHA-256> …` 生成下载导入脚本（压缩包要解开时在名称前加 `--extract`，官方没有校验值时填 `-`），交给 GPU 管理员。这个命令只在本机生成文件，不联网、不通知任何人。计算容器保持离线。
 3. **只有 Claude 服务器有的数据才上传。** 首次同步前先用 `tp info` 核对本机范围，同事同意后才 `tp sync`。项目根目录的 `data/` 不会自动同步，用 `tp push data/ecg-v2` 上传，上传前须先问同事。上传没有大小上限：`tp sync`、`tp run`、`tp bg`、`tp push` 和 `tp prune --yes` 直接传，不预先试算，也不中途询问。想先知道要传多少，可用 `tp sync --check` 或 `tp push --check data/ecg-v2`，比对会向容器发送文件清单，不上传内容。手动上传前须已完成项目首次同步。中断后再执行一次：传完的文件不重传，没传完的那个文件从头再传。容器磁盘由所有同事共用，多人要用的数据请管理员导入共用的 `/data`。
 4. **导入后直接使用。** 管理员回复路径、版本和摘要值后，先用 `tp data --verify <名称> <摘要值>` 核对，相符再使用。示例为 `tp run "python train.py --data /data/ecg-v2"`。本地副本留在项目根目录 `data/` 下或加入 `.tpignore`，避免重复同步。`local` 模式禁止所有远端查询和传输。
 5. **拉回结果不限大小。** `tp pull` 只在 Claude 服务器磁盘拉完会剩不到 1 GB，或读不到剩余空间时拒绝。旧版的 `--big` 仍可加，不起作用。只拉需要的文件，模型权重和原始数据留在容器里使用。
 
-### 已部署 R2.1.2、R2.2、R2.2.1 或 R2.2.2
+### 已部署 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3
 
 只更新 Claude 角色。跳板角色包与 R2.1.2 完全相同，Switch、镜像构建机和 GPU 角色包与 R2.2.2 完全相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包），已部署的不必更新或重装。
 
 1. 管理员核对新版 `tp-claude.zip`，在独立新目录解压。进入其中的 `tp-gpu-kit`，执行 `sudo python3 -I claude-side.py claude` 并选 **2**。
-2. 每位同事在 Claude 服务器以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，换上新的 `tp` 和 CLAUDE.md 规则（从 R2.2 或 R2.2.1 升级时会在 `~/.claude/settings.json` 补上编辑工具的 Hook，从 R2.2.2 升级不改动 `settings.json`），在终端进入项目执行 `tp mode`，用 `tp mode show` 核对后重开 Claude Code。
+2. 每位同事在 Claude 服务器以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，换上新的 `tp` 和 CLAUDE.md 规则（从 R2.2 或 R2.2.1 升级时会在 `~/.claude/settings.json` 补上编辑工具的 Hook，从 R2.2.2 或 R2.2.3 升级不改动 `settings.json`）。升级后没有设置或原来设为 `auto` 的项目都是 `gpu`，Claude 不再在 Claude 服务器运行项目程序，请事先告知同事；只在本机处理的项目在终端进入项目执行 `tp mode local`，用 `tp mode show` 核对后重开 Claude Code。
 3. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04（OpenSSH 8.9p1）时，旧版打印的 VM 维护连接命令会挡下 archive.ubuntu.com。之后开维护连接时，改用 [README-IT.md](tp-gpu-kit/README-IT.md)「VM 的維護連線」中第一个网站写两次的命令。
-4. 已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 [GPU 服务器手册](tp-gpu-kit/手冊-GPU伺服器.md)「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
+4. 从 R2.2.2 或更早版本升级时，已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 [GPU 服务器手册](tp-gpu-kit/手冊-GPU伺服器.md)「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
 
-首次部署请使用管理用 Mac 上的 [R2.2.3 分发目录](tp-gpu-r2.2.3-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。
+首次部署请使用管理用 Mac 上的 [R2.2.4 分发目录](tp-gpu-r2.2.4-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。
 
 ### 源码与验证
 
-`tp-gpu-r2.2.3-mac.zip` 的 SHA-256 为 `f16b0cb219ea2205ec275b2504cdf1d099fa36839332cf787aa06c83a8359463`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `9cbe780bf2feb845ebcd822fee888e7bf5df6c14bb120d5966fc8266c920d2dc`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 
@@ -47,6 +46,10 @@ shasum -a 256 -c MANIFEST.sha256
 ```
 
 ### 历史版本
+
+[R2.2.3 Mac 管理包](releases/tp-gpu-r2.2.3-mac.zip?raw=true) · [R2.2.3 部署指南](tp-gpu-r2.2.3-mac/README.md) · [R2.2.3 安装复核](tp-gpu-r2.2.3-mac/INSTALL-REVIEW.md)
+
+`tp-gpu-r2.2.3-mac.zip` 的 SHA-256 为 `f16b0cb219ea2205ec275b2504cdf1d099fa36839332cf787aa06c83a8359463`。
 
 [R2.2.2 Mac 管理包](releases/tp-gpu-r2.2.2-mac.zip?raw=true) · [R2.2.2 部署指南](tp-gpu-r2.2.2-mac/README.md) · [R2.2.2 安装复核](tp-gpu-r2.2.2-mac/INSTALL-REVIEW.md)
 
