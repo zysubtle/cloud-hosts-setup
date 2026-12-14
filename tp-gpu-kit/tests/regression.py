@@ -97,7 +97,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], "R2.1.2" if role == "jump" else "R2.2.2")
+            self.assertEqual(meta["release"], {"jump": "R2.1.2", "claude": "R2.2.3"}.get(role, "R2.2.2"))
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
                                  {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",

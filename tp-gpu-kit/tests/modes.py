@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R2.2.2 integration tests. Isolated homes, real client scripts, no external SSH."""
+"""R2.2.3 integration tests. Isolated homes, real client scripts, no external SSH."""
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
@@ -18,7 +18,10 @@ from unittest.mock import patch
 import zipfile
 
 KIT = Path(__file__).resolve().parents[1]
-ROLES = "up down info data sync run bg log wait ps kill pull push prune sh".split()
+ROLES = "up down info data import-script sync run bg log wait ps kill pull push prune sh".split()
+# Claude Code sets CLAUDECODE for the commands it runs, and tp then treats them as not typed by the user.
+# These tests play the user, also when they are run from Claude Code.
+os.environ.pop("CLAUDECODE", None)
 
 
 class Modes(unittest.TestCase):
@@ -223,10 +226,16 @@ class Modes(unittest.TestCase):
         self.assertIn("tp mode = gpu", ctx)
         self.assertIn("tp info", ctx)
         self.assertIn("tp data", ctx)
-        self.assertIn("1 GB", ctx)
+        self.assertIn("tp data --verify", ctx)                    # verify /data datasets before first use
         self.assertIn("備份", ctx)
         self.assertIn("公開資料", ctx)
-        self.assertIn("未同意", ctx)
+        self.assertIn("tp import-script", ctx)
+        # Data stays on the GPU side; uploads have no size limit but tp push still needs the user's consent.
+        self.assertIn("資料集放在 GPU 端", ctx)
+        self.assertIn("tp push 上傳資料前先問使用者", ctx)
+        self.assertIn("沒有大小上限", ctx)
+        self.assertIn("run_in_background", ctx)
+        self.assertNotIn("1 GB", ctx)
         self.assertNotIn(str(self.root), ctx)
         for cmd in ("python train.py", "make", "pytest", "gcc a.c", "bash train.sh", "./run",
                     "ls; ./run", "git status && make", "tp ps | sh", "tp run foo && make",
@@ -234,8 +243,10 @@ class Modes(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
         for cmd in ("git status", "git diff", "git -C . --no-pager log", "rg test", "cat main.c", "tp info", "tp data ecg-v2", "tp mode show",
+                    "tp data --verify ecg-v2 " + "ab" * 32,
                     "tp sync", 'tp run "make && ./run"', 'tp bg learn "python train.py"',
-                    "tp wait learn", "tp pull outputs/metrics.json"):
+                    "tp wait learn", "tp pull outputs/metrics.json",
+                    "tp import-script --extract mnist https://example.org/m.tar.gz -"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd), {})
         self.assertEqual(self.event("cmd", tool="Edit"), {})
@@ -336,6 +347,37 @@ class Modes(unittest.TestCase):
         self.assertIn("auto", self.cli("mode", "show"))
         self.mode("gpu")
         self.assertIn("目前模式：gpu", self.cli("mode", "show"))
+        # A terminal opened by Claude Code (script, expect ...) is not the user's.
+        out = self.mode("local", ok=False, CLAUDECODE="1")
+        self.assertIn("Claude Code", out)
+        self.assertIn("目前模式：gpu", self.cli("mode", "show"))
+
+    def test_no_fake_terminal_for_tp_in_any_mode(self):
+        fake = ("script -qc 'tp sync' /dev/null", "cd src && script -q -c \"tp push data\" /dev/null",
+                "TERM=xterm /usr/bin/script -qec 'tp prune --yes' /dev/null", "sudo -u me script -c 'tp sync'",
+                "timeout 60 expect -c 'spawn tp sync; expect 選項; send 1\\r'", "tmux new -d 'tp sync'",
+                "tmux send-keys -t main 'tp push data' Enter", "printf '1\\n' | unbuffer -p tp sync",
+                "bash -c \"script -q -c 'tp sync' /dev/null\"", "screen -dm tp push data",
+                "python3 -c \"import pty; pty.spawn(['tp', 'sync'])\"", "socat - EXEC:'tp sync',pty",
+                "python3 - <<'EOF'\nimport pexpect\npexpect.spawn('tp sync')\nEOF",
+                "ssh -tt localhost 'cd /p && tp sync'", "ssh -o RequestTTY=force localhost tp sync")
+        plain = ('git commit -m "tp: fix script"', "grep -rn script tp/", "tmux ls", "screen -ls",
+                 "rg -n 'pty.spawn' src", 'tp run "python -c \'import pty\'"', "ssh -T git@example.org")
+        for value in ("auto", "gpu", "local", "broken"):
+            if value == "broken":
+                self.db.write_text("{")
+            else:
+                self.mode(value)
+            for cmd in fake:
+                with self.subTest(mode=value, cmd=cmd):
+                    result = self.event(cmd)
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    if value != "broken":
+                        self.assertIn("模擬終端", result["permissionDecisionReason"])
+            if value == "auto":
+                for cmd in plain:
+                    with self.subTest(mode=value, cmd=cmd):
+                        self.assertEqual(self.event(cmd), {})
 
     def test_gpu_quoting_rules(self):
         self.mode("gpu")
