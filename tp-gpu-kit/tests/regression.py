@@ -97,7 +97,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], "R2.2.1" if role == "claude" else "R2.1.2")
+            self.assertEqual(meta["release"], "R2.1.2" if role == "jump" else "R2.2.2")
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
                                  {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",
@@ -116,6 +116,8 @@ class Audit(unittest.TestCase):
                 self.assertIn("Subsystem sftp internal-sftp", config)
                 self.assertIn("DisableForwarding yes", config)
                 self.assertEqual(config, (self.kits["build"]/"container/sshd_config").read_text())
+                # The upgrade note for existing hosts repeats the maintenance command verbatim.
+                self.assertIn(mod.vm_ssh_cmd(), (kit/"START.md").read_text())
             if role == "jump":
                 self.assertFalse(hasattr(mod,"claude_role"))
             if role == "build":

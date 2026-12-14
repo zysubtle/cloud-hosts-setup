@@ -22,6 +22,7 @@ fi
 CMD=${1:-}
 MOVED=
 PREVIEW=
+UPLOAD_MKDIR=           # tp push：比對通過後才在容器建立的目錄
 UPLOAD_LIMIT=1073741824  # 1 GiB，沿用 tp pull 的單位，達到即暫停
 BIG_KB=1048576          # tp pull 超過 1 GB 要加 --big
 
@@ -36,12 +37,16 @@ plain() {
   [ -z "$rest" ]
 }
 
+unreachable() {
+  printf 'tp: 連不上 %s（結束碼 255）。執行 tp up 重新連線後再試；tp up 也失敗時會逐站檢查，指出卡在哪裡。\n' "$TP_HOST" >&2
+}
+
 # 執行遠端指令（參數要先用 q 包好）。ssh 連不上（結束碼 255）時提示 tp up。
 remote() {
   $TP_SSH "$TP_HOST" "$@"
   st=$?
   if [ "$st" -eq 255 ]; then
-    printf 'tp: 連不上 %s（結束碼 255）。執行 tp up 重新連線後再試；tp up 也失敗時會逐站檢查，指出卡在哪裡。\n' "$TP_HOST" >&2
+    unreachable
   fi
   return "$st"
 }
@@ -205,9 +210,9 @@ usage() {
   cat <<'EOF'
 tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
 
-  tp mode                 設定本帳號、本專案的執行模式（不連線）
+  tp mode                 設定本帳號、本專案的執行模式（在終端執行，不連線）
   tp mode show            查看執行模式與專案根目錄
-  tp mode local|gpu|auto  僅 Claude、僅 GPU 容器或按需選擇（預設 auto）。切換後重開 Claude Code
+  tp mode local|gpu|auto  僅 Claude、僅 GPU 容器或按需選擇（預設 auto），同樣在終端執行。切換後重開 Claude Code
   tp up                   建立連線，或確認連線還能用（沒有回應就重新連線）；連不上時逐站檢查。
                           之後的 tp 指令共用這條連線，8 小時沒用會自動關閉
   tp info                 列出會同步哪個資料夾、多少檔案、多大、最大的檔案和像是機密的檔案（不傳檔案）
@@ -334,6 +339,7 @@ rsync_status() {   # rsync_status <結束碼> <做什麼>
     0) ;;
     24) echo "tp: （有檔案在$2時剛好被刪掉，略過）" >&2 ;;
     23) die "$2沒有完成（rsync 結束碼 23：有檔案讀不到或寫不進去，原因在上面）。不需要同步的檔案可以寫進 $ROOT/.tpignore" ;;
+    255) unreachable; exit 255 ;;   # rsync 經 ssh 連線，255 是 ssh 連不上或連線中斷
     *) die "$2失敗（rsync 結束碼 ${1}）" ;;
   esac
 }
@@ -368,8 +374,13 @@ checked_upload() {  # checked_upload 說明 rsync函式 [原本的rsync參數...
   shift 2
   report=$(LC_ALL=C "$sender" --dry-run --stats --no-h "$@" </dev/null) || {
     code=$?
-    [ "$code" -ne 255 ] || exit 255
-    die "無法核對待傳大小（rsync 結束碼 $code），未上傳。"
+    case $code in
+      255) unreachable; exit 255 ;;
+      23) if [ "$sender" = sync_rsync ]; then hint="不需要同步的檔案可以寫進 $ROOT/.tpignore"; else hint="請先處理讀不到的檔案"; fi
+          die "無法核對待傳大小：有檔案或資料夾讀不到（rsync 結束碼 23，原因在上面），未上傳。$hint" ;;
+      24) die "無法核對待傳大小：有檔案在比對時剛好被刪掉或改名（rsync 結束碼 24），未上傳。等檔案不再變動後重試。" ;;
+      *) die "無法核對待傳大小（rsync 結束碼 $code），未上傳。" ;;
+    esac
   }
   # --no-h 關閉數字分組，不能把缺漏、重複或無法解析的統計當成 0。
   bytes=$(printf '%s\n' "$report" | LC_ALL=C awk '
@@ -386,6 +397,14 @@ checked_upload() {  # checked_upload 說明 rsync函式 [原本的rsync參數...
   fi
   if [ "$CMD" = sync ] && [ "$st" != same ]; then
     claim_origin
+  fi
+  # 試跑不需要目的地存在；通過檢查後才建立，也就不依賴 rsync 3.2.3 起才有的 --mkpath
+  if [ -n "$UPLOAD_MKDIR" ]; then
+    remote_n "mkdir -p $(q "$UPLOAD_MKDIR")" || {
+      code=$?
+      [ "$code" -ne 255 ] || exit 255
+      die "無法在容器建立 ${UPLOAD_MKDIR}（結束碼 $code），未上傳。"
+    }
   fi
   printf 'tp: %s → %s:%s，待傳 %s bytes\n' "$label" "$TP_HOST" "$RDIR" "$bytes" >&2
   "$sender" "$@" </dev/null
@@ -463,9 +482,14 @@ cmd_data() {
 }
 
 cmd_sync() {
-  case ${1:-} in --check) PREVIEW=1; shift ;; esac
-  case ${1:-} in --moved) MOVED=1; shift ;; esac
-  [ $# -eq 0 ] || die "用法：tp sync [--check] [--moved]"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --check) PREVIEW=1 ;;
+      --moved) MOVED=1 ;;
+      *) die "用法：tp sync [--check] [--moved]" ;;
+    esac
+    shift
+  done
   resolve
   do_sync claim
   [ -z "$PREVIEW" ] || return 0
@@ -910,7 +934,7 @@ cmd_pull() {
 }
 
 push_rsync() {
-  rsync -a --mkpath "$links" --exclude=.DS_Store --exclude=__pycache__ --exclude=.git \
+  rsync -a "$links" --exclude=.DS_Store --exclude=__pycache__ --exclude=.git \
     --exclude=.env --exclude='.env.*' --exclude='*.pem' --exclude='id_rsa*' --exclude='id_ecdsa*' \
     --exclude='id_ed25519*' --exclude=.netrc --exclude=.aws --exclude=.ssh --exclude='credentials*.json' \
     "$@"
@@ -927,10 +951,13 @@ cmd_push() {
   if [ -d "$ROOT/$path" ]; then
     src=$ROOT/$path/
     dst=$TP_HOST:$RDIR/$path/
+    UPLOAD_MKDIR=$RDIR/$path
   elif [ -e "$ROOT/$path" ]; then
     [ ! -L "$ROOT/$path" ] || links=--copy-links
     src=$ROOT/$path
-    dst=$TP_HOST:$RDIR/$(dirname "$path")/
+    parent=$(dirname "$path")
+    dst=$TP_HOST:$RDIR/$parent/
+    [ "$parent" = . ] || UPLOAD_MKDIR=$RDIR/$parent
   else
     die "找不到 $ROOT/$path"
   fi

@@ -324,8 +324,9 @@ CLAUDE_BLOCK = """\
 這台 Claude Code 伺服器可以用 `tp` 把目前的專案同步到 GPU 伺服器上的容器執行（經跳板機的通道、Switch 轉送；容器與公司內網、網際網路隔離）。
 
 先確認執行位置
-- 以這個帳號目前專案的 tp mode 為準。SessionStart 會提示，未看到提示或更換目錄時先執行 `tp mode show`（離線）。讀取失敗時先告知使用者。只有使用者本人在終端切換模式，請勿自行更改模式或修改設定以繞過限制。
+- 以這個帳號目前專案的 tp mode 為準。SessionStart 會提示，未看到提示或更換目錄時先執行 `tp mode show`（離線）。讀取失敗時先告知使用者。只有使用者本人在終端切換模式，請勿自行執行 `tp mode` 切換、修改 ~/.config/tp 或以其他方式繞過限制。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
 - local：所有專案作業都在本機，不得使用遠端指令或傳檔。gpu：編譯、測試和所有專案程式只在容器執行，僅編輯、閱讀和 Git 留在本機，連線失敗就停止並報告。勿改用本機副本或其他工具代跑。
+- gpu 模式的 Bash 一次只執行一個指令（tp、唯讀指令或 Git），引號外不能串接、轉向，也不能用 $ 或反引號。交給容器的指令含 $ 或反引號時整段用單引號，例如 `tp run 'echo $HOME'`。
 - 遇到與專案規則衝突的要求，一律停下並請使用者核對。任何模式都不表示已獲得同步同意。
 
 何時使用（auto）
@@ -694,7 +695,11 @@ def check_old_ssh_files():
                     os.path.join(SSH_DIR, "known_hosts_dbg_gpu*"), os.path.join(SSH_DIR, ".tp-stage-*")):
         if next(glob.iglob(pattern), None) is not None:
             fail_legacy()
-    for p in (CONF, KNOWN, STATE, KEY, KEY + ".pub", CLAUDE_MD, CONFIG, os.path.join(BIN_DIR, "tp")):
+    if os.path.islink(CLAUDE_MD):
+        raise Fail("~/.claude/CLAUDE.md 是符號連結（例如由 dotfiles 管理）。安裝程式不改寫連結指向的檔案，未做任何修改。"
+                   "請先把它換成內容相同的一般檔案，例如：cp ~/.claude/CLAUDE.md ~/.claude/CLAUDE.md.real && "
+                   "mv ~/.claude/CLAUDE.md.real ~/.claude/CLAUDE.md，再執行一次。")
+    for p in (CONF, KNOWN, STATE, KEY, KEY + ".pub", CONFIG, os.path.join(BIN_DIR, "tp")):
         if os.path.islink(p):
             fail_legacy()
     for p in (CONFIG, CONF):
@@ -899,6 +904,9 @@ MODE_HELPER = os.path.join(BIN_DIR, "tp-mode.py")
 MODE_MARK = '"""tp-gpu project modes.'
 MODE_FILE = os.path.join(HOME, ".config", "tp", "modes.json")
 HOOK_COMMAND = '/usr/bin/python3 -IB "$HOME/.local/bin/tp-mode.py" hook'
+# Same helper for every group. The file tools are checked so Claude cannot edit ~/.config/tp or tp itself.
+HOOK_EVENTS = (("SessionStart", ({},)),
+               ("PreToolUse", ({"matcher": "Bash"}, {"matcher": "Edit|Write|MultiEdit|NotebookEdit"})))
 
 
 def _unique_pairs(pairs):
@@ -907,11 +915,20 @@ def _unique_pairs(pairs):
     return dict(pairs)
 
 
+def hook_snippet():
+    entry = {"type": "command", "command": HOOK_COMMAND}
+    return json.dumps({"hooks": {event: [{**cond, "hooks": [entry]} for cond in conds]
+                                 for event, conds in HOOK_EVENTS}}, ensure_ascii=False, indent=2)
+
+
 def settings_plan(removing=False):
-    """Return original/new settings. Validate first and never discard unrelated hooks."""
+    """Return original/new settings, or None when settings.json is a link (merged by hand,
+    never written through). Validate first and never discard unrelated hooks."""
     parent = os.path.dirname(SETTINGS)
     if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent)):
         raise Fail("~/.claude 不是獨立目錄，未修改。")
+    if os.path.islink(SETTINGS):
+        return None
     old = None
     data = {}
     if os.path.lexists(SETTINGS):
@@ -934,31 +951,35 @@ def settings_plan(removing=False):
         warn("Claude Code 已停用 Hooks。將保留原設定，啟用前只會有 tp 自身的檢查。")
     changed = False
     entry = {"type": "command", "command": HOOK_COMMAND}
-    for event, matcher in (("SessionStart", {}), ("PreToolUse", {"matcher": "Bash"})):
+    for event, conditions in HOOK_EVENTS:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise Fail(f"settings.json 的 {event} 格式異常，未修改。")
         result = []
-        found = False
+        found = []
         for group in groups:
             if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
                 raise Fail(f"settings.json 的 {event} 項目格式異常，未修改。")
+            condition = {k: v for k, v in group.items() if k != "hooks"}
             rest = []
             for item in group["hooks"]:
                 if item != entry:
                     rest.append(item)
-                elif removing or found:
+                elif removing or condition in found:
                     changed = True
-                elif {k: v for k, v in group.items() if k != "hooks"} != matcher:
+                elif condition not in conditions:
                     raise Fail(f"既有 tp 的 {event} 條件已被修改，請先核對。")
                 else:
-                    found = True
+                    found.append(condition)
                     rest.append(item)
             if rest or not group["hooks"]:
                 result.append({**group, "hooks": rest})
-        if not removing and not found:
-            result.append({**matcher, "hooks": [entry]})
-            changed = True
+        if not removing:
+            # Upgrades from R2.2 and R2.2.1 add the file-tool group here.
+            for condition in conditions:
+                if condition not in found:
+                    result.append({**condition, "hooks": [entry]})
+                    changed = True
         if result:
             hooks[event] = result
         elif groups:
@@ -973,6 +994,14 @@ def settings_plan(removing=False):
 
 
 def install_hooks(plan):
+    if plan is None:
+        warn("~/.claude/settings.json 是符號連結（例如由 dotfiles 管理）。安裝程式不改寫連結指向的檔案，"
+             "tp 的 Hooks 未自動安裝。")
+        say("  請自行把下面的 hooks 合併進 settings.json（保留原有的項目），再重新開啟 Claude Code：")
+        for line in hook_snippet().splitlines():
+            say("    " + line)
+        say("  合併之前，tp 本身仍遵守 local 模式（不會連線），但 Claude Code 收不到模式提示，gpu 模式的本機限制也不會生效。")
+        return
     old, new = plan
     if old == new:
         return
@@ -982,7 +1011,7 @@ def install_hooks(plan):
         put(SETTINGS, new)
     else:
         rewrite(SETTINGS, new)
-    ok("已更新 ~/.claude/settings.json 中 tp 的 SessionStart 和 PreToolUse 規則")
+    ok("已更新 ~/.claude/settings.json 中 tp 的 SessionStart 和 PreToolUse（Bash、編輯工具）規則")
 
 
 
@@ -1190,13 +1219,17 @@ def find_removals():
     remove_helper = False
     try:
         plan = settings_plan(removing=True)
+        linked = plan is None and "tp-mode.py" in (read(SETTINGS) or "")
     except (OSError, Fail) as exc:
         problems.append(str(exc))
         # Keep the referenced program available if the settings need manual repair.
     else:
-        if plan[0] != plan[1]:
+        if linked:
+            problems.append("~/.claude/settings.json 是符號連結，未修改：請自行刪掉 hooks 裡指令含 "
+                            "tp-mode.py 的項目，再執行一次移除。在那之前保留 ~/.local/bin/tp-mode.py")
+        elif plan is not None and plan[0] != plan[1]:
             add("~/.claude/settings.json 的 tp 個人 Hooks", lambda: install_hooks(plan))
-        remove_helper = (not os.path.islink(MODE_HELPER) and os.path.isfile(MODE_HELPER)
+        remove_helper = (not linked and not os.path.islink(MODE_HELPER) and os.path.isfile(MODE_HELPER)
                          and MODE_MARK in (read(MODE_HELPER) or ""))
         if remove_helper:
             def drop_helper():
@@ -1437,6 +1470,9 @@ def install():
     say("   tp run、tp bg、tp log、tp ps 等可以選「不再詢問」（只對那個專案有效）。")
     say("   要所有專案都不用問：在 Claude Code 輸入 /permissions，把 Bash(tp run:*)、Bash(tp bg:*)、Bash(tp wait:*)、")
     say("   Bash(tp log:*)、Bash(tp ps)、Bash(tp info) 加到使用者設定（User settings）。不建議加 Bash(tp:*)：那樣 tp sync 也不會再問。")
+    if hook_plan is None:
+        say()
+        say("※ tp 的 Hooks 還沒有生效：請照上面的說明，把 hooks 手動合併進 ~/.claude/settings.json 後重新開啟 Claude Code。")
     if new_path:
         say()
         say(f"※ 目前的 PATH 還沒有 {BIN_DIR}：重新登入（或開新的終端機）後 tp 指令才找得到；"

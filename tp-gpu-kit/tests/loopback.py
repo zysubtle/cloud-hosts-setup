@@ -37,6 +37,18 @@ def run(cmd,env=None,cwd=None,check=True):
     return r
 
 
+def typed(cmd,env=None,cwd=None):
+    """Mode changes need a terminal, as when the user types them."""
+    master,slave=pty.openpty()
+    try:
+        r=sp.run([str(x) for x in cmd],cwd=cwd,env=env,stdin=slave,capture_output=True,timeout=12,text=True)
+    finally:
+        os.close(slave);os.close(master)
+    if r.returncode:
+        raise Exception(str(cmd[:3])+' exit '+str(r.returncode)+' '+r.stdout[:800]+' '+r.stderr[:800])
+    return r
+
+
 def load(name,loc):
     s=importlib.util.spec_from_file_location(name,str(K/loc)); mod=importlib.util.module_from_spec(s);s.loader.exec_module(mod);return mod
 
@@ -161,10 +173,11 @@ def test(previous=None):
         previous_versions = {
             '19d50b843fc7eb399542d769a41fe4b491d7b2161485fd98d1c8906d018d5c9f': 'R2.1.2',
             'd0995a3968c7fdefa8a7695c533978776d1a01a080a73d253e68cdda2943fc77': 'R2.2',
+            '5047eb0e823083dc125efd3347ccb25d6c43ce53c77803d837e6064c6cc58596': 'R2.2.1',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
-            raise ValueError("Expected the original R2.1.2 or R2.2 tp-claude.zip")
+            raise ValueError("Expected the original R2.1.2, R2.2 or R2.2.1 tp-claude.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             archive.extractall(W/'old')
         old = W/'old/tp-gpu-kit'
@@ -246,10 +259,10 @@ def test(previous=None):
         existing.setdefault('hooks', {}).setdefault('SessionStart', []).insert(0,custom)
         existing['permissions'] = perms
         settings.write_text(json.dumps(existing))
-        if version == 'R2.2':
+        if version != 'R2.1.2':
             mode_dir = Path(u.HOME)/'mode-test'
             mode_dir.mkdir()
-            run([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
+            typed([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
         os.close(client._LOCK)  # equivalent to the old administrator CLI exiting
         new_user.HERE = u.HERE
         client, u = new_client, new_user
@@ -258,9 +271,13 @@ def test(previous=None):
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         invoke(u,lambda:u.main(['install-tp.py']),[])
         if previous:
-            if version == 'R2.2':
+            if version != 'R2.1.2':
                 verify('user project mode retained', 'local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
-                verify('no extra hooks after upgrade', json.loads(settings.read_text()) == existing)
+                # Only the new file-tool group is added. Existing groups stay as they were.
+                expected = json.loads(json.dumps(existing))
+                expected['hooks']['PreToolUse'].append({"matcher":"Edit|Write|MultiEdit|NotebookEdit",
+                                                        "hooks":[{"type":"command","command":u.HOOK_COMMAND}]})
+                verify('only the file-tool hook added on upgrade', json.loads(settings.read_text()) == expected)
             verify('key and access retained', key_before == Path(u.KEY).read_bytes() and state_before == u.load_state())
             cfg = json.loads(settings.read_text())
             verify('hooks and permissions retained', cfg['hooks']['SessionStart'][0] == custom and cfg['permissions'] == perms)
@@ -291,12 +308,14 @@ def test(previous=None):
     (remote/'.tp/logs/audit.log').write_text(tag+'\n')
     env={**os.environ,'TP_SSH':' '.join(sshbase),'TP_BASE':str(remote.parent)}
     verify('default auto', 'auto' in run([tp,'mode','show'], env=env,cwd=local).stdout)
-    run([tp,'mode','local'],env=env,cwd=local)
+    refused=run([tp,'mode','local'],env=env,cwd=local,check=False)
+    verify('mode change needs a terminal', refused.returncode==2 and 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
+    typed([tp,'mode','local'],env=env,cwd=local)
     refused=run([tp,'sh','cat fixture.txt'],env=env,cwd=local,check=False)
     verify('local refuses even with a working channel', refused.returncode==2 and tag not in refused.stdout and 'local' in refused.stderr)
-    run([tp,'mode','gpu'],env=env,cwd=local)
+    typed([tp,'mode','gpu'],env=env,cwd=local)
     verify('gpu uses the live endpoint', tag in run([tp,'sh','cat fixture.txt'],env=env,cwd=local).stdout)
-    run([tp,'mode','auto'],env=env,cwd=local)
+    typed([tp,'mode','auto'],env=env,cwd=local)
     verify('auto restored', 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
     for args in [['sh','cat fixture.txt'],['log','audit'],['sh','cat fixture.txt 1>&2']]:
         z=run([tp,*args],env=env,cwd=local)
@@ -404,7 +423,7 @@ def available(ip,port):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2 or R2.2 tp-claude.zip for an upgrade rehearsal')
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2 or R2.2.1 tp-claude.zip for an upgrade rehearsal')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)

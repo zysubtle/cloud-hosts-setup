@@ -143,6 +143,11 @@ class Uploads(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.cli("sync","--moved", size=LIMIT, code=2)
         self.assertEqual(self.origin.read_text(), "/another/project\n")
+        for args in (["--check","--moved"], ["--moved","--check"]):
+            self.assertIn("僅比對", self.cli("sync", *args))
+            self.assertEqual(self.origin.read_text(), "/another/project\n")
+        self.cli("sync","--moved","extra", code=2)
+        self.assertEqual(self.calls(), [])
 
     def test_user_choices_never_upload(self):
         for reply, line in (("y","沒有傳送通知"),("n","另行安排"),("","另行安排")):
@@ -161,6 +166,18 @@ class Uploads(unittest.TestCase):
             self.assertEqual(len(self.calls()), 1)
             self.assertNotIn("NEVER", self.ssh.read_text())
 
+    def test_preflight_and_copy_failure_messages(self):
+        self.assertIn(".tpignore", self.cli("sync", TEST_STATUS="23", code=2))
+        msg = self.cli("push", "data/ecg-v2", TEST_STATUS="23", code=2)
+        self.assertIn("讀不到", msg)
+        self.assertNotIn(".tpignore", msg)    # tp push does not read .tpignore
+        self.assertIn("重試", self.cli("sync", TEST_STATUS="24", code=2))
+        for args in (["sync"], ["push", "data/ecg-v2"]):
+            self.assertIn("tp up", self.cli(*args, TEST_STATUS="255", code=255))
+            self.assertNotIn("mkdir", self.ssh.read_text())
+            # A connection lost during the copy itself keeps the documented 255.
+            self.assertIn("tp up", self.cli(*args, COPY_STATUS="255", code=255))
+
     def test_push_preview_link_and_exclusions(self):
         dest = self.data/"target"
         dest.symlink_to(self.base/"input")
@@ -171,11 +188,15 @@ class Uploads(unittest.TestCase):
         preview = self.calls()[0]
         self.assertIn("--copy-links", preview)
         self.assertIn("--exclude=.env", preview)
-        self.assertIn("--mkpath", preview)
+        # --mkpath needs rsync 3.2.3+. The parent is created after the check instead.
+        self.assertNotIn("--mkpath", preview)
+        self.assertNotIn("mkdir", self.ssh.read_text())
+        self.assertFalse((self.dest/"data").exists())
         self.cli("push","data/ecg-v2/target",size=4)
         self.assertEqual(self.calls()[0], preview)
         self.assertNotIn("--dry-run", self.calls()[1])
-        self.assertFalse((self.dest/"data").exists())
+        self.assertTrue((self.dest/"data/ecg-v2").is_dir())
+        self.assertEqual(sum("mkdir -p" in json.loads(row) for row in self.ssh.read_text().splitlines()), 1)
 
     def test_info_does_not_send_manifest_or_claim(self):
         shutil.rmtree(self.dest)
@@ -205,7 +226,7 @@ class Uploads(unittest.TestCase):
         for args in (["push","--big","data"], ["sync","--big"]):
             self.cli(*args,code=2)
             self.assertEqual(self.calls(), [])
-        self.cli("mode","local")
+        self.cli("mode","local",reply="")  # typed in a terminal
         for args in (["data","ecg"],["push","--check","data"],["sync","--check"]):
             self.cli(*args,code=2)
             self.assertFalse(self.ssh.exists())
@@ -255,6 +276,23 @@ class Uploads(unittest.TestCase):
         (self.project/".tpignore").write_text("input.txt\n")
         self.cli("sync")
         self.assertEqual((self.dest/item.name).read_text(), "test")
+
+    @unittest.skipUnless(shutil.which("rsync"), "requires real rsync")
+    def test_real_push_creates_missing_parents_after_check(self):
+        self.env["PATH"] = os.environ["PATH"]
+        deep = self.project/"data"/"a"/"b"
+        deep.mkdir(parents=True)
+        (deep/"c.txt").write_text("nested")
+        self.assertIn("6 bytes", self.cli("push", "--check", "data/a/b/c.txt"))
+        self.assertFalse((self.dest/"data").exists())
+        self.cli("push", "data/a/b/c.txt")
+        self.assertEqual((self.dest/"data/a/b/c.txt").read_text(), "nested")
+        self.assertFalse((self.dest/"data/ecg-v2").exists())
+        self.cli("push", "data/ecg-v2")
+        self.assertEqual((self.dest/"data/ecg-v2/record").read_text(), "dummy")
+        (self.project/"top.txt").write_text("root")
+        self.cli("push", "top.txt")
+        self.assertEqual((self.dest/"top.txt").read_text(), "root")
 
     @unittest.skipUnless(shutil.which("rsync"), "requires real rsync")
     def test_real_push_external_link_and_exclusions(self):
