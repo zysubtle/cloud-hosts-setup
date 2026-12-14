@@ -421,7 +421,8 @@ def hook(event):
         inherited = "（沿用上層資料夾的設定）" if source is not None and source != root else ""
         extra = "" if mode == "local" else (
             " 資料集放在 GPU 端，結果按需用 tp pull 拉回（只拉需要的檔案）。"
-            "先用 tp data <名稱> 核對資料集，同版直接用；企業資料優先用 GPU 端備份；公開資料集可用 tp import-script "
+            "先用 tp data <名稱> 查詢資料集，/data 的資料集第一次使用前用 tp data --verify <名稱> <管理員回覆的摘要值> 核對，"
+            "同版直接用；企業資料優先用 GPU 端備份；公開資料集可用 tp import-script "
             "產生下載匯入腳本，交給 GPU 管理員。用 tp push 上傳資料前先問使用者。上傳沒有大小上限，"
             "可能要傳好幾分鐘的 tp push、tp sync 用 Bash 工具的背景執行（run_in_background）。")
         if mode == "gpu":

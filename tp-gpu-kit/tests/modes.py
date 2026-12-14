@@ -226,6 +226,7 @@ class Modes(unittest.TestCase):
         self.assertIn("tp mode = gpu", ctx)
         self.assertIn("tp info", ctx)
         self.assertIn("tp data", ctx)
+        self.assertIn("tp data --verify", ctx)                    # verify /data datasets before first use
         self.assertIn("備份", ctx)
         self.assertIn("公開資料", ctx)
         self.assertIn("tp import-script", ctx)
@@ -242,6 +243,7 @@ class Modes(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
         for cmd in ("git status", "git diff", "git -C . --no-pager log", "rg test", "cat main.c", "tp info", "tp data ecg-v2", "tp mode show",
+                    "tp data --verify ecg-v2 " + "ab" * 32,
                     "tp sync", 'tp run "make && ./run"', 'tp bg learn "python train.py"',
                     "tp wait learn", "tp pull outputs/metrics.json",
                     "tp import-script --extract mnist https://example.org/m.tar.gz -"):

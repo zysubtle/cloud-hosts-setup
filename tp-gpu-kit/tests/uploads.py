@@ -2,6 +2,7 @@
 """Exercise the actual tp dispatcher in temporary directories, without a network.
 
 Uploads have no size limit: one rsync per transfer, a dry run only for --check."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,9 @@ assert sys.argv[1] == "tp-gpu"
 cmd = " ".join(sys.argv[2:])
 with open(os.environ["SSH_TRACE"], "a") as log:
     print(json.dumps(cmd), file=log)
-if cmd.startswith(("o=", "mkdir -p ", "if [ -r ", "if [ -L ")):
+# tp data runs its query through run_remote: the only bash -c command that names .tp-manifest.
+data = cmd.startswith("bash -c ") and ".tp-manifest" in cmd
+if data or cmd.startswith(("o=", "mkdir -p ", "if [ -r ", "if [ -L ")):
     cmd = cmd.replace("'/data/", "'" + os.environ["SHARED"] + "/")
     sys.exit(subprocess.call(["/bin/sh", "-c", cmd]))
 if cmd.startswith("rsync --server "):
@@ -281,6 +284,61 @@ class Uploads(unittest.TestCase):
             self.cli("data",bad,code=2)
             self.assertFalse(self.ssh.exists())
 
+    def test_data_count_and_verify(self):
+        ds = self.shared/"ecg-v3"
+        (ds/"sub").mkdir(parents=True)
+        (ds/"a.csv").write_text("1,2\n")
+        (ds/"sub"/"b.bin").write_bytes(b"\0" * 1000)
+        os.symlink("a.csv", ds/"link")                       # only regular files are listed and counted
+        # The command in the manuals; the digest is the SHA-256 of what it prints.
+        listing = sp.run(["sh", "-c", 'cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum',
+                          "sh", ds], capture_output=True, text=True, check=True).stdout
+        digest = hashlib.sha256(listing.encode()).hexdigest()
+        # No list: found and counted, but it cannot be verified.
+        msg = self.cli("data", "ecg-v3")
+        self.assertIn("2 個檔案", msg)
+        self.assertIn("1004 bytes", msg)
+        self.assertIn("沒有匯入時的檔案清單", msg)
+        self.assertIn("請 GPU 管理員照", self.cli("data", "--verify", "ecg-v3", code=2))
+        (self.shared/".tp-manifest").mkdir()
+        (self.shared/".tp-manifest/ecg-v3.sha256").write_text(listing)
+        (self.shared/".tp-manifest/ecg-v3.source").write_text("資料集：ecg-v3\nhttps://example.org/ecg-v3.tar.gz\n")
+        msg = self.cli("data", "ecg-v3")
+        self.assertIn("檔案數相同", msg)
+        self.assertIn("tp data --verify ecg-v3", msg)
+        msg = self.cli("data", "--verify", "ecg-v3")
+        self.assertIn("相符：/data/ecg-v3 的 2 個檔案", msg)
+        self.assertIn(f"摘要值：{digest}", msg)
+        self.assertIn("1004 bytes", msg)
+        self.assertIn("  https://example.org/ecg-v3.tar.gz", msg)     # the import record
+        self.assertIn("GPU 管理員回覆的摘要值", msg)
+        self.assertIn("和你給的摘要值相同", self.cli("data", "--verify", "ecg-v3", digest.upper()))
+        msg = self.cli("data", "--verify", "ecg-v3", "0" * 64, code=1)
+        self.assertIn("不符", msg)
+        self.assertIn(digest, msg)
+        # Changed, missing and extra files are named; the quick lookup sees a different count.
+        (ds/"a.csv").write_text("1,3\n")
+        (ds/"sub"/"b.bin").unlink()
+        (ds/"new.txt").write_text("x")
+        (ds/"new2.txt").write_text("y")
+        msg = self.cli("data", "--verify", "ecg-v3", digest, code=1)
+        self.assertIn("內容不同 1 個，少了或讀不到 1 個，多出來的 2 個", msg)
+        self.assertIn("  內容不同：./a.csv", msg)
+        self.assertIn("  少了或讀不到：./sub/b.bin", msg)
+        self.assertIn("  多出來的：./new2.txt", msg)
+        self.assertNotIn("相符", msg)
+        msg = self.cli("data", "ecg-v3", code=1)
+        self.assertIn("3 個檔案", msg)
+        self.assertIn("清單有 2 個檔案", msg)
+        self.assertIn("沒有可讀的 /data/none", self.cli("data", "--verify", "none", code=2))
+        # Nothing is sent for wrong arguments; verifying needs no project and claims nothing.
+        for args in (["--verify"], ["--verify", "ecg-v3", "abc"], ["--verify", "ecg-v3", "g" * 64],
+                     ["--verify", "ecg-v3", digest, "x"], ["--verify", "../x"], ["ecg-v3", digest]):
+            with self.subTest(args=args):
+                self.cli("data", *args, code=2)
+                self.assertFalse(self.ssh.exists())
+        self.assertEqual(self.calls(), [])
+
     def test_local_is_offline_and_big_is_pull_only(self):
         for args in (["push","--big","data"], ["sync","--big"]):
             self.cli(*args,code=2)
@@ -342,7 +400,9 @@ class Uploads(unittest.TestCase):
         self.assertIn("\n- README.txt https://example.org/pub/README.txt\n", script)
         self.assertIn("VM=tpadmin@172.31.251.2", script)
         self.assertIn("INCOMING=$DEST/.tp-incoming", script)       # staged, then renamed in one step
-        self.assertIn("sudo mv -T '$INCOMING/$NAME' '$DEST/$NAME'", script)
+        self.assertIn('sudo mv -T "$I/$N" "$D/$N"', script)
+        self.assertIn("M=$D/.tp-manifest", script)                  # the list of files is published with the data
+        self.assertIn("tp data --verify ecg-v3 <摘要值>", msg)
         for shell in ("/bin/sh", "bash"):
             if shutil.which(shell):
                 self.assertEqual(sp.run([shell, "-n", str(self.project/"tp-import-ecg-v3.sh")]).returncode, 0)

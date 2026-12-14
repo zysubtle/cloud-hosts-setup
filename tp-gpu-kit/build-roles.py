@@ -91,7 +91,7 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 ## R2.2.3 的變動
 
-資料集放在 GPU 端，這台留程式和文件，結果按需拉回。上傳（tp sync、run、bg、push、prune --yes）和 `tp pull` 都取消大小上限。新增 `tp import-script`，為公開資料集產生下載匯入腳本，交給 GPU 管理員；腳本先傳到暫存目錄，傳完才改名成容器看得到的 /data/<名稱>，同名已存在時停止。`tp mode` 由 Claude Code 執行時一律不能切換。
+資料集放在 GPU 端，這台留程式和文件，結果按需拉回。上傳（tp sync、run、bg、push、prune --yes）和 `tp pull` 都取消大小上限。新增 `tp import-script`，為公開資料集產生下載匯入腳本，交給 GPU 管理員；腳本先傳到暫存目錄，傳完才改名成容器看得到的 /data/<名稱>，同名已存在時停止；匯入時產生檔案清單（每個檔案的 SHA-256）並印出摘要值。新增 `tp data --verify <名稱> <摘要值>`，在容器裡逐一核對 /data 的資料集。`tp mode` 由 Claude Code 執行時一律不能切換。
 
 ## 選擇專案的執行位置
 
@@ -101,11 +101,11 @@ local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code
 
 ## 要用資料集時
 
-先用 `tp data ecg-v2` 查詢指定名稱。核對版本後優先直接使用現有資料。企業資料優先核對 GPU 端備份，公開資料優先請管理員在 GPU 端下載並匯入。`local` 模式禁止查詢容器。
+先用 `tp data ecg-v2` 查詢指定名稱，它印出檔案數和大小。/data 的資料集第一次使用前用 `tp data --verify ecg-v2 <管理員回覆的摘要值>` 逐一核對，相符後優先直接使用現有資料。企業資料優先核對 GPU 端備份，公開資料優先請管理員在 GPU 端下載並匯入。`local` 模式禁止查詢容器。
 
-只有這台有的資料才上傳：專案根目錄的 data/ 不會自動同步，用 `tp push data/ecg-v2` 上傳，上傳前先問使用者。`tp push` 需要專案先同步。上傳沒有大小上限，不先試算，也不中途詢問；想先知道要傳多少，用 `tp sync --check` 或 `tp push --check data/ecg-v2`（會傳檔案清單，不上傳內容）。中斷了就再執行一次，傳完的檔案不重傳。容器磁碟是所有同事共用的，多人要用的資料請管理員匯入共用的 /data。管理員回覆路徑後，確認可讀、版本一致，將本機副本留在 data/ 或加入 .tpignore。
+只有這台有的資料才上傳：專案根目錄的 data/ 不會自動同步，用 `tp push data/ecg-v2` 上傳，上傳前先問使用者。`tp push` 需要專案先同步。上傳沒有大小上限，不先試算，也不中途詢問；想先知道要傳多少，用 `tp sync --check` 或 `tp push --check data/ecg-v2`（會傳檔案清單，不上傳內容）。中斷了就再執行一次，傳完的檔案不重傳。容器磁碟是所有同事共用的，多人要用的資料請管理員匯入共用的 /data。管理員回覆路徑、版本和摘要值後，用 `tp data --verify` 核對，將本機副本留在 data/ 或加入 .tpignore。
 
-公開資料集需要下載時，執行 `tp import-script mnist <官方網址> <官方 SHA-256> …`（壓縮檔要解開時在名稱前加 `--extract`，官方沒有校驗值時填 `-`），把產生的 `tp-import-mnist.sh` 交給 GPU 管理員。這個指令只在本機產生檔案，不連線、不通知任何人。管理員在 GPU 伺服器執行 `sh tp-import-mnist.sh <暫存目錄>`，下載、核對後匯入，容器裡的路徑是 `/data/mnist`。`tp pull` 拉回沒有大小上限，只在 Claude 伺服器的磁碟拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕；只拉需要的檔案。
+公開資料集需要下載時，執行 `tp import-script mnist <官方網址> <官方 SHA-256> …`（壓縮檔要解開時在名稱前加 `--extract`，官方沒有校驗值時填 `-`），把產生的 `tp-import-mnist.sh` 交給 GPU 管理員。這個指令只在本機產生檔案，不連線、不通知任何人。管理員在 GPU 伺服器執行 `sh tp-import-mnist.sh <暫存目錄>`，下載、核對後匯入，容器裡的路徑是 `/data/mnist`，並回覆腳本印出的摘要值。`tp pull` 拉回沒有大小上限，只在 Claude 伺服器的磁碟拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕；只拉需要的檔案。
 
 ## 最小驗收
 

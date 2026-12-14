@@ -117,6 +117,22 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def tree_list(root):
+    """What `cd root && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum` prints, for plain names."""
+    names = []
+    for top, dirs, files in os.walk(root):
+        for f in files:
+            path = os.path.join(top, f)
+            if not os.path.islink(path):
+                names.append("./" + os.path.relpath(path, root))
+    names.sort(key=lambda s: s.encode())
+    return "".join(f"{sha(Path(root, n).read_bytes())}  {n}\n" for n in names)
+
+
+# The command in the user and GPU manuals: the same list, and the digest is its SHA-256.
+MANUAL = 'cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum'
+
+
 @unittest.skipUnless(all(shutil.which(t) for t in TOOLS), "requires " + ", ".join(TOOLS))
 class ImportScript(unittest.TestCase):
     @classmethod
@@ -198,6 +214,9 @@ class ImportScript(unittest.TestCase):
     def imported(self, dest="datasets", name="demo"):
         return self.vm/"srv/tp-gpu"/dest/name
 
+    def listed(self, dest="datasets", name="demo", suffix=".sha256"):
+        return self.vm/"srv/tp-gpu"/dest/".tp-manifest"/(name + suffix)
+
     def test_extract_check_and_import(self):
         f = self.server.files
         f["set.tar.gz"] = tar_bytes([("set/a.txt", b"alpha"), ("/abs.txt", b"y"),
@@ -221,7 +240,28 @@ class ImportScript(unittest.TestCase):
             self.assertTrue((dest/name).is_file(), name)
         stage = self.stage/"demo"
         self.assertEqual(sorted(p.name for p in self.stage.iterdir()), ["demo"])
-        self.assertEqual(sorted(p.name for p in stage.iterdir()), ["content", "content.done", "download", "partial"])
+        self.assertEqual(sorted(p.name for p in stage.iterdir()),
+                         ["content", "content.done", "content.sha256", "download", "partial", "source.txt"])
+        # The file list is published with the data: what the manuals' command prints, and its SHA-256 is the digest.
+        listing = self.listed().read_text()
+        self.assertEqual(listing, tree_list(dest))
+        self.assertEqual(listing, sp.run(["sh", "-c", MANUAL, "sh", dest], capture_output=True, text=True,
+                                         check=True).stdout)
+        self.assertIn("./set/a.txt", listing)
+        self.assertNotIn("inner", listing)                     # only regular files
+        self.assertIn(f"摘要值：{sha(listing.encode())}", out)
+        self.assertIn(f"tp data --verify demo", out)
+        self.assertIn(f"/data/.tp-manifest/demo.sha256（{listing.count(chr(10))} 個檔案）", out)
+        source = self.listed(suffix=".source").read_text()
+        self.assertIn(f"{sha(f['set.tar.gz'])}  set.tar.gz  {self.url}set.tar.gz  （和官方校驗值相符）", source)
+        self.assertIn(f"{sha(f['set.zip'])}  set.zip  {self.url}moved/set.zip  （和官方校驗值相符）", source)
+        self.assertIn(f"{sha(b'readme')}  README.txt  {self.url}README.txt  （沒有官方校驗值", source)
+        self.assertIn("壓縮檔：已解開", source)
+        manifests = self.listed().parent
+        self.assertEqual(stat.S_IMODE(manifests.stat().st_mode), 0o755)
+        self.assertEqual(sorted(p.name for p in manifests.iterdir()), ["demo.sha256", "demo.source"])
+        for path in manifests.iterdir():
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644, path)
         self.assertEqual(os.readlink(dest/"set/inner"), "a.txt")
         self.assertFalse(os.path.lexists(dest/"set/out"))
         self.assertFalse((dest/"set.tar.gz").exists())
@@ -246,6 +286,8 @@ class ImportScript(unittest.TestCase):
         self.assertIn("demo-2", out)
         self.assertNotIn("要匯入嗎", out)
         self.assertEqual((dest/"set/a.txt").read_text(), "alpha")
+        self.assertEqual(self.listed().read_text(), listing)
+        self.assertEqual(self.listed(suffix=".source").read_text(), source)
 
     def test_archive_cannot_write_outside(self):
         # GNU tar refuses members with .. and does not write through a link it just extracted.
@@ -297,6 +339,8 @@ class ImportScript(unittest.TestCase):
         out = self.admin(script)
         self.assertEqual(self.imported("approved", "vset").joinpath("v.bin").read_bytes(), b"v" * 1000)
         self.assertNotIn("設定核准給容器的資料目錄", out)
+        self.assertEqual(self.listed("approved", "vset").read_text(), f"{sha(b'v' * 1000)}  ./v.bin\n")
+        self.assertIn("照原樣匯入", self.listed("approved", "vset", ".source").read_text())
         # Not enough room on the VM (checked before asking), so nothing more is copied.
         script.unlink()
         self.server.files["w.bin"] = b"w"
@@ -351,6 +395,40 @@ class ImportScript(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in dest.iterdir()), ["r.bin"])
         self.assertEqual((dest/"r.bin").read_bytes(), b"r" * 5000)
         self.assertFalse(os.path.lexists(incoming/"res"))
+        # The list is computed again from what was published, not from the earlier attempt.
+        self.assertEqual(self.listed(name="res").read_text(), f"{sha(b'r' * 5000)}  ./r.bin\n")
+        self.assertEqual(list(incoming.iterdir()), [])
+
+    def test_stale_file_in_an_interrupted_import_is_not_published(self):
+        # rsync skips a file with the same size and time. The lists computed here and on the VM then differ.
+        data = b"new-content-0123"
+        self.server.files["s.bin"] = data
+        script = self.generate("stale", self.url + "s.bin", sha(data))
+        self.admin(script, answer="n", code=1)              # downloaded and prepared, not imported
+        content = self.stage/"stale/content/s.bin"
+        staged = self.vm/"srv/tp-gpu/datasets/.tp-incoming/stale"
+        staged.mkdir()
+        old = staged/"s.bin"
+        old.write_bytes(b"old-content-9876")
+        self.assertEqual(old.stat().st_size, content.stat().st_size)
+        os.utime(old, ns=(content.stat().st_atime_ns, content.stat().st_mtime_ns))
+        out = self.admin(script, code=1)
+        self.assertIn("不一致，沒有發佈", out)
+        self.assertIn("sudo rm -rf '/srv/tp-gpu/datasets/.tp-incoming/stale'", out)
+        self.assertFalse(os.path.lexists(self.imported(name="stale")))
+        self.assertFalse(self.listed(name="stale").exists())
+        self.assertFalse((self.stage/"stale/content.sha256").exists())     # computed again next time
+        shutil.rmtree(staged)
+        out = self.admin(script)
+        self.assertEqual((self.imported(name="stale")/"s.bin").read_bytes(), data)
+        self.assertIn(f"摘要值：{sha(f'{sha(data)}  ./s.bin{chr(10)}'.encode())}", out)
+
+    def test_nothing_to_import(self):
+        # An archive with only a link out of it: refused before the VM is contacted.
+        self.server.files["empty.tar.gz"] = tar_bytes([("out", ("link", "/etc"))])
+        script = self.generate("--extract", "empty", self.url + "empty.tar.gz", "-")
+        self.assertIn("裡沒有檔案，沒有匯入", self.admin(script, code=1))
+        self.assertFalse(self.trace.exists())
 
     def test_name_taken_while_importing(self):
         # Someone else publishes the same name during the transfer: nothing is overwritten or merged.
@@ -358,7 +436,7 @@ class ImportScript(unittest.TestCase):
         sudo.write_text('#!/bin/sh\nif [ "$1 $2" = "$RACE_AT" ]; then mkdir -p "$RACE_DIR" && echo other > "$RACE_DIR/x"; fi\n'
                         'exec "$@"\n')
         self.server.files["t.bin"] = b"t"
-        for at, line in (("chmod -R", "VM 上已經有"), ("mv -T", "無法設定權限，或無法把")):
+        for at, line in (("chmod -R", "VM 上已經有"), ("mv -T", "或無法把")):
             with self.subTest(at=at):
                 name = "race" + at[-1]
                 script = self.generate(name, self.url + "t.bin", sha(b"t"))
@@ -370,6 +448,9 @@ class ImportScript(unittest.TestCase):
                 self.assertEqual((dest/"x").read_text(), "other\n")
                 staged = self.vm/"srv/tp-gpu/datasets/.tp-incoming"/name
                 self.assertEqual((staged/"t.bin").read_bytes(), b"t")
+                # The other import's name: no list of this import's files is published for it.
+                self.assertFalse(self.listed(name=name).exists())
+                self.assertFalse(self.listed(name=name, suffix=".source").exists())
 
     def test_refusals(self):
         self.server.files["r.txt"] = b"r"

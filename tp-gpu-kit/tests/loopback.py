@@ -358,8 +358,13 @@ def test(previous=None):
     failure = run([tp, 'sh', 'exit 7'], env=env, cwd=local, check=False)
     verify("program exit status", failure.returncode == 7)
     (remote/'data'/'approved-v1').mkdir(parents=True)
-    verify('tp data finds a project dataset',str(remote/'data'/'approved-v1') in run([tp,'data','approved-v1'],env=env,cwd=local).stdout)
+    (remote/'data'/'approved-v1'/'rows.csv').write_text('1,2,3\n')
+    found=run([tp,'data','approved-v1'],env=env,cwd=local).stdout
+    verify('tp data finds a project dataset',str(remote/'data'/'approved-v1') in found)
+    verify('tp data counts its files over SSH', '1 個檔案' in found and '（6 bytes）' in found, found)
     verify('missing dataset does not imply missing backup', '備份' in run([tp,'data','not-in-container'],env=env,cwd=local).stdout)
+    checked=run([tp,'data','--verify','not-in-container'],env=env,cwd=local,check=False)
+    verify('tp data --verify refuses a dataset it cannot read', checked.returncode==2 and '沒有可讀的 /data/not-in-container' in checked.stderr, checked)
     # This proves actual bytes can travel over SFTP. Test rsync independently below.
     payload = local / 'sample.bin'
     payload.write_bytes(bytes(range(256)) * 32)
