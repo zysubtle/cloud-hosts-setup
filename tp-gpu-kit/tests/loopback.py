@@ -203,10 +203,11 @@ def test(previous=None):
             'd0995a3968c7fdefa8a7695c533978776d1a01a080a73d253e68cdda2943fc77': 'R2.2',
             '5047eb0e823083dc125efd3347ccb25d6c43ce53c77803d837e6064c6cc58596': 'R2.2.1',
             'f46640fe16e0b429ef4d2331bcaf94ef2cc5234b919cce737f9b94f036ae6e6f': 'R2.2.2',
+            'a935d818f0775b6fc7719f19d4c0f549c77eba3ff7a2abaaffdf1f3304d0b455': 'R2.2.3',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
-            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1 or R2.2.2 tp-claude.zip")
+            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1, R2.2.2 or R2.2.3 tp-claude.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             archive.extractall(W/'old')
         old = W/'old/tp-gpu-kit'
@@ -268,6 +269,7 @@ def test(previous=None):
             status=fn()
         if status:print(buf.getvalue()[-700:])
         verify('installer returned success',status==0 and clean(buf.getvalue()))
+        return buf.getvalue()
     (W/'claude-machine/var/log').mkdir(parents=True)
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(client,'cl_tools',lambda st:None)):
         invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
@@ -292,16 +294,21 @@ def test(previous=None):
             mode_dir = Path(u.HOME)/'mode-test'
             mode_dir.mkdir()
             typed([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
+            auto_dir = Path(u.HOME)/'auto-test'   # R2.2 to R2.2.3 still had auto
+            auto_dir.mkdir()
+            typed([Path(u.BIN_DIR)/'tp','mode','auto'],cwd=auto_dir)
         os.close(client._LOCK)  # equivalent to the old administrator CLI exiting
         new_user.HERE = u.HERE
         client, u = new_client, new_user
         invoke(client,lambda:client.main(['claude-side.py','claude']),['2','q'])
         verify('admin menu 2 updates Claude files', sorted(x.name for x in Path(u.HERE).iterdir()) == files)
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
-        invoke(u,lambda:u.main(['install-tp.py']),[])
+        upgrade_text = invoke(u,lambda:u.main(['install-tp.py']),[])
+        verify('installer says auto is gone', '取消了 auto' in upgrade_text)
         if previous:
             if version != 'R2.1.2':
-                verify('user project mode retained', 'local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
+                verify('user project mode retained', '目前模式：local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
+                verify('saved auto reads as gpu', '目前模式：gpu' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=auto_dir).stdout)
                 # R2.2 and R2.2.1 only get the file-tool group (new in R2.2.2). Existing groups stay as they were.
                 expected = json.loads(json.dumps(existing))
                 if version in ('R2.2', 'R2.2.1'):
@@ -339,16 +346,17 @@ def test(previous=None):
     (remote/'fixture.txt').write_text(tag+'\n')
     (remote/'.tp/logs/audit.log').write_text(tag+'\n')
     env={**os.environ,'TP_SSH':' '.join(sshbase),'TP_BASE':str(remote.parent)}
-    verify('default auto', 'auto' in run([tp,'mode','show'], env=env,cwd=local).stdout)
+    shown=run([tp,'mode','show'], env=env,cwd=local).stdout
+    verify('default gpu', '目前模式：gpu' in shown and '尚未設定' in shown)
     refused=run([tp,'mode','local'],env=env,cwd=local,check=False)
-    verify('mode change needs a terminal', refused.returncode==2 and 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
+    verify('mode change needs a terminal', refused.returncode==2 and '尚未設定' in run([tp,'mode','show'],env=env,cwd=local).stdout)
     typed([tp,'mode','local'],env=env,cwd=local)
     refused=run([tp,'sh','cat fixture.txt'],env=env,cwd=local,check=False)
     verify('local refuses even with a working channel', refused.returncode==2 and tag not in refused.stdout and 'local' in refused.stderr)
     typed([tp,'mode','gpu'],env=env,cwd=local)
     verify('gpu uses the live endpoint', tag in run([tp,'sh','cat fixture.txt'],env=env,cwd=local).stdout)
-    typed([tp,'mode','auto'],env=env,cwd=local)
-    verify('auto restored', 'auto' in run([tp,'mode','show'],env=env,cwd=local).stdout)
+    status,text=answered([tp,'mode','auto'],'',env,local)
+    verify('auto removed', status==2 and '取消了 auto' in text and '目前模式：gpu' in run([tp,'mode','show'],env=env,cwd=local).stdout)
     for args in [['sh','cat fixture.txt'],['log','audit'],['sh','cat fixture.txt 1>&2']]:
         z=run([tp,*args],env=env,cwd=local)
         verify('tp '+args[0],tag in z.stdout+z.stderr)
@@ -469,7 +477,7 @@ def available(ip,port):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2, R2.2.1 or R2.2.2 tp-claude.zip for an upgrade rehearsal')
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2, R2.2.1, R2.2.2 or R2.2.3 tp-claude.zip for an upgrade rehearsal')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)

@@ -1,0 +1,70 @@
+# R2.2.4 安装复核记录
+
+## 发行范围
+
+R2.2.4 只更新 Claude 服务器角色和 Mac 分发工具，协议仍为 `TPGPU1`。跳板角色 ZIP 与 R2.1.2 逐字节相同，Switch、镜像构建机和 GPU 角色 ZIP 与 R2.2.2 逐字节相同。从已开通的 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 升级时只分发 Claude 包，再由每位同事重新执行个人安装。具体步骤见同目录 [README.md](README.md)。
+
+个人工具在 `~/.config/tp/modes.json` 记录项目模式。用户范围的 Claude Code 规则和 Hooks 随个人安装更新，不改写项目文件。`tp mode` 离线切换，只接受本人在终端输入，未设置时为 `gpu`。嵌套项目未单独设置时沿用上层模式。`local` 会在 `tp` 发起连接前拒绝远端命令。`gpu` 通过 Claude Code 的 Hooks 提示执行位置，按引号判断并拦截常见的 Bash 本机误操作，放行整理文件和 Git。各模式都阻止 Claude 用 Bash 或编辑工具修改 `~/.config/tp` 和 tp 程序。切换不清理已传数据，也不迁移已有任务。
+
+## R2.2.4 的变动
+
+1. **默认 `gpu`，取消 `auto`**：没有设置的项目是 `gpu`，项目程序（含编译、测试，只需 CPU、几秒钟就跑完的也一样）一律经 `tp` 在 GPU 容器执行。`tp mode auto` 被拒绝并说明已取消；R2.2.3 以前存成 `auto` 的项目读作 `gpu`，下次保存时写成 `gpu`。菜单只有 1 `local`、2 `gpu`（默认）和 0。只在 Claude 服务器处理的项目由同事本人在终端执行 `tp mode local`。个人安装程序升级时会提示这项改变，请事先告知同事。
+2. **`gpu` 模式放行整理文件**：Claude 在 Claude 服务器上可以用 `cd`、`mkdir`、`rmdir`、`touch`、`rm`、`mv`、`cp`、`ln`、`chmod`，以及 `git init`、`git clone` 建立项目。`git clone`、`git init` 会运行程序的选项（`-u`、`--upload-pack`、`--template`、`-c`/`--config`）仍被拒绝。整理文件的命令碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py` 或包含它们的文件夹（例如家目录，所以 `cp 文件 ~` 也会被拒绝）时拒绝：`~`、通配符、`{a,b}`、`{1..3}`、相对路径和选项里的路径都先展开再比对，`local` 模式下的单条命令也一样。仍须单条命令，不能串接或转向；运行程序的命令仍被拒绝。
+3. **家目录提示**：在家目录（或它的上层、`/`）打开 Claude Code 时，SessionStart 提示先用 `cd` 进入项目文件夹；`tp` 在家目录会拒绝。
+4. **规则**：同事不同意同步、项目不能离开 Claude 服务器或要求在本机执行时，Claude 停下来请同事本人执行 `tp mode local`，不自行在本机运行项目程序。modes.json 读不到时仍从严处理，不会改用默认的 `gpu`。
+
+## R2.2.3 的变动（从 R2.2.2 或更早版本升级时适用）
+
+1. **数据放在 GPU 端，上传不限大小**：原始数据和用到数据的计算放在 GPU 端，Claude 服务器保留代码和文档，结果按需拉回。`tp sync`、`tp run`、`tp bg`、`tp push` 和 `tp prune --yes` 直接用 rsync 传一次，不预先试算、不查容器剩余空间，也不中途询问；只有本人在终端执行 `tp sync`、`tp push`、`tp prune --yes` 时显示整体进度。首次同步仍须先看 `tp info` 并征得同事同意，`tp push` 前也须先问同事。`--check` 仍可只比对待传大小，不上传。中断后再执行一次：传完的文件不重传，没传完的那个文件从头再传。
+2. **只有 `tp mode` 需要本人的终端**：`tp mode` 的切换在没有终端或有 `CLAUDECODE` 时拒绝；PreToolUse Hook 拒绝 Claude 用 `script`、`expect`、`tmux`、`screen`、pty 程序库或 `ssh -t` 等方式制造终端。这些检查用来防止误操作，不是安全边界。
+3. **公开数据集的下载导入脚本**：`tp import-script [--extract] <名称> <网址> <SHA-256> …` 只在本机生成 `tp-import-<名称>.sh`，不联网、不通知任何人。同事转交 GPU 管理员核对后，由管理员在 GPU 服务器以登录 VM 的普通账号执行：只走 https（含转址），逐个核对 SHA-256，可续传；`--extract` 时解开 zip 和 tar 系列压缩包，删除指向外面的符号链接；VM 和 `/var/lib/libvirt/images` 导入后都须剩 5 GB；数据目录里已有同名项目时停止，不覆盖也不混入；管理员输入 `y` 后才传到数据目录里只有 root 能进的 `.tp-incoming/<名称>`，传完在 VM 上重新计算每个文件的 SHA-256，和 GPU 服务器上的一致才设好权限、改名成 `<数据目录>/<名称>`，容器不会读到传到一半的数据，路径是 `/data/<名称>`；文件清单和下载记录放在 `<数据目录>/.tp-manifest`，最后打印摘要值，由管理员回复同事。中断后再执行会接着传。
+4. **`tp pull` 不限大小**：取消 1 GB 门槛，旧的 `--big` 仍接受但不起作用。仍只能取回不同步的路径，Claude 服务器磁盘取回后会剩不到 1 GB，或读不到剩余空间时拒绝，并沿用 `--safe-links` 以及对 `CLAUDE.md`、`CLAUDE.local.md` 和 `.claude` 的排除。
+5. **核对 `/data` 的数据集**：`tp data <名称>` 列出文件数、大小和有没有导入时的文件清单。`tp data --verify <名称> [<摘要值>]` 在容器里重新计算每个文件的 SHA-256，和导入时的清单比对，再比对清单的摘要值和管理员回复的是否相同；只有“相符”时结束码为 0，不符时列出不同的文件。手动导入的数据集照 GPU 服务器手册「匯入共用資料」第 4 步生成同样的清单。CLAUDE.md 规则要求 Claude 首次使用前核对、记下摘要值，不符或没有清单时停下来告诉同事。
+
+## GPU 端需要数据时
+
+1. **数据放在 GPU 端。** 原始数据和用到数据的计算都在 GPU 端，Claude 服务器保留代码和文档，结果按需用 `tp pull` 拉回。默认的 `gpu` 已经是这样：项目程序都经 `tp` 在 GPU 容器执行。
+2. **先查已有副本。** 在 Claude 服务器的项目目录执行 `tp data ecg-v2`（替换为实际名称）。会按名称检查容器的 `/data` 和当前项目的 `data`，首次同步前也能查。它列出文件数和大小。`/data` 的数据集首次使用前，用 `tp data --verify ecg-v2 <摘要值>` 在容器里逐一核对每个文件的 SHA-256，摘要值由 GPU 管理员导入后回复；相符后直接使用，不再重传。查不到时先核对 GPU 端的企业备份。公开数据集优先请 GPU 管理员在 GPU 端从官方来源下载、校验后导入：用 `tp import-script <名称> <官方网址> <SHA-256> …` 生成下载导入脚本（压缩包要解开时在名称前加 `--extract`，官方没有校验值时填 `-`），交给 GPU 管理员。这个命令只在本机生成文件，不联网、不通知任何人。计算容器保持离线。
+3. **只有 Claude 服务器有的数据才上传。** 首次同步前先用 `tp info` 核对本机范围，同事同意后才 `tp sync`。项目根目录的 `data/` 不会自动同步，用 `tp push data/ecg-v2` 上传，上传前须先问同事。上传没有大小上限：`tp sync`、`tp run`、`tp bg`、`tp push` 和 `tp prune --yes` 直接传，不预先试算，也不中途询问。想先知道要传多少，可用 `tp sync --check` 或 `tp push --check data/ecg-v2`，比对会向容器发送文件清单，不上传内容。手动上传前须已完成项目首次同步。中断后再执行一次：传完的文件不重传，没传完的那个文件从头再传。容器磁盘由所有同事共用，多人要用的数据请管理员导入共用的 `/data`。
+4. **导入后直接使用。** 管理员回复路径、版本和摘要值后，先用 `tp data --verify <名称> <摘要值>` 核对，相符再使用。示例为 `tp run "python train.py --data /data/ecg-v2"`。本地副本留在项目根目录 `data/` 下或加入 `.tpignore`，避免重复同步。`local` 模式禁止所有远端查询和传输。
+5. **拉回结果不限大小。** `tp pull` 只在 Claude 服务器磁盘拉完会剩不到 1 GB，或读不到剩余空间时拒绝。旧版的 `--big` 仍可加，不起作用。只拉需要的文件，模型权重和原始数据留在容器里使用。
+
+## 文件核对
+
+在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.4.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.4-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
+
+```text
+f13eec14178eb4ff5f5c85cece4a18ba1d0609b1275b70dee0c11c9ea99d6097  distribute.py
+7393b3f5ff31ce4e2db022fa1c8a7c07a7decae4d8d2e7610f658f900268c9e2  tp-gpu-kit-r2.2.4.zip
+174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4  tp-build.zip
+e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
+4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
+1c2212e62c7ab1e6b23190dc4b29c4436709c74bccd5c37d0fea05f382793d38  tp-jump.zip
+a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
+```
+
+## 已执行的复核
+
+在 Linux 临时测试目录使用 Python 3.12.3、OpenSSH 9.6p1、rsync 3.2.8、curl 8.5.0 和 GNU tar 1.35。提权、Docker、系统服务、GPU 设备以及部分主机条件由测试替身模拟。实际通过回环 SSH、受限转发、SFTP 和 rsync 测试连接与传输。不同套件有重叠，结果分别记录。
+
+| 检查 | 结果 |
+| --- | --- |
+| 回归、首次安装、双人交接 | 分别通过 26、30、38 项。角色包换成 R2.2.4 后重跑双人交接。 |
+| `tests/modes.py` | 30 项通过。含两种模式和默认的 `gpu`、拒绝 `tp mode auto`、旧版存的 `auto` 读作 `gpu`、交互选择、终端限制（非终端或有 `CLAUDECODE` 时不能切换）、离线切换、并发保存、账号与路径隔离、嵌套项目、损坏配置的具体提示（不会改用默认的 `gpu`）、按引号判断、`gpu` 放行整理文件和 `git init`、`git clone` 但拒绝会运行程序的选项、整理文件碰到 tp 的设置和程序或包含它们的文件夹时拒绝（含 `~`、通配符、`{a,b}`、`{1..3}` 和相对路径）、家目录提示、拒绝为 `tp` 制造终端且不误拒普通命令、编辑工具保护、Hooks、升级补 Hook、符号链接、安装和移除。 |
+| `tests/uploads.py` | 17 项通过。验证真实 rsync 增量、`--check` 的合计大小、排除项、链接和查询，以及不用 `--mkpath` 建立多层目的目录。上传不限大小：0、1 GiB、100 GiB 的待传量在 sync、run、bg、push、prune 下都只传一次，不试算、不询问、不显示进度（有无 `CLAUDECODE` 相同）；只在终端执行 sync、push、prune 时显示进度；传输失败时提示原因、不启动任务，连不上时结束码为 255。`tp pull` 不限大小（3 GiB 稀疏文件），本机空间不足或读不到时拒绝。`tp data` 的文件数、大小和清单行数比对；`tp data --verify` 相符、摘要值不同、内容不同、缺少和多出文件、没有清单、读不到数据集时的结果和结束码，参数错误时不联网。`tp import-script` 的参数检查。 |
+| `tests/imports.py` | 10 项通过。用本机 HTTPS 服务（自签证书）和 SSH、sudo 替身执行生成的脚本：下载、续传、SHA-256 不符时停止且不连 VM、转址到 http 被拒、解开 tar 和 zip 时不写到暂存目录外面（含前一个 tar 留下的符号链接）、没有官方校验值时打印实际值、使用 VM 已设置的数据目录、拒绝不正确的数据目录、回答不是 `y` 时不导入、空间不足时停止、导入后的权限；先传到只有 root 能进的暂存目录再改名，同名已存在时停止且不下载，中断后接着传且容器看不到未完成的数据，导入期间名称被占用时停止并保留两边内容；生成的文件清单和手册命令的结果相同，和下载记录一起发布在 `.tp-manifest`（目录 0755、文件 0644）；上次中断留下大小、时间都相同的旧文件时，VM 上的核对不符，不发布；要导入的内容里没有文件时停止。 |
+| `tests/loopback.py` | 52 项通过，未跳过。本次环境允许 Unix 套接字，专用 SSH 配置按原样启用连接复用。可达时验证默认的 `gpu`、`local` 的拒绝、非终端不能切换、`gpu` 远端执行和拒绝 `tp mode auto`。经真实 SSH 执行 `tp data`（文件数和大小）和 `tp data --verify`（读不到时结束码 2）。经真实 SSH 由 Claude Code 环境（有 `CLAUDECODE`、无终端）直接上传 1 GiB，不询问、不显示进度；传完后 `--check` 显示待传 0 bytes；在终端执行时显示进度。 |
+| `tests/loopback.py --upgrade-from` | 核对旧版 Claude ZIP 后从 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3 演练升级，含共用流程分别通过 58、61、61、61、61 项，未跳过。均保留原密钥、连接状态、个人权限和其他 Hooks，个人安装程序提示已取消 `auto`。从 R2.2、R2.2.1、R2.2.2、R2.2.3 升级时还核对已保存的项目模式，以及旧版存成 `auto` 的项目读作 `gpu`；从 R2.2、R2.2.1 升级只补上编辑工具的 Hook，从 R2.2.2、R2.2.3 升级 `settings.json` 不变。 |
+| 管理包 | 总包内容与源码一致。五个角色包重建两次逐字节相同，跳板包与 R2.1.2 相同，Switch、构建机和 GPU 包与 R2.2.2 相同。验证了提取、重复提取、离线预览，以及总包或角色包被改动时停止。用本机替身代替 SSH 演练接收端：只读预检、首次分发、重复分发跳过、已有文件被改时停止、旧目录有其他角色包时拒绝（含 `~/tp-r2.2.3`）。 |
+
+详细测试步骤和现场复核清单在总包的 `tp-gpu-kit/REVIEW.md`。传送期间请保持来源文件稳定。分发脚本在 Linux 上用 Python 3.12 演练，另按 Python 3.9 语法检查，未在真实 macOS 上运行，也未经真实 SSH 连接其他主机。Hooks 使用模拟事件调用。下载导入脚本只在本机替身上执行，未在真实的 GPU 服务器和 VM 上运行。未连接生产服务器，未运行真实 Claude Code、GPU、VM、容器和生产网络。
+
+## 上线前抽查
+
+1. 用单个测试账号在终端进入未设置的项目目录执行 `tp mode show`，应显示“尚未設定，使用預設的 gpu”。执行 `tp mode auto`，应被拒绝并说明已取消。执行 `tp mode local`，验证 `tp ps` 和 `tp sync` 都被拒绝。让 Claude Code 执行 `tp mode gpu`，也应被拒绝。
+2. 切到 `tp mode gpu` 并重新启动 Claude Code，检查 `/hooks` 中的 `SessionStart` 和 `PreToolUse`（Bash、编辑工具）。确认直接在本机运行项目测试的 Bash 调用被阻止，`mkdir`、`mv` 等整理文件放行，`rm ~/.local/bin/tp` 被拒绝。核对 `tp info` 并经同意同步无敏感资料的小项目后，确认 `tp run 'echo $HOME'` 放行并显示容器里的家目录。再按 Claude 包中 `START.md` 验证计算与结果取回，核对 SSH 复用和排除目录。
+3. 在家目录打开 Claude Code，确认 SessionStart 提示先进入项目文件夹。确认其他项目、账号的选择不受影响。普通终端手动命令仍需显式使用 `tp run`。
+4. 在测试项目的 `data/` 放无敏感资料、合计略超 1 GB 的文件。请 Claude Code 上传：确认它先问过你，用背景执行 `tp push data/<名称>`，直接传完、没有询问或选单；传完后 `tp push --check data/<名称>` 显示待传 0 bytes。在自己的终端执行 `tp push` 时显示进度。之后请 GPU 管理员看 VM 的剩余空间（`df -h /srv/tp-gpu`），用完删掉测试数据。
+5. 用有官方 SHA-256 的小型公开文件执行 `tp import-script`，把生成的脚本交给 GPU 管理员核对后在 GPU 服务器执行。确认下载、校验、确认提示和导入，导入期间容器里看不到 `/data/<名称>`；首次设置数据目录并重启容器后，`/data/<名称>` 在容器里可读。在 Claude 服务器执行 `tp data --verify <名称> <脚本打印的摘要值>`，应打印“相符”；改错一个字符的摘要值应打印“不符”、结束码 1。再执行一次同一个脚本，确认因名称已存在而停止、不下载。
+6. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04 时，下次开 VM 维护连接用 R2.2.2 起的新命令，确认 VM 里的 `apt update` 能连到 archive.ubuntu.com。
+7. 从 R2.2.2 或更早版本升级时，已经导入 `/data` 的数据集，请 GPU 管理员照 GPU 服务器手册「匯入共用資料」第 4 步补上文件清单，再在 Claude 服务器用 `tp data --verify <名称> <摘要值>` 核对。

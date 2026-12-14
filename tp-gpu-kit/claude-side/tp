@@ -214,7 +214,8 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
 
   tp mode                 設定本帳號、本專案的執行模式（在終端執行，不連線）
   tp mode show            查看執行模式與專案根目錄
-  tp mode local|gpu|auto  僅 Claude、僅 GPU 容器或按需選擇（預設 auto），同樣在終端執行。切換後重開 Claude Code
+  tp mode local|gpu       僅在 Claude 伺服器執行，或專案程式在 GPU 容器執行（預設 gpu），同樣在終端執行。
+                          切換後重開 Claude Code
   tp up                   建立連線，或確認連線還能用（沒有回應就重新連線）；連不上時逐站檢查。
                           之後的 tp 指令共用這條連線，8 小時沒用會自動關閉
   tp info                 列出會同步哪個資料夾、多少檔案、多大、最大的檔案和像是機密的檔案（不傳檔案）

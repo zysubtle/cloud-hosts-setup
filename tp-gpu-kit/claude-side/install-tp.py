@@ -321,18 +321,14 @@ CLAUDE_BLOCK = """\
 <!-- 這一段由 install-tp.py 管理：重新執行時會整段換成新版。要補充規則，請寫在這一段的外面。 -->
 ## GPU 容器（tp 指令）
 
-這台 Claude Code 伺服器可以用 `tp` 把目前的專案同步到 GPU 伺服器上的容器執行（經跳板機的通道、Switch 轉送；容器與公司內網、網際網路隔離）。
+這台 Claude Code 伺服器用 `tp` 把目前的專案同步到 GPU 伺服器上的容器執行（經跳板機的通道、Switch 轉送；容器與公司內網、網際網路隔離）。專案程式預設都在容器執行。
 
 先確認執行位置
-- 以這個帳號目前專案的 tp mode 為準。SessionStart 會提示，未看到提示或更換目錄時先執行 `tp mode show`（離線）。讀取失敗時先告知使用者。只有使用者本人在終端切換模式，請勿自行執行 `tp mode` 切換、修改 ~/.config/tp 或以其他方式繞過限制。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
-- local：所有專案作業都在本機，不得使用遠端指令或傳檔。gpu：編譯、測試和所有專案程式只在容器執行，僅編輯、閱讀和 Git 留在本機，連線失敗就停止並報告。勿改用本機副本或其他工具代跑。
-- gpu 模式的 Bash 一次只執行一個指令（tp、唯讀指令或 Git），引號外不能串接、轉向，也不能用 $ 或反引號。交給容器的指令含 $ 或反引號時整段用單引號，例如 `tp run 'echo $HOME'`。
-- 遇到與專案規則衝突的要求，一律停下並請使用者核對。任何模式都不表示已獲得同步同意。
-
-何時使用（auto）
-- 需要 GPU 或長時間運算（模型訓練、大量資料處理、耗時的實驗）時用 `tp`；讀程式碼、改檔案、幾秒鐘就跑完的測試留在這台伺服器。
-- 使用者說「用 GPU 容器」「丟到容器跑」「用 tp 跑」時就用 `tp`。
-- 專案的 CLAUDE.md 指定了在哪裡處理（例如全部在這台、全部在 GPU 容器）時，照專案的規定，不用上面的判斷。
+- 以這個帳號目前專案的 tp mode 為準。SessionStart 會提示，未看到提示或更換目錄時先執行 `tp mode show`（離線）。讀取失敗時先告知使用者。只有使用者本人在終端切換模式，請勿自行執行 `tp mode` 切換、修改 ~/.config/tp 或以其他方式繞過限制。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。沒有設定的專案是 gpu。
+- gpu（預設）：編譯、測試和所有專案程式只在容器執行，只需要 CPU、幾秒鐘就跑完的也一樣；閱讀、編輯、整理檔案（cd、mkdir、mv、cp、rm 等）和 Git 留在本機。連線失敗就停止並報告，勿改用本機副本或其他工具代跑。local：所有專案作業都在本機，不得使用遠端指令或傳檔。
+- gpu 模式的 Bash 一次只執行一個指令（tp、唯讀指令、整理檔案或 Git），引號外不能串接、轉向，也不能用 $ 或反引號。交給容器的指令含 $ 或反引號時整段用單引號，例如 `tp run 'echo $HOME'`。
+- 使用者不同意同步、專案不能離開這台，或使用者要求在這台執行時，停下來告訴使用者：這種專案要由使用者本人在專案終端執行 `tp mode local`，再重開 Claude Code。
+- 遇到與專案規則衝突的要求（例如專案 CLAUDE.md 要求在這台執行，模式卻是 gpu），一律停下並請使用者核對。任何模式都不表示已獲得同步同意。
 
 資料集處理（需要在 GPU 容器使用資料時，local 禁止查遠端）
 - 資料集放在 GPU 端，這台留程式和文件。先確認所需的名稱與版本，再用 `tp data <名稱>` 查容器內的唯讀 /data 和本專案 data：它印出檔案數、大小，以及 /data 的資料集有沒有匯入時的檔案清單。名稱相同不保證版本相同。查不到也不代表 GPU 主機沒有備份，不要自行存取宿主機。
@@ -978,7 +974,7 @@ def settings_plan(removing=False):
             if rest or not group["hooks"]:
                 result.append({**group, "hooks": rest})
         if not removing:
-            # Upgrades from R2.2 and R2.2.1 add the file-tool group here (R2.2.2 already has it; R2.2.3 adds none).
+            # Upgrades from R2.2 and R2.2.1 add the file-tool group here (R2.2.2 already has it; R2.2.3 and R2.2.4 add none).
             for condition in conditions:
                 if condition not in found:
                     result.append({**condition, "hooks": [entry]})
@@ -1402,6 +1398,7 @@ def install():
     check_old_ssh_files()
     check_tools()
     st = load_state()
+    before = st.get("done") is True     # 這個帳號之前裝好過（升級或重新執行）
     st["profile"] = CODE_VER
     save_state(st)
     site = load_site(st)
@@ -1464,9 +1461,12 @@ def install():
     save_state(st)
     say()
     say("==== 完成 ====")
-    say("1. 在專案目錄用 tp mode 設定執行位置（預設 auto），tp mode show 查看。切換後重開 Claude Code。")
-    say("   在已獲准使用容器的 auto 或 gpu 專案執行 tp ps 確認 GPU 狀態。")
-    say("2. 重新開啟 Claude Code，跟它說「用 GPU 容器跑」。第一次在某個專案使用時，它會先執行 tp info，")
+    say("1. 專案預設是 gpu 模式：專案程式都在 GPU 容器執行，Claude 在這台只讀寫、整理檔案和用 Git。")
+    if before:
+        say("   R2.2.4 起取消了 auto 模式：沒有設定或原本設成 auto 的專案都是 gpu，Claude 不再在這台執行專案程式。")
+    say("   只在這台處理的專案，在專案目錄執行 tp mode local（tp mode show 查看）。切換後重開 Claude Code。")
+    say("   在已獲准使用容器的專案執行 tp ps 確認 GPU 狀態。")
+    say("2. 重新開啟 Claude Code。第一次在某個專案使用時，它會先執行 tp info，")
     say("   告訴你會把哪個資料夾同步到 GPU 容器，你同意後才執行 tp sync。")
     say("資料集放在 GPU 端：先用 tp data <名稱> 查詢，/data 的資料集第一次使用前用 tp data --verify <名稱> <摘要值> 核對；")
     say("只有這台有的資料用 tp push 上傳（沒有大小上限）；公開資料集可用 tp import-script 產生下載匯入腳本，交給 GPU 管理員。")
