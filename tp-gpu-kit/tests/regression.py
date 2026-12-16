@@ -473,11 +473,13 @@ class Audit(unittest.TestCase):
         cfg.write_text(base + f"Include {d}/*.conf\nAllowUsers admin\n")
         bare.write_text(base + "AllowUsers admin\n")
         conf = Path(c.P(c.CLAUDE_SOURCE_CONF))
+        c.ROLE = c.STATE_NAME = "jump"
         reloads, real = [], c.run
 
         def run(cmd, **kw):
             if cmd[0] == "systemctl":
-                reloads.append(cmd[1:])
+                if cmd[1] != "is-active":
+                    reloads.append(cmd[1:])
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return real(cmd, **kw)
 
@@ -495,7 +497,7 @@ class Audit(unittest.TestCase):
             self.assertEqual([allowed(a, u) for a in ("198.51.100.7", "203.0.113.15") for u in ("root", "tp-relay")],
                              [["tp-relay"]] * 4)
             self.assertEqual(allowed("203.0.113.16"), ["admin"])
-            self.assertEqual(reloads, [["try-reload-or-restart", "ssh.service"]])
+            self.assertEqual(reloads, [["reload", "ssh.service"]])
             c.jp_claude_source_missing(st)
             self.assertEqual(len(reloads), 1)
             for other, why in (("Match Address 198.51.100.0/24\n    AllowUsers alice\n", "tp-relay alice"),
@@ -515,6 +517,87 @@ class Audit(unittest.TestCase):
             self.assertFalse(conf.exists())
             self.assertEqual(allowed("198.51.100.8"), ["admin"])
             self.assertEqual(len(reloads), 3)
+
+    @unittest.skipUnless(os.path.exists("/usr/sbin/sshd"), "needs the OpenSSH server binary (sshd -t/-T only)")
+    def test_jump_claude_source_reload_must_succeed(self):
+        """sshd 沒有確認重新載入（reload 失敗、沒有在執行、重新載入後停了）時明確報錯、不印成功、不記為完成；
+        再執行一次腳本時，檔案內容相同也會再試，成功後才記為完成。換 IP 和移除時失敗，也能再試成功。"""
+        c = self.c
+        c.ROLE = c.STATE_NAME = "jump"
+        d = Path(c.P("/etc/ssh/sshd_config.d"))
+        d.mkdir(parents=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.w/"hk")], check=True)
+        cfg = self.w/"sshd_config"
+        cfg.write_text(f"HostKey {self.w}/hk\nPidFile {self.w}/pid\nUsePAM no\nInclude {d}/*.conf\n")
+        conf = Path(c.P(c.CLAUDE_SOURCE_CONF))
+        sshd = {"active": True, "rc": 1, "dies": False}
+        reloads, real = [], c.run
+
+        def run(cmd, **kw):
+            if cmd[0] != "systemctl":
+                return real(cmd, **kw)
+            if cmd[1] == "is-active":
+                return subprocess.CompletedProcess(cmd, 0 if sshd["active"] and cmd[-1] == "ssh.service" else 3, "", "")
+            self.assertEqual(cmd[1:], ["reload", "ssh.service"])
+            reloads.append(sshd["rc"])
+            sshd["active"] = not sshd["dies"]
+            return subprocess.CompletedProcess(cmd, sshd["rc"], "", "Job for ssh.service failed." if sshd["rc"] else "")
+
+        def output(fn, *args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(*args)
+            return out.getvalue()
+
+        text = lambda frm: f"Match Address {frm}\n    AllowUsers tp-relay\nMatch all\n"
+        st = {"claude": "198.51.100.7", "done": ["claude", "from", "relay", "site"],
+              "switch": dict(switch="192.0.2.20", port=22, server="192.0.2.30", hostkey=key(), first=2222, last=2229)}
+        with patch.dict(os.environ, TP_RELAY_SSHD_CONFIG=str(cfg), TP_RELAY_USER="tp-relay"), \
+                patch.object(c, "run", run):
+            out = output(c.jp_claude_source_missing, st)
+            self.assertIn("✗ sshd 沒有重新載入（systemctl reload ssh.service 失敗，結束碼 1：Job for ssh.service failed.）", out)
+            self.assertIn("沒有記為完成", out)
+            self.assertNotIn("✓", out)
+            self.assertEqual(conf.read_text(), text("198.51.100.7"))
+            self.assertNotIn("claude_source", c.load_state())
+            sshd["rc"] = 0
+            out = output(c.jp_claude_source_missing, st)
+            self.assertIn("確認 sshd 已載入", out)
+            self.assertIn("✓ 從 198.51.100.7 只能登入 tp-relay：sshd 已重新載入", out)
+            self.assertEqual(c.load_state()["claude_source"], "198.51.100.7")
+            self.assertEqual(reloads, [1, 0])
+            self.assertEqual(output(c.jp_claude_source_missing, st), "")
+            self.assertEqual(reloads, [1, 0])
+            sshd["active"] = False
+            with self.assertRaisesRegex(c.Fail, "ssh.service、sshd.service 都沒有在執行"):
+                c.jp_claude_source(st, "198.51.100.7")
+            self.assertNotIn("claude_source", c.load_state())
+            self.assertEqual(reloads, [1, 0])
+            sshd.update(active=True, dies=True)
+            with self.assertRaisesRegex(c.Fail, "重新載入後 ssh.service 沒有在執行"):
+                c.jp_claude_source(st, "198.51.100.7")
+            self.assertNotIn("claude_source", c.load_state())
+            sshd.update(active=True, dies=False)
+            self.assertIn("✓ 從 198.51.100.7", output(c.jp_claude_source_missing, st))
+            self.assertEqual(c.load_state()["claude_source"], "198.51.100.7")
+            sshd["rc"] = 1
+            with patch.object(c, "relay_setup"), patch("builtins.input", side_effect=["198.51.100.8", "y"]), \
+                    self.assertRaisesRegex(c.Fail, "沒有記為完成"):
+                c.jp_claude_changed(st)
+            saved = c.load_state()
+            self.assertEqual((saved["claude"], "claude_source" in saved), ("198.51.100.8", False))
+            self.assertEqual(conf.read_text(), text("198.51.100.8"))
+            sshd["rc"] = 0
+            self.assertIn("✓ 從 198.51.100.8", output(c.jp_claude_source_missing, st))
+            self.assertEqual(c.load_state()["claude_source"], "198.51.100.8")
+            sshd["rc"] = 1
+            with self.assertRaisesRegex(c.Fail, "已經放回"):
+                c.claude_source(None)
+            self.assertEqual(conf.read_text(), text("198.51.100.8"))
+            sshd["rc"] = 0
+            c.claude_source(None)
+            self.assertFalse(conf.exists())
+            self.assertEqual(reloads, [1, 0, 0, 0, 1, 0, 1, 0])
 
 
 if __name__ == "__main__":

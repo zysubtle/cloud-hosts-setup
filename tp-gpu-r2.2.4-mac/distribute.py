@@ -20,10 +20,10 @@ from zipfile import BadZipFile, ZipFile
 
 HERE = Path(__file__).resolve().parent
 MASTER = "tp-gpu-kit-r2.2.4.zip"
-MASTER_SHA = "5ade92131f14ee9584805d524426453c0effbde23e85c157ce55d1803e984f76"
+MASTER_SHA = "4cb13e43809127870292dd0210e819fe635ca46fc39dbbf2b4af7212f55fb1e1"
 # 固定为此次发布的五个 ZIP。不会根据源目录中可被替换的清单自动信任新包。
 PACKAGES = {
-    "jump":   ("跳板机", "b700b4757c06f18a2b446ab605f96e6b7c7d1b0491c1e7dbefdcd775fc698901", "sudo python3 -I claude-side.py jump"),
+    "jump":   ("跳板机", "b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7", "sudo python3 -I claude-side.py jump"),
     "switch": ("Switch 服务器", "a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb", "sudo python3 -I gpu-side.py switch"),
     "build":  ("镜像构建机", "174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4", "python3 -I gpu-side.py build"),
     "gpu":    ("GPU 宿主机", "4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846", "sudo python3 -I gpu-side.py gpu"),
