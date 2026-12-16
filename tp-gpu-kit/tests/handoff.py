@@ -169,6 +169,8 @@ class Rehearsal:
                             if cmd[-1].startswith("tp-tunnel@") and cmd[1] in ("restart","is-active","disable"):
                                 name=cmd[-1].split("@")[1].split(".service")[0]
                                 return result(cmd,rc=self.tunnel(cmd[1],name))
+                            if cmd[-1] in ("ssh.service","sshd.service"):
+                                return result(cmd)        # the jump's sshd runs; is-active and reload succeed
                             if cmd[1]=="is-active":
                                 return result(cmd,rc=0 if self.ends else 3)
                             if cmd[1]=="start" and role=="vm":

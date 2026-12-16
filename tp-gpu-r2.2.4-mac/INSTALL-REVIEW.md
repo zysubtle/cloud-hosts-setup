@@ -16,6 +16,7 @@ R2.2.4 更新 Claude 服务器角色、跳板角色和 Mac 分发工具，协议
    - 跳板机生成 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`（`Match Address <Claude 服务器的来源>`、`AllowUsers tp-relay`、`Match all`），跳板机的其他账号（包括 root）都不接受从那里登录。`00-tp-relay.conf` 不变。
    - 什么时候写：首次安装、换 Switch 码、换 Claude 服务器的 IP 时写入；已设定好的跳板机执行一次新包的 `sudo python3 -I claude-side.py jump` 就补上；`remove jump` 时移除。
    - 写入后用 `sshd -t` 和 `sshd -T` 检查实际生效的 `AllowUsers` 只有 tp-relay，不通过或中途中断就还原，不重新载入 sshd。
+   - 检查通过后重新载入 sshd：`ssh.service`（或 `sshd.service`）原本在执行、`systemctl reload` 成功、之后仍在执行，才印出成功并记为完成。失败时印出「✗ sshd 沒有重新載入…」，不记为完成；再执行脚本时即使文件内容相同也会再试。
    - 已经建立的连接不受影响。不要从 Claude 服务器登录跳板机做管理。
 
 ## R2.2.3 的变动（从 R2.2.2 或更早版本升级时适用）
@@ -39,12 +40,12 @@ R2.2.4 更新 Claude 服务器角色、跳板角色和 Mac 分发工具，协议
 在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.4.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.4-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
 
 ```text
-cc4527ed645000c80e12a774f1e5147650e2036c9a4bd85f0b681c3c733aab6f  distribute.py
-5ade92131f14ee9584805d524426453c0effbde23e85c157ce55d1803e984f76  tp-gpu-kit-r2.2.4.zip
+e3e1a594b936dcc5fb7a1b525261882e8100884cc71f356405016c0ba28876a0  distribute.py
+4cb13e43809127870292dd0210e819fe635ca46fc39dbbf2b4af7212f55fb1e1  tp-gpu-kit-r2.2.4.zip
 174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4  tp-build.zip
 e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
-b700b4757c06f18a2b446ab605f96e6b7c7d1b0491c1e7dbefdcd775fc698901  tp-jump.zip
+b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 ```
 
@@ -54,7 +55,7 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 
 | 检查 | 结果 |
 | --- | --- |
-| 回归、首次安装、双人交接 | 分别通过 27、30、39 项。角色包换成 R2.2.4 后重跑双人交接。回归新增跳板机的来源限制，用真实的 `sshd -t`、`sshd -T` 检查：写入、内容相同时不重写，其他设置替同一来源多允许账号、放行 root 或没有 Include 时还原，以及移除。双人交接时，跳板机的 sshd 不设全局 `AllowUsers`，Claude 来源完全靠载入的 `00-tp-claude-source.conf` 限制，用户照常连接。 |
+| 回归、首次安装、双人交接 | 分别通过 28、30、39 项。角色包换成 R2.2.4 后重跑双人交接。回归新增跳板机的来源限制，用真实的 `sshd -t`、`sshd -T` 检查：写入、已生效时不重写，其他设置替同一来源多允许账号、放行 root 或没有 Include 时还原，以及移除。另一项模拟 sshd 重新载入失败（reload 失败、没有在执行、重新载入后停了）：明确报错、不印成功、不记为完成，再执行一次会再试并成功；换 IP 和移除时失败也能再试成功。双人交接时，跳板机的 sshd 不设全局 `AllowUsers`，Claude 来源完全靠载入的 `00-tp-claude-source.conf` 限制，用户照常连接。 |
 | `tests/modes.py` | 30 项通过。含两种模式和默认的 `gpu`、拒绝 `tp mode auto`、旧版存的 `auto` 读作 `gpu`、交互选择、终端限制（非终端或有 `CLAUDECODE` 时不能切换）、离线切换、并发保存、账号与路径隔离、嵌套项目、损坏配置的具体提示（不会改用默认的 `gpu`）、按引号判断、`gpu` 放行整理文件和 `git init`、`git clone` 但拒绝会运行程序的选项、整理文件碰到 tp 的设置和程序或包含它们的文件夹时拒绝（含 `~`、通配符、`{a,b}`、`{1..3}` 和相对路径）、家目录提示、拒绝为 `tp` 制造终端且不误拒普通命令、编辑工具保护、Hooks、升级补 Hook、符号链接、安装和移除。 |
 | `tests/uploads.py` | 17 项通过。验证真实 rsync 增量、`--check` 的合计大小、排除项、链接和查询，以及不用 `--mkpath` 建立多层目的目录。上传不限大小：0、1 GiB、100 GiB 的待传量在 sync、run、bg、push、prune 下都只传一次，不试算、不询问、不显示进度（有无 `CLAUDECODE` 相同）；只在终端执行 sync、push、prune 时显示进度；传输失败时提示原因、不启动任务，连不上时结束码为 255。`tp pull` 不限大小（3 GiB 稀疏文件），本机空间不足或读不到时拒绝。`tp data` 的文件数、大小和清单行数比对；`tp data --verify` 相符、摘要值不同、内容不同、缺少和多出文件、没有清单、读不到数据集时的结果和结束码，参数错误时不联网。`tp import-script` 的参数检查。 |
 | `tests/imports.py` | 10 项通过。用本机 HTTPS 服务（自签证书）和 SSH、sudo 替身执行生成的脚本：下载、续传、SHA-256 不符时停止且不连 VM、转址到 http 被拒、解开 tar 和 zip 时不写到暂存目录外面（含前一个 tar 留下的符号链接）、没有官方校验值时打印实际值、使用 VM 已设置的数据目录、拒绝不正确的数据目录、回答不是 `y` 时不导入、空间不足时停止、导入后的权限；先传到只有 root 能进的暂存目录再改名，同名已存在时停止且不下载，中断后接着传且容器看不到未完成的数据，导入期间名称被占用时停止并保留两边内容；生成的文件清单和手册命令的结果相同，和下载记录一起发布在 `.tp-manifest`（目录 0755、文件 0644）；上次中断留下大小、时间都相同的旧文件时，VM 上的核对不符，不发布；要导入的内容里没有文件时停止。 |

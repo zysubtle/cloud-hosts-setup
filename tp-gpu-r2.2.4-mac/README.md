@@ -152,7 +152,7 @@ GPU_VPN_IP 和 Switch 的地址是 **GPU 端地址**：只在你、Switch 管理
 各角色包的 SHA-256 如下。用**另一个渠道**告诉收件人（例如包用 distribute.py 或文件传输，校验值用电话或另一个聊天工具），请他收到后先核对：
 
 ```text
-b700b4757c06f18a2b446ab605f96e6b7c7d1b0491c1e7dbefdcd775fc698901  tp-jump.zip
+b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4  tp-build.zip
@@ -505,9 +505,9 @@ grep -Fx '4.0' outputs/verify.txt
      sudo python3 -I claude-side.py jump
      ```
 
-     设定都做完的跳板机会印出「這一版新增：從 Claude Code 伺服器（…）只能登入 tp-relay…」和「✓ 從 … 只能登入 tp-relay」，然后进入选单，按 Enter 离开。不用重贴代码，用户不用重新开通。
+     设定都做完的跳板机会先印出「這一版新增：…」（已经套用过这个限制的印「確認 sshd 已載入…」），要看到「✓ 從 … 只能登入 tp-relay：sshd 已重新載入…」才算完成，然后进入选单，按 Enter 离开。不用重贴代码，用户不用重新开通。
    - 之后从 Claude 服务器不能再登录跳板机的其他账号，已经连着的会话不受影响。
-   - 看到「！」开头的说明（例如别的设定替同一个来源另外允许了账号）时，照着修正后再执行一次。
+   - 看到「✗」开头的说明（例如 sshd 没有重新载入，或别的设定替同一个来源另外允许了账号）时，照着修正后再执行一次，会再试。
    - 在跳板机执行 `sudo sshd -T -C user=root,host=x,addr=<Claude 服务器 IP> | grep allowusers` 核对，应只有 `allowusers tp-relay`。
 6. 另外两种情况要告诉 GPU 服务器管理员：
    - 从 R2.2.1 或更早升级、GPU 宿主机是 Ubuntu 22.04：以后开 VM 维护连线，改用 `README-IT.md`「VM 的維護連線」里第一个网站写两次的指令。

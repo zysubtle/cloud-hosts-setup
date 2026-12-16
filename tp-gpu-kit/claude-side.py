@@ -1828,7 +1828,7 @@ def jp_relay(st, again=False):
     tunnel_setup(data)
     relay_prune(expand_dest(rng))
     relay_setup(st["claude"], [rng])
-    claude_source(st["claude"])
+    jp_claude_source(st, st["claude"])
     st["switch"] = data
     st["tunnel"] = 1
     save_state(st)
@@ -2172,32 +2172,63 @@ def jp_claude_changed(st):
     if not yes("執行？"):
         return
     relay_setup(v, [entry_range(st["switch"])])
-    claude_source(v)
-    st["claude"] = v
-    save_state(st)
+    st["claude"] = v        # tp-relay 已經只接受從 v 登入；下面失敗時，下次執行腳本照 v 再試
+    jp_claude_source(st, v)
 
 
 def claude_source_text(frm):
     return f"Match Address {frm}\n    AllowUsers {relay_user()}\nMatch all\n"
 
 
+def jp_claude_source(st, frm):
+    """claude_source(frm)，確認 sshd 重新載入以後，才在進度紀錄記下已生效（st["claude_source"]）；
+    失敗時這個記號已經清掉，下次執行腳本時 jp_claude_source_missing 會再試。"""
+    st.pop("claude_source", None)
+    save_state(st)
+    claude_source(frm)
+    st["claude_source"] = frm
+    save_state(st)
+
+
 def jp_claude_source_missing(st):
-    """設定步驟都做完後：CLAUDE_SOURCE_CONF 不存在或和 st["claude"] 不符時補上（R2.2.4 以前設定好的跳板機，
-    執行這一版時會走到這裡）。內容相同就不動。不通過時已經還原，說明原因後照常進選單，下次執行再試。"""
-    if read_text(P(CLAUDE_SOURCE_CONF)) == claude_source_text(st["claude"]):
+    """設定步驟都做完後：CLAUDE_SOURCE_CONF 不存在、和 st["claude"] 不符，或還沒確認 sshd 重新載入
+    （R2.2.4 以前設定好的跳板機、上次重新載入失敗）時套用；檔案內容相同也會再試重新載入。已經生效就不動。
+    失敗時說明原因、不記為完成，照常進選單，下次執行再試。"""
+    same = read_text(P(CLAUDE_SOURCE_CONF)) == claude_source_text(st["claude"])
+    if same and st.get("claude_source") == st["claude"]:
         return
-    say(f"這一版新增：從 Claude Code 伺服器（{st['claude']}）只能登入 tp-relay，不能登入這台的其他帳號（包括 root）。")
+    if same:
+        say(f"確認 sshd 已載入 {CLAUDE_SOURCE_CONF}（從 {st['claude']} 只能登入 tp-relay）：")
+    else:
+        say(f"這一版新增：從 Claude Code 伺服器（{st['claude']}）只能登入 tp-relay，不能登入這台的其他帳號（包括 root）。")
     try:
-        claude_source(st["claude"])
+        jp_claude_source(st, st["claude"])
     except Fail as e:
-        warn(f"{e}。修正後再執行一次這個腳本，會再試一次")
+        say(f"✗ {e}。修正後再執行一次這個腳本，會再試一次")
         log(f"失敗：{e}")
+
+
+def sshd_reload():
+    """重新載入正在執行的 sshd 並確認：單元在執行、systemctl reload 成功、之後仍在執行。成功回傳 None，否則回傳原因。"""
+    def running(unit):
+        return run(["systemctl", "is-active", "--quiet", unit], check=False, show=False).returncode == 0
+    for unit in ("ssh.service", "sshd.service"):
+        if running(unit):
+            r = run(["systemctl", "reload", unit], check=False, capture=True)
+            if r.returncode != 0:
+                detail = ((r.stderr or "") + (r.stdout or "")).strip()
+                return f"systemctl reload {unit} 失敗，結束碼 {r.returncode}" + (f"：{detail}" if detail else "")
+            time.sleep(0 if TEST else 1)
+            return None if running(unit) else f"重新載入後 {unit} 沒有在執行"
+    return "ssh.service、sshd.service 都沒有在執行"
 
 
 def claude_source(frm):
     """寫入 CLAUDE_SOURCE_CONF：從 Claude Code 伺服器的來源 frm 只能登入轉送帳號；frm 是 None 時移除這個檔案。
     改完先用 sshd -t 檢查設定；寫入時再用 sshd -T 確認從 frm 的每個來源登入時，實際生效的 AllowUsers 只有轉送帳號
-    （別的設定檔可能替同一個來源另外允許帳號）。不通過或中途中斷就還原，sshd 不重新載入。"""
+    （別的設定檔可能替同一個來源另外允許帳號）。不通過或中途中斷就還原，sshd 不重新載入。
+    通過後重新載入 sshd，確認成功才印出成功；失敗時丟出 Fail：寫入時檔案留著（下次執行再試），
+    移除時放回原來的檔案（和還在執行的 sshd 一致，再執行一次 remove jump 會再試）。"""
     user = relay_user()
     sshd = "/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else "sshd"
     conf = relay_paths()[0]
@@ -2230,13 +2261,15 @@ def claude_source(frm):
                 rm_path(CLAUDE_SOURCE_CONF)
             else:
                 write_file(CLAUDE_SOURCE_CONF, old)
-    for unit in ("ssh.service", "sshd.service"):
-        if run(["systemctl", "try-reload-or-restart", unit], check=False).returncode == 0:
-            break
-    else:
-        warn("沒辦法重新載入 sshd，請手動執行：sudo systemctl reload ssh")
+    why = sshd_reload()
+    if why and not frm:
+        if old is not None:
+            write_file(CLAUDE_SOURCE_CONF, old)
+        raise Fail(f"sshd 沒有重新載入（{why}）：已經放回 {CLAUDE_SOURCE_CONF}，限制仍然有效")
+    if why:
+        raise Fail(f"sshd 沒有重新載入（{why}）：從 {frm} 只能登入 {user} 的限制還沒生效，沒有記為完成（設定檔已經寫好）")
     if frm:
-        ok(f"從 {frm} 只能登入 {user}（sshd -t 和實際生效的 AllowUsers 都檢查過）")
+        ok(f"從 {frm} 只能登入 {user}：sshd 已重新載入，實際生效的 AllowUsers 也檢查過")
 
 
 # ======================================================================
