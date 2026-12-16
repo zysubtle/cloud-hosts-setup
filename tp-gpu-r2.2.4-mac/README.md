@@ -22,7 +22,7 @@
 
 | 情况 | 看哪一节 |
 | --- | --- |
-| 已经部署过 R2.1.2～R2.2.3，要升级到 R2.2.4 | 第 9 节。只换 Claude 服务器的包 |
+| 已经部署过 R2.1.2～R2.2.3，要升级到 R2.2.4 | 第 9 节。换 Claude 服务器和跳板机的包 |
 | 第一次部署 | 第 1～5 节，按顺序做 |
 | 加一位用户 | 第 5 节 |
 | 有人连不上、要数据集、要加套件、要移除用户、丢了代码 | 第 7 节 |
@@ -130,6 +130,7 @@ GPU_VPN_IP 和 Switch 的地址是 **GPU 端地址**：只在你、Switch 管理
   - sshd 有 `AllowUsers`、`AllowGroups` 或 PAM 限制时，要允许 `tp-relay`。
   - fail2ban 的 `ignoreip`（和 `PerSourcePenaltyExemptList`）加上 Claude 服务器的 IP。
   - 跳板机和 Claude 服务器必须是不同的机器，跳板机上只放可信的账号。
+  - 不要从 Claude 服务器登录跳板机做管理：A3 以后，从 Claude 服务器的 IP 只能登录 `tp-relay`，跳板机的其他账号（包括 root）都会被拒绝。
 
 ## 3. 发资料
 
@@ -151,7 +152,7 @@ GPU_VPN_IP 和 Switch 的地址是 **GPU 端地址**：只在你、Switch 管理
 各角色包的 SHA-256 如下。用**另一个渠道**告诉收件人（例如包用 distribute.py 或文件传输，校验值用电话或另一个聊天工具），请他收到后先核对：
 
 ```text
-1c2212e62c7ab1e6b23190dc4b29c4436709c74bccd5c37d0fea05f382793d38  tp-jump.zip
+b700b4757c06f18a2b446ab605f96e6b7c7d1b0491c1e7dbefdcd775fc698901  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4  tp-build.zip
@@ -239,7 +240,7 @@ unzip tp-<角色>.zip                       # 得到 ~/tp-r2.2.4/tp-gpu-kit；�
 **A3　你（跳板机）**
 
 - 什么时候：收到 Switch 码。
-- 再执行 A1 的同一个指令，贴上 Switch 码。屏幕显示 Switch 的主机金钥类型和指纹，和电话里念的相同才继续，不同就停下来查。类型不是 `ssh-ed25519` 时，请对方改查同类型的文件（例如 `ssh_host_ecdsa_key.pub`）。脚本连到 Switch，建立通道服务和转送账号 `tp-relay`。接着输入 Claude 服务器连到跳板机用的地址和 SSH 端口，对照资产记录核对后，屏幕印出**设定码**（SITE）。
+- 再执行 A1 的同一个指令，贴上 Switch 码。屏幕显示 Switch 的主机金钥类型和指纹，和电话里念的相同才继续，不同就停下来查。类型不是 `ssh-ed25519` 时，请对方改查同类型的文件（例如 `ssh_host_ecdsa_key.pub`）。脚本连到 Switch，建立通道服务和转送账号 `tp-relay`，并让 Claude 服务器的 IP 只能登录 `tp-relay`（写入 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`，检查不通过就还原并说明原因）。接着输入 Claude 服务器连到跳板机用的地址和 SSH 端口，对照资产记录核对后，屏幕印出**设定码**（SITE）。
 - 你接着做：把设定码发给 Claude 服务器管理员，请他做 A4。
 
 **A4　Claude 服务器管理员**
@@ -452,7 +453,7 @@ grep -Fx '4.0' outputs/verify.txt
 | 变动 | 谁先做 | 产生 | 你转给谁 | 对方做什么 |
 | --- | --- | --- | --- | --- |
 | 跳板机的出口 IP | 你：跳板机选 11 | 新跳板码 | Switch 管理员 | 选 7 贴上，再改安全组和自动封锁的例外 |
-| Claude 服务器的 IP | 你：跳板机选 10 | — | — | — |
+| Claude 服务器的 IP | 你：跳板机选 10（`00-tp-claude-source.conf` 一起更新） | — | — | — |
 | 跳板机的地址或 SSH 端口 | 你：跳板机选 12 | 新设定码 | Claude 服务器管理员 | 执行 `sudo python3 -I claude-side.py claude`，选 1 贴上。之后你通知每位用户重跑 `install-tp.py` |
 | 跳板机的主机金钥 | 你：先通知用户（`tp` 会说主机金钥不符，这是预期的），再选 8 | 设定码 | Claude 服务器管理员 | 同上 |
 | Switch 的地址或 SSH 端口 | Switch 管理员选 8（只换了主机金钥时选 6） | 新 Switch 码 | 你自己用 | 跳板机选 9 贴上 |
@@ -463,7 +464,7 @@ grep -Fx '4.0' outputs/verify.txt
 
 ## 9. 从 R2.1.2～R2.2.3 升级到 R2.2.4
 
-**只换 Claude 服务器的包。** 跳板角色包和 R2.1.2 逐字节相同；Switch、构建机、GPU 角色包和 R2.2.2 逐字节相同。这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。
+**换 Claude 服务器和跳板机的包。** Switch、构建机、GPU 角色包和 R2.2.2 逐字节相同，这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，Claude 服务器的包没有变，只做第 5 步。
 
 1. **你：先通知所有用户。** 可以直接转发这段：
 
@@ -488,7 +489,27 @@ grep -Fx '4.0' outputs/verify.txt
 
    选 2「更新 /opt/tp-gpu 的檔案」，核对 `/opt/tp-gpu` 里有 `site.code`、`install-tp.py`、`tp`、`tp-mode.py`。设定码不变，不用重贴。做完告诉你。
 4. **你：通知每位用户**在 Claude 服务器上用自己的账号执行 `python3 -I /opt/tp-gpu/install-tp.py`（不要加 sudo），用 `tp mode show` 核对模式，再重新打开 Claude Code。金钥和授权沿用，不用重新开通。
-5. 另外两种情况要告诉 GPU 服务器管理员：
+5. **你（跳板机）：换跳板角色包。**
+   - 跳板机上如果已经有之前发过的 `~/tp-r2.2.4`，先改名移开（例如 `mv ~/tp-r2.2.4 ~/tp-r2.2.4-old`），否则 distribute.py 会停下、不覆盖。
+   - 分发。`jump-admin` 换成跳板机的 SSH 别名：
+
+     ```bash
+     cd ~/Downloads/tp-gpu-r2.2.4-mac
+     python3 -I distribute.py --target jump=jump-admin
+     ```
+
+   - 另开一个终端登录跳板机（不要在 Claude Code 里做），核对 `tp-jump.zip` 的校验值（第 3.1 节）后执行：
+
+     ```bash
+     cd ~/tp-r2.2.4/tp-gpu-kit
+     sudo python3 -I claude-side.py jump
+     ```
+
+     设定都做完的跳板机会印出「這一版新增：從 Claude Code 伺服器（…）只能登入 tp-relay…」和「✓ 從 … 只能登入 tp-relay」，然后进入选单，按 Enter 离开。不用重贴代码，用户不用重新开通。
+   - 之后从 Claude 服务器不能再登录跳板机的其他账号，已经连着的会话不受影响。
+   - 看到「！」开头的说明（例如别的设定替同一个来源另外允许了账号）时，照着修正后再执行一次。
+   - 在跳板机执行 `sudo sshd -T -C user=root,host=x,addr=<Claude 服务器 IP> | grep allowusers` 核对，应只有 `allowusers tp-relay`。
+6. 另外两种情况要告诉 GPU 服务器管理员：
    - 从 R2.2.1 或更早升级、GPU 宿主机是 Ubuntu 22.04：以后开 VM 维护连线，改用 `README-IT.md`「VM 的維護連線」里第一个网站写两次的指令。
    - 从 R2.2.2 或更早升级、共用的 `/data` 已经有数据集：照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步补上文件清单，把每个数据集的摘要值给你，你再转给在用的用户。
 

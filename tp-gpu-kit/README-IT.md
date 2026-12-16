@@ -111,7 +111,7 @@ Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接
 
 | 環節 | 做法 | 設定在 |
 |---|---|---|
-| 跳板機 | tp-relay 只用金鑰登入，只能從 Claude Code 伺服器登入。每位同事的金鑰只能轉送到他自己的入口（跳板本機的 `127.0.0.1:<22000+容器埠>`），轉送到 Switch、GPU 伺服器或別人的入口都會被拒絕。不能開 shell、執行指令、用 SFTP、轉送 SSH agent 或反向轉送 | `relay/setup-relay.sh`（跳板機的管理員） |
+| 跳板機 | tp-relay 只用金鑰登入，只能從 Claude Code 伺服器登入。每位同事的金鑰只能轉送到他自己的入口（跳板本機的 `127.0.0.1:<22000+容器埠>`），轉送到 Switch、GPU 伺服器或別人的入口都會被拒絕。不能開 shell、執行指令、用 SFTP、轉送 SSH agent 或反向轉送。反過來，從 Claude Code 伺服器的來源 IP 只能登入 tp-relay，這台的其他帳號（包括 root）都不接受從那裡登入：`/etc/ssh/sshd_config.d/00-tp-claude-source.conf` 寫的是 `Match Address <來源>`、`AllowUsers tp-relay`、`Match all`。這個檔案只設 `AllowUsers`，`00-tp-relay.conf` 沒有這一項，所以排在前面也不會蓋過 tp-relay 的限制。寫入後用 `sshd -t` 和 `sshd -T`（從每個來源，以 tp-relay、root、執行 sudo 的帳號和不存在的帳號查）確認實際生效的 `AllowUsers` 只有 tp-relay，不通過就還原、不重新載入 sshd | `relay/setup-relay.sh`、`claude-side.py`（跳板機的管理員） |
 | 跳板機的通道服務 | 每位同事一個 `tp-tunnel@<名稱>`，以沒有特權的系統帳號 tp-tunnel（不能登入）執行 `ssh -N -L 127.0.0.1:<入口埠>:GPU_VPN_IP:<容器埠> tp-switch`，用這位同事專用的通道私鑰登入 Switch。嚴格核對 Switch 的主機金鑰（只認 Switch 碼裡的，不用系統的 known_hosts）、不用也不轉送 SSH agent，入口開不起來就結束。斷線後 10 秒重試同一條路線，沒有別的路線。Switch 的位址、主機金鑰和通道私鑰在 `/etc/tp-tunnel`（只有 root 和 tp-tunnel 能讀） | `claude-side/systemd/tp-tunnel@.service`、`claude-side.py`（跳板機的管理員） |
 | Switch | tp-relay 只用金鑰登入，只能從跳板機的出口 IP 登入（雲端防火牆也只開放這個 IP）。登記的是跳板機的通道金鑰（不是同事自己的金鑰），每把只能轉送到這位同事在 GPU 伺服器上的容器埠，轉送到 Switch 自己的 SSH 埠或別人的容器埠都會被拒絕。不能開 shell、執行指令、用 SFTP、轉送 SSH agent 或反向轉送 | `relay/setup-relay.sh` |
 | GPU 伺服器的入口 | 2222–2299 埠只接受 Switch 的來源 IP。每個埠由 tp-vm-proxy 轉到 VM 的同一個埠。轉送程式以臨時帳號執行，沒有任何特權，只能開網路連線 | `host/vm-firewall.sh`、`host/systemd/tp-vm-proxy@.*` |
@@ -1165,6 +1165,8 @@ sudo rm -f /etc/systemd/system/tp-tunnel@.service; sudo systemctl daemon-reload
 sudo rm -rf /etc/tp-tunnel                                                  # 通道的私鑰、SSH 設定、Switch 的主機金鑰
 sudo pkill -u tp-tunnel; sudo userdel tp-tunnel
 sudo sh relay/setup-relay.sh uninstall                                      # 在設定包資料夾執行
+sudo rm -f /etc/ssh/sshd_config.d/00-tp-claude-source.conf                  # Claude Code 伺服器的來源只能登入 tp-relay
+sudo sshd -t && sudo systemctl reload ssh
 sudo rm -f /var/lib/tp-gpu-setup/jump.json
 # 12-09 以前的版本留下的本機轉送埠 tp-switch-proxy（有的話）
 sudo systemctl stop 'tp-switch-proxy@*'

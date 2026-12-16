@@ -286,6 +286,7 @@ class FirstRun(unittest.TestCase):
         b=answer(s.sw_code,["192.0.2.20","22"],"SWITCH",ss)
         mock(j,"tunnel_account",return_value=(os.getuid(),os.getgid()))
         mock(j,"relay_prune")
+        mock(j,"claude_source")
         mock(j,"remove_old_proxy")
         oldrun=j.run
         def allowed(args,**kw):

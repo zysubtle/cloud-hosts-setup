@@ -1385,6 +1385,8 @@ NOLOGIN = ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false")
 # 上一版在這台開的本機轉送埠（直接轉到 Switch 的 SSH 埠）：這一版不用，有的話移除
 OLD_PROXY_FILES = ("/etc/systemd/system/tp-switch-proxy@.socket", "/etc/systemd/system/tp-switch-proxy@.service",
                    "/etc/default/tp-switch-proxy")
+# 從 Claude Code 伺服器的來源（st["claude"]）只能登入轉送帳號；00-tp-relay.conf 由 setup-relay.sh 管理，不動
+CLAUDE_SOURCE_CONF = "/etc/ssh/sshd_config.d/00-tp-claude-source.conf"
 
 
 # ======================================================================
@@ -1415,6 +1417,7 @@ def jump_role():
         jp_show_from(st)
     jp_refresh_notes(st)
     run_steps(st, steps)
+    jp_claude_source_missing(st)
     say("新增同事：選 1 貼上同事碼，把申請碼交給 GPU 伺服器的管理員；拿到開通碼（Switch 的管理員登記後轉來）後選 2 貼上，把連線碼交給同事。")
     menu_loop("跳板機", [
         ("1", "登記同事（貼上同事碼 → 申請碼交給 GPU 伺服器的管理員）", lambda: jp_register(st)),
@@ -1815,6 +1818,8 @@ def jp_relay(st, again=False):
     say(f"  3. 用 setup-relay.sh 建立轉送帳號 tp-relay：只能從 {st['claude']} 登入，只能轉送到這台的入口埠 {rng}"
         "（每位同事的金鑰只能到自己的入口埠），不能轉送到 Switch 或其他地方。")
     say("     它只改 tp-relay 這個帳號的 sshd 設定；套用前會比對 root 和其他帳號的有效設定，有任何不同就還原。")
+    say(f"  4. 寫入 {CLAUDE_SOURCE_CONF}：從 {st['claude']} 只能登入 tp-relay，不能登入這台的其他帳號（包括 root）；"
+        "寫入後檢查實際生效的設定，不通過就還原。")
     if not yes("執行？"):
         if again:
             return
@@ -1823,6 +1828,7 @@ def jp_relay(st, again=False):
     tunnel_setup(data)
     relay_prune(expand_dest(rng))
     relay_setup(st["claude"], [rng])
+    claude_source(st["claude"])
     st["switch"] = data
     st["tunnel"] = 1
     save_state(st)
@@ -2162,11 +2168,75 @@ def jp_claude_changed(st):
         say("沒有變更。")
         return
     say(f"轉送帳號 tp-relay 改成只能從 {v} 登入；已登記的同事會一起更新。")
+    say(f"{CLAUDE_SOURCE_CONF} 也改成 {v}：從那裡只能登入 tp-relay。")
     if not yes("執行？"):
         return
     relay_setup(v, [entry_range(st["switch"])])
+    claude_source(v)
     st["claude"] = v
     save_state(st)
+
+
+def claude_source_text(frm):
+    return f"Match Address {frm}\n    AllowUsers {relay_user()}\nMatch all\n"
+
+
+def jp_claude_source_missing(st):
+    """設定步驟都做完後：CLAUDE_SOURCE_CONF 不存在或和 st["claude"] 不符時補上（R2.2.4 以前設定好的跳板機，
+    執行這一版時會走到這裡）。內容相同就不動。不通過時已經還原，說明原因後照常進選單，下次執行再試。"""
+    if read_text(P(CLAUDE_SOURCE_CONF)) == claude_source_text(st["claude"]):
+        return
+    say(f"這一版新增：從 Claude Code 伺服器（{st['claude']}）只能登入 tp-relay，不能登入這台的其他帳號（包括 root）。")
+    try:
+        claude_source(st["claude"])
+    except Fail as e:
+        warn(f"{e}。修正後再執行一次這個腳本，會再試一次")
+        log(f"失敗：{e}")
+
+
+def claude_source(frm):
+    """寫入 CLAUDE_SOURCE_CONF：從 Claude Code 伺服器的來源 frm 只能登入轉送帳號；frm 是 None 時移除這個檔案。
+    改完先用 sshd -t 檢查設定；寫入時再用 sshd -T 確認從 frm 的每個來源登入時，實際生效的 AllowUsers 只有轉送帳號
+    （別的設定檔可能替同一個來源另外允許帳號）。不通過或中途中斷就還原，sshd 不重新載入。"""
+    user = relay_user()
+    sshd = "/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else "sshd"
+    conf = relay_paths()[0]
+    old = read_text(P(CLAUDE_SOURCE_CONF))
+    passed = False
+    try:
+        if frm:
+            write_file(CLAUDE_SOURCE_CONF, claude_source_text(frm))
+        else:
+            rm_path(CLAUDE_SOURCE_CONF)
+        r = run([sshd, "-t", "-f", conf], check=False, capture=True, show=False)
+        if r.returncode != 0:
+            raise Fail("sshd -t 不通過（已經還原，sshd 沒有重新載入）：" + ((r.stderr or "") + (r.stdout or "")).strip())
+        for addr in (frm.split(",") if frm else []):
+            addr = addr.split("/")[0]
+            for u in dict.fromkeys(x for x in (user, "root", os.environ.get("SUDO_USER"), "tp-relay-check-nobody") if x):
+                r = run([sshd, "-T", "-f", conf, "-C", f"user={u},host=tp-check,addr={addr}"],
+                        check=False, capture=True, show=False)
+                if r.returncode != 0:
+                    raise Fail("sshd -T 失敗（已經還原，sshd 沒有重新載入）：" + (r.stderr or "").strip())
+                got = [x.split(" ", 1)[1] for x in r.stdout.splitlines() if x.startswith("allowusers ")]
+                if got != [user]:
+                    raise Fail(f"從 {addr} 以 {u} 登入時，實際生效的 AllowUsers 是「{' '.join(got) or '沒有限制'}」，"
+                               f"應該只有 {user}（已經還原，sshd 沒有重新載入）。請確認 {conf} 有 Include "
+                               f"{os.path.dirname(CLAUDE_SOURCE_CONF)}/*.conf，而且別的設定沒有替這個來源另外允許帳號")
+        passed = True
+    finally:
+        if not passed:
+            if old is None:
+                rm_path(CLAUDE_SOURCE_CONF)
+            else:
+                write_file(CLAUDE_SOURCE_CONF, old)
+    for unit in ("ssh.service", "sshd.service"):
+        if run(["systemctl", "try-reload-or-restart", unit], check=False).returncode == 0:
+            break
+    else:
+        warn("沒辦法重新載入 sshd，請手動執行：sudo systemctl reload ssh")
+    if frm:
+        ok(f"從 {frm} 只能登入 {user}（sshd -t 和實際生效的 AllowUsers 都檢查過）")
 
 
 # ======================================================================
@@ -2357,6 +2427,9 @@ def jump_remove():
     if os.path.exists(conf) or os.path.isdir(os.path.dirname(keys)) or user_exists(relay_user()):
         items.append((f"轉送帳號 {relay_user()}：sshd 設定 {conf}、金鑰清單（{len(relay_keys())} 把）、帳號本身",
                       lambda: relay("uninstall"), None))
+    if os.path.exists(P(CLAUDE_SOURCE_CONF)):
+        items.append((f"sshd 設定 {CLAUDE_SOURCE_CONF}（從 Claude Code 伺服器只能登入 {relay_user()}）",
+                      lambda: claude_source(None), None))
     if st.get("proxy_port") is not None or any(os.path.exists(P(f)) for f in OLD_PROXY_FILES):
         items.append(("上一版的本機轉送埠 tp-switch-proxy（直接轉到 Switch 的 SSH 埠）", lambda: remove_old_proxy(st),
                       None))

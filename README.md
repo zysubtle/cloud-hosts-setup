@@ -24,18 +24,19 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 已部署 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3
 
-只更新 Claude 角色。跳板角色包与 R2.1.2 完全相同，Switch、镜像构建机和 GPU 角色包与 R2.2.2 完全相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包），已部署的不必更新或重装。
+更新 Claude 角色和跳板角色。Switch、镜像构建机和 GPU 角色包与 R2.2.2 完全相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包），已部署的不必更新或重装。
 
 1. 管理员核对新版 `tp-claude.zip`，在独立新目录解压。进入其中的 `tp-gpu-kit`，执行 `sudo python3 -I claude-side.py claude` 并选 **2**。
 2. 每位同事在 Claude 服务器以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，换上新的 `tp` 和 CLAUDE.md 规则（从 R2.2 或 R2.2.1 升级时会在 `~/.claude/settings.json` 补上编辑工具的 Hook，从 R2.2.2 或 R2.2.3 升级不改动 `settings.json`）。升级后没有设置或原来设为 `auto` 的项目都是 `gpu`，Claude 不再在 Claude 服务器运行项目程序，请事先告知同事；只在本机处理的项目在终端进入项目执行 `tp mode local`，用 `tp mode show` 核对后重开 Claude Code。
 3. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04（OpenSSH 8.9p1）时，旧版打印的 VM 维护连接命令会挡下 archive.ubuntu.com。之后开维护连接时，改用 [README-IT.md](tp-gpu-kit/README-IT.md)「VM 的維護連線」中第一个网站写两次的命令。
 4. 从 R2.2.2 或更早版本升级时，已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 [GPU 服务器手册](tp-gpu-kit/手冊-GPU伺服器.md)「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
+5. 跳板机：核对新版 `tp-jump.zip`，在独立新目录解压，执行一次 `sudo python3 -I claude-side.py jump`。脚本会补上 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`：从 Claude 服务器的 IP 只能登录 `tp-relay`，跳板机的其他账号（包括 root）都不接受从那里登录，已经连着的会话不受影响。不用重贴代码，同事不用重新开通。12-16 以前已经按 R2.2.4 部署好的，只做这一步。
 
 首次部署请使用管理用 Mac 上的 [R2.2.4 分发目录](tp-gpu-r2.2.4-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。负责分发的人照[分发人手册](tp-gpu-r2.2.4-mac/README.md)安排各角色的顺序、转交代码。
 
 ### 源码与验证
 
-`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `42d903fe4c1664bb17f3ff8b2865da415c96fa7a918f5c30f70692332f176e3f`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `f274b34f86a16adaa61a4766e44063eb99e537e53d765a9ea68229ff34872144`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 

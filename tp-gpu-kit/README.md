@@ -1,6 +1,8 @@
 # tp-gpu-kit R2.2.4
 
-R2.2.4 只改 Claude 角色：`gpu` 成为默认模式，取消 `auto`。没有设置或原来设为 `auto` 的项目，Claude 不再在 Claude 服务器运行项目程序（只需 CPU、几秒钟就跑完的也一样），一律经 `tp` 在 GPU 容器执行；极少数只在本机处理的项目由同事本人执行 `tp mode local`。`gpu` 模式下 Claude 仍可在本机读写和整理文件（`cd`、`mkdir`、`mv`、`cp`、`rm` 等）和使用 Git（含 `git init`、`git clone`），但不能用这些命令改动 tp 的设置和程序。
+R2.2.4 改了 Claude 角色和跳板角色。Claude 角色：`gpu` 成为默认模式，取消 `auto`。没有设置或原来设为 `auto` 的项目，Claude 不再在 Claude 服务器运行项目程序（只需 CPU、几秒钟就跑完的也一样），一律经 `tp` 在 GPU 容器执行；极少数只在本机处理的项目由同事本人执行 `tp mode local`。`gpu` 模式下 Claude 仍可在本机读写和整理文件（`cd`、`mkdir`、`mv`、`cp`、`rm` 等）和使用 Git（含 `git init`、`git clone`），但不能用这些命令改动 tp 的设置和程序。
+
+跳板角色：从 Claude 服务器的来源 IP 只能登录转送账号 `tp-relay`，跳板机的其他账号（包括 root）都不接受从那里登录。设置写在 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`，写入后用 `sshd -t` 和实际生效的 `AllowUsers` 检查，不通过就还原；`00-tp-relay.conf` 不变。
 
 R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claude 服务器保留代码和文档，结果按需拉回。上传和 `tp pull` 都取消大小上限。新增 `tp import-script`，为公开数据集生成下载导入脚本，交给 GPU 管理员；脚本先传到暂存目录，传完才改名成容器看得到的 `/data/<名称>`，同名已存在时停止，不覆盖也不混入。导入时生成文件清单（每个文件的 SHA-256）并打印摘要值，同事首次使用前用新增的 `tp data --verify <名称> <摘要值>` 在容器里逐一核对。`tp mode` 在 Claude Code 中执行时一律不能切换。数据集查询和 R2.2.2 的各项修正保持不变。可直接使用 `tp run` 运行自己的程序、`tp sh` 打开终端、`tp bg` 启动长任务，并使用同步、日志和结果下载。保留原项目的 `TPGPU1` 交接码格式。
 
@@ -8,13 +10,14 @@ R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claud
 
 ## 从 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 升级
 
-只需更新 Claude 角色。跳板角色包与 R2.1.2 逐字节相同，Switch、构建机和 GPU 角色包与 R2.2.2 逐字节相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包）。已部署的无需更新 VM、镜像或容器。请先保全已有配置和密钥。
+更新 Claude 角色和跳板角色。Switch、构建机和 GPU 角色包与 R2.2.2 逐字节相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包）。已部署的无需更新 VM、镜像或容器。请先保全已有配置和密钥。
 
 1. 管理员在新 `tp-claude.zip` 解压后的 `tp-gpu-kit` 目录执行 `sudo python3 -I claude-side.py claude`，选 **2** 更新。
 2. 同事以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，换上新的 `tp` 和 CLAUDE.md 规则。从 R2.2 或 R2.2.1 升级时会在 `~/.claude/settings.json` 补上编辑工具的 Hook，从 R2.2.2 或 R2.2.3 升级不改动 `settings.json`，其他项目不动。升级后没有设置或原来设为 `auto` 的项目都是 `gpu`，已设为 `local` 或 `gpu` 的保持不变。只在 Claude 服务器处理的项目，在终端进入项目目录运行 `tp mode`，选 **1** 只在 Claude 服务器执行（`local`），**2** 项目程序在 GPU 容器执行（`gpu`，默认），**0** 取消；也可直接执行 `tp mode local`。切换须由本人在终端执行，Claude Code 只能查询。用 `tp mode show` 核对，切换后重开 Claude Code。
 3. 选择模式只写入用户目录。首次同步仍须先检查 `tp info`，得到同意后执行 `tp sync`。`local` 会拒绝全部远端子命令。`gpu` 由 Claude Code Hooks 提示并拦截常见的本机 Bash 误操作，保留本机编辑、整理文件及 Git，普通终端仍需手动使用 `tp run`。详见[用户手册](手冊-用戶.md)。
 4. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04 时，之后开 VM 维护连接请改用 `README-IT.md`「VM 的維護連線」中的命令（第一个网站写两次）。旧命令会让 VM 里的 `apt update` 连不上 archive.ubuntu.com。
 5. 从 R2.2.2 或更早版本升级时，已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
+6. 跳板管理员在新 `tp-jump.zip` 解压后的 `tp-gpu-kit` 目录执行一次 `sudo python3 -I claude-side.py jump`。设置都做完的跳板机会补上 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf` 并检查，不用重贴代码，同事不用重新开通。之后从 Claude 服务器的 IP 不能再登录跳板机的其他账号，已经连着的会话不受影响。
 
 ## GPU 端需要数据时
 

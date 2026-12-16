@@ -80,11 +80,15 @@ class Rehearsal:
         for role,addr in (("jump",J),("switch",S)):
             d=self.machines[role]
             lab.key(d/"hostkey")
+            # The jump sshd has no global AllowUsers: its limit for the Claude source comes from the file
+            # claude-side.py writes (00-tp-claude-source.conf), which the running jump sshd loads.
+            allow="" if role=="jump" else f"AllowUsers {user}\n"
+            extra=f"Include {d}/etc/ssh/sshd_config.d/*.conf\n" if role=="jump" else ""
             (d/"sshd_config").write_text(
                 f"ListenAddress {addr}\nPort {self.ports[role]}\nHostKey {d}/hostkey\n"
                 f"PidFile {d}/pid\nPasswordAuthentication no\nPubkeyAuthentication yes\n"
-                f"PermitRootLogin no\nStrictModes yes\nAllowUsers {user}\nUsePAM no\nUseDNS no\n"
-                f"KbdInteractiveAuthentication no\nAuthorizedKeysFile none\nInclude {d}/relay.conf\n")
+                f"PermitRootLogin no\nStrictModes yes\n{allow}UsePAM no\nUseDNS no\n"
+                f"KbdInteractiveAuthentication no\nAuthorizedKeysFile none\nInclude {d}/relay.conf\n{extra}")
         # The preceding loopback suite may leave TIME_WAIT entries on the first port.
         # Never take over a live listener. Check with the same reuse option as the tunnel.
         for n in (1,2):
@@ -228,6 +232,12 @@ class Rehearsal:
         site=emitted(call("jump",[J,"","y",""]),"SITE")
         verify("jump resumes after SITE confirmation was deferred",
                emitted(call("jump",["8","y",""]),"SITE")==site)
+        r=sp.run(["/usr/sbin/sshd","-T","-f",str(self.machines["jump"]/"sshd_config"),
+                  "-C","user=root,host=x,addr=127.0.0.1"],capture_output=True,text=True)
+        verify("jump: Claude source may log in only as the relay account",
+               (self.machines["jump"]/"etc/ssh/sshd_config.d/00-tp-claude-source.conf").read_text()
+               ==f"Match Address 127.0.0.1\n    AllowUsers {user}\nMatch all\n"
+               and [x for x in r.stdout.splitlines() if x.startswith("allowusers ")]==["allowusers "+user])
         self.station("jump")
         for role in ("switch","jump"):
             conf=(self.machines[role]/"relay.conf").read_text()
