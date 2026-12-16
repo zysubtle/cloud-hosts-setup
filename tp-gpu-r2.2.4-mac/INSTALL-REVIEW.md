@@ -45,8 +45,8 @@ R2.2.4 更新 Claude 服务器角色、跳板角色、镜像构建机角色和 M
 在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.4.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.4-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
 
 ```text
-036a7fc2858c67adc3bb09406b9908a81da2f156076b2a2ee571362d614c37de  distribute.py
-e20a91630a2a26b0c4c91345e19ae7639f943a73b12956c7043836b0b9eeecba  tp-gpu-kit-r2.2.4.zip
+888b96ca2c3d2f2d5560d5eac939da66d16f983290f152bbce513981411efdf9  distribute.py
+d16e64de20c5cc14f5d7e2e6c1f7f187abf71730d3c22431ce76c478ad4f8042  tp-gpu-kit-r2.2.4.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
 e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
