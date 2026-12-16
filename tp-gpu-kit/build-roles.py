@@ -26,9 +26,15 @@ ROLES = {
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
-# R2.2.3 changes only the Claude role; R2.2.4 changes the Claude and jump roles. The Switch, GPU and build
+# R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles. The Switch and GPU
 # archives stay byte-for-byte identical to R2.2.2.
-RELEASE = {role: {"jump": "R2.2.4", "claude": "R2.2.4"}.get(role, "R2.2.2") for role in ROLES}
+RELEASE = {role: {"jump": "R2.2.4", "claude": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2") for role in ROLES}
+# Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
+# archives, so those stay byte-for-byte identical to R2.2.2.
+BUILD_ONLY_BLOCK = ("# ==== 建置用的電腦：補齊 Docker", "def build_role(")
+BUILD_ONLY_LINES = ("    if not build_ready():               # 只在 build 角色包：缺 Docker 時說明，用 sudo 執行時補齊\n"
+                    "        return\n",
+                    "    build_base_ready()                  # 只在 build 角色包：磁碟空間、網路\n")
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -63,11 +69,14 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 """,
     "build": """## 首次建置
 
-1. 先確認 Linux amd64 Docker 引擎、執行權限、軟體來源和磁碟空間。第一次選 1 建置完整共用映像，選 2 只處理額外套件。可在聯合部署前完成。
-2. 等腳本成功結束。將此次的 `tp-gpu-base.tar.gz` 另交 GPU 管理員，經獨立可信管道傳送本次 SHA-256。建置失敗時，舊檔可能仍在，不能僅因檔名存在就交付。
-3. 保留本機映像、輸出檔和摘要，直到 VM 完成驗收。無需交付本機憑證、整個安裝目錄或其他角色包。
+1. 用一台可以上網、沒有內部資料的 x86_64 Linux。還沒有 Docker，或這個帳號還不能用 Docker 時，上方指令會說明缺什麼後停下。Ubuntu 22.04、24.04 改用 `sudo python3 -I gpu-side.py build` 執行一次：腳本列出要做的事，問過才安裝 Docker 並把帳號加進 docker 群組；做完登出再登入，再執行上方指令（不用 sudo）。其他系統請先自行安裝 Docker Engine 和 Buildx。
+2. 第一次選 1 建置完整共用映像，選 2 只處理額外套件。選 1 會先確認目前目錄所在的磁碟至少有 12 GiB 可用，並連得到 Docker Hub、PyPI 和 download.pytorch.org。可在聯合部署前完成。
+3. 等腳本成功結束。將此次的 `tp-gpu-base.tar.gz` 另交 GPU 管理員，經獨立可信管道傳送本次 SHA-256。建置失敗時，舊檔可能仍在，不能僅因檔名存在就交付。
+4. 保留本機映像、輸出檔和摘要，直到 VM 完成驗收。無需交付本機憑證、整個安裝目錄或其他角色包。
 
-R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本角色的功能不變。已部署的不需要更新。
+## R2.2.4 的變動
+
+缺 Docker 時，在 Ubuntu 22.04、24.04 用 sudo 執行一次就能補齊；完整建置前先檢查磁碟空間和網路。建置出來的映像和 R2.2.2 相同：已經建好的不用重建，已經能用的建置機也不用換這個包。
 """,
     "gpu": """## 宿主機、VM 與首位同事
 
@@ -170,6 +179,10 @@ def render(rel, role):
     if rel in ("claude-side.py", "gpu-side.py"):
         text = once(text, 'DEPLOY_ROLE = "source"', f'DEPLOY_ROLE = "{role}"')
         text = once(text, 'release["release"] != "R2.1.2"', f'release["release"] != "{RELEASE[role]}"')
+    if rel == "gpu-side.py" and role != "build":
+        text = cut(text, *BUILD_ONLY_BLOCK)
+        for line in BUILD_ONLY_LINES:
+            text = once(text, line, "")
     if rel == "claude-side.py":
         # Omit entire functions on the opposite side. Markers are checked by index().
         text = cut(text, "def detect_role(", "def main(argv):")
@@ -234,5 +247,5 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.4 distribution: Claude and jump R2.2.4, others R2.2.2)."
+    print(f"Created {len(ROLES)} independent archives (R2.2.4 distribution: Claude, jump and build R2.2.4, others R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

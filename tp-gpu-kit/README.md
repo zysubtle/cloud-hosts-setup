@@ -1,8 +1,10 @@
 # tp-gpu-kit R2.2.4
 
-R2.2.4 改了 Claude 角色和跳板角色。Claude 角色：`gpu` 成为默认模式，取消 `auto`。没有设置或原来设为 `auto` 的项目，Claude 不再在 Claude 服务器运行项目程序（只需 CPU、几秒钟就跑完的也一样），一律经 `tp` 在 GPU 容器执行；极少数只在本机处理的项目由同事本人执行 `tp mode local`。`gpu` 模式下 Claude 仍可在本机读写和整理文件（`cd`、`mkdir`、`mv`、`cp`、`rm` 等）和使用 Git（含 `git init`、`git clone`），但不能用这些命令改动 tp 的设置和程序。
+R2.2.4 改了 Claude 角色、跳板角色和构建机角色。Claude 角色：`gpu` 成为默认模式，取消 `auto`。没有设置或原来设为 `auto` 的项目，Claude 不再在 Claude 服务器运行项目程序（只需 CPU、几秒钟就跑完的也一样），一律经 `tp` 在 GPU 容器执行；极少数只在本机处理的项目由同事本人执行 `tp mode local`。`gpu` 模式下 Claude 仍可在本机读写和整理文件（`cd`、`mkdir`、`mv`、`cp`、`rm` 等）和使用 Git（含 `git init`、`git clone`），但不能用这些命令改动 tp 的设置和程序。
 
 跳板角色：从 Claude 服务器的来源 IP 只能登录转送账号 `tp-relay`，跳板机的其他账号（包括 root）都不接受从那里登录。设置写在 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`，写入后用 `sshd -t` 和实际生效的 `AllowUsers` 检查，不通过就还原；检查通过后重新载入 sshd，确认成功才算完成，失败时明确报错，再执行一次会再试。`00-tp-relay.conf` 不变。
+
+构建机角色：缺 Docker 或账号还不能用 Docker 时，`python3 -I gpu-side.py build` 说明缺什么后停下；在 Ubuntu 22.04、24.04 改用 `sudo` 执行一次，脚本列出要做的事，问过才从 Docker 官方软件源安装 Docker 和 Buildx、启动服务、把账号加进 docker 群组，做完请重新登录，再不用 sudo 构建。完整构建前先确认磁盘至少 12 GiB 可用、连得到 Docker Hub、PyPI 和 download.pytorch.org。构建出的镜像与 R2.2.2 相同。
 
 R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claude 服务器保留代码和文档，结果按需拉回。上传和 `tp pull` 都取消大小上限。新增 `tp import-script`，为公开数据集生成下载导入脚本，交给 GPU 管理员；脚本先传到暂存目录，传完才改名成容器看得到的 `/data/<名称>`，同名已存在时停止，不覆盖也不混入。导入时生成文件清单（每个文件的 SHA-256）并打印摘要值，同事首次使用前用新增的 `tp data --verify <名称> <摘要值>` 在容器里逐一核对。`tp mode` 在 Claude Code 中执行时一律不能切换。数据集查询和 R2.2.2 的各项修正保持不变。可直接使用 `tp run` 运行自己的程序、`tp sh` 打开终端、`tp bg` 启动长任务，并使用同步、日志和结果下载。保留原项目的 `TPGPU1` 交接码格式。
 
@@ -10,7 +12,7 @@ R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claud
 
 ## 从 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 升级
 
-更新 Claude 角色和跳板角色。Switch、构建机和 GPU 角色包与 R2.2.2 逐字节相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包）。已部署的无需更新 VM、镜像或容器。请先保全已有配置和密钥。
+更新 Claude 角色和跳板角色。Switch 和 GPU 角色包与 R2.2.2 逐字节相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包）。构建机角色包只多了补齐 Docker 和构建前检查，构建出的镜像不变，已经能用的构建机不用换包。已部署的无需更新 VM、镜像或容器。请先保全已有配置和密钥。
 
 1. 管理员在新 `tp-claude.zip` 解压后的 `tp-gpu-kit` 目录执行 `sudo python3 -I claude-side.py claude`，选 **2** 更新。
 2. 同事以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，换上新的 `tp` 和 CLAUDE.md 规则。从 R2.2 或 R2.2.1 升级时会在 `~/.claude/settings.json` 补上编辑工具的 Hook，从 R2.2.2 或 R2.2.3 升级不改动 `settings.json`，其他项目不动。升级后没有设置或原来设为 `auto` 的项目都是 `gpu`，已设为 `local` 或 `gpu` 的保持不变。只在 Claude 服务器处理的项目，在终端进入项目目录运行 `tp mode`，选 **1** 只在 Claude 服务器执行（`local`），**2** 项目程序在 GPU 容器执行（`gpu`，默认），**0** 取消；也可直接执行 `tp mode local`。切换须由本人在终端执行，Claude Code 只能查询。用 `tp mode show` 核对，切换后重开 Claude Code。
@@ -31,7 +33,7 @@ R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claud
 
 Mac 管理包请先看外层 README。使用分发脚本时建议先选 3 进行只读预检，再选 1 分发。各角色进入 `~/tp-r2.2.4/tp-gpu-kit` 运行自己的安装入口。VM 的目录和交接指令以 GPU 宿主机提示为准。
 
-镜像构建机需有 Linux amd64 Docker 引擎。镜像由构建机另行交接，保留原件和 SHA-256 至 GPU 冒烟测试通过。VM 中须先关闭维护连接，再做本地 GPU 验证、容器启动和账号开通。
+镜像构建机用另一台能上网、没有内部资料的 x86_64 Linux，不需要 GPU，需有 Linux amd64 Docker 引擎；Ubuntu 22.04、24.04 缺 Docker 时，先以 `sudo python3 -I gpu-side.py build` 执行一次补齐，重新登录后再不用 sudo 构建。镜像由构建机另行交接，保留原件和 SHA-256 至 GPU 冒烟测试通过。VM 中须先关闭维护连接，再做本地 GPU 验证、容器启动和账号开通。
 
 ## 角色分发
 

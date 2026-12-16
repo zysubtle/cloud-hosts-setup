@@ -1,6 +1,6 @@
 # GPU 容器（tp）設定手冊：GPU 伺服器（含 VM、建置用的電腦）
 
-**R2.2.2 管理端專用。** 本文的 `GPU_VPN_IP` 是代號。先看 `README.md`、`REVIEW.md`，再依同版本的 GPU 和 build 角色包操作。不可在 Claude 伺服器操作後端或中轉檔案。
+**R2.2.4 發行的管理端專用（GPU 角色包是 R2.2.2，build 角色包是 R2.2.4）。** 本文的 `GPU_VPN_IP` 是代號。先看 `README.md`、`REVIEW.md`，再依同一發行的 GPU 和 build 角色包操作。不可在 Claude 伺服器操作後端或中轉檔案。
 
 每位使用者都可以在自己的容器執行任意開發指令、處理資料及取回結果。授權前核實 SSH、金鑰、映像、掛載與防火牆。維護通道存在時守護程式可能停止工作負載，請在開通道前完成停機。
 
@@ -56,7 +56,7 @@
 - **這台上原本就有的 VM 和服務**：`sudo virsh list --all` 列出 VM。設定以後，它們只能用留給 GPU 伺服器的 CPU，不能用大分頁，也不能直通那張 4090。腳本會列出哪些 VM 不符合，問你要不要改。
 - **磁碟**：`/var/lib/libvirt/images` 要放得下 VM 的磁碟（例子用 500 GB）。
 - **網路**：Switch 經 VPN 連得到這台（GPU_VPN_IP）的 2222–2299/tcp，請和 Switch 的管理員一起確認。這台連得到 archive.ubuntu.com、security.ubuntu.com、download.docker.com、nvidia.github.io、cloud-images.ubuntu.com。
-- **建置用的電腦**：一台可以上網、沒有內部資料的 Linux（x86_64，有 Docker 和 Python 3，不需要 GPU）。
+- **建置用的電腦**：一台可以上網、沒有內部資料的 x86_64 Linux（有 Python 3，不需要 GPU），執行建置的資料夾所在的磁碟至少 12 GiB 可用。Docker 可以先裝好；Ubuntu 22.04、24.04 也可以讓腳本裝（見下面第 1 步）。
 - **你登入 VM 用的 ed25519 公開金鑰**。沒有的話，在要登入 VM 的那台（GPU 伺服器上你自己的帳號，或你自己的電腦）執行 `ssh-keygen -t ed25519`，設一個密碼片語；公開金鑰是 `~/.ssh/id_ed25519.pub` 的那一行。這是登入 VM 的唯一方式，私鑰請備份好。
 - 第一次執行時，GPU 主機、VM 和 Switch 分別輸入同一個經獨立核實的 GPU VPN 私網 IPv4。主機在該介面就緒後操作，切勿改寫發佈包。
 - **更新前**　先保全既有檔案，核對協定版本與角色。只使用對應角色包。請參閱 `README.md` 的更新說明。
@@ -68,7 +68,12 @@
 
 **1. 建置用的電腦**：`python3 -I gpu-side.py build`（不用 sudo）
 
-選 1「建置完整的共用映像」，再選 CUDA 版本；問要不要全部重新下載時直接按 Enter（第一次本來就沒有快取）。腳本建置出 `tp-gpu-base.tar.gz` 並印出 SHA-256。把檔案搬到 GPU 伺服器。什麼時候做都可以，在第 3 步載入映像之前完成就好。
+還沒有 Docker，或這個帳號還不能用 Docker 時，腳本說明缺什麼後停下：
+
+- **Ubuntu 22.04、24.04**：改用 `sudo python3 -I gpu-side.py build` 執行一次。腳本列出要做的事，問過才做：從 Docker 官方的套件庫（download.docker.com）安裝 Docker 和 Buildx、啟動 Docker 服務、把你的帳號加進 docker 群組。能用 Docker 等於有這台的 root 權限，所以這台只用來建置。做完先不建置：登出再登入，再執行上面的指令（不用 sudo）。
+- **其他系統**：照 Docker 官方文件安裝 Docker Engine 和 Buildx，把帳號加進 docker 群組，重新登入後再執行。
+
+選 1「建置完整的共用映像」：腳本先確認執行的資料夾所在的磁碟至少有 12 GiB 可用、連得到 Docker Hub、PyPI 和 download.pytorch.org（連不到時說明後問要不要繼續，預設不繼續），再問 CUDA 版本；問要不要全部重新下載時直接按 Enter（第一次本來就沒有快取）。腳本建置出 `tp-gpu-base.tar.gz` 並印出 SHA-256。把檔案搬到 GPU 伺服器。什麼時候做都可以，在第 3 步載入映像之前完成就好。
 
 這台電腦上的映像 `tp-gpu-base` 請留著（不要用 `docker image prune -a`、`docker system prune -a` 清掉）：之後打包加裝的 Python 套件，要用和 VM 裡同一個映像（見「日常維護」的「加 Python 套件」）。
 
@@ -367,7 +372,7 @@ sudo kill -KILL <PID>      # 15 秒後還在才用：它正在執行的指令會
 
 不會動：NVIDIA 驅動、Docker，以及 `/srv/tp-gpu` 裡其他的資料夾（例如核准的資料 `/srv/tp-gpu/datasets`）。
 
-**建置用的電腦**：腳本沒有在這台安裝任何東西，自己刪掉這些就好：
+**建置用的電腦**：腳本沒有在這台留下自己的設定，自己刪掉這些就好：
 
 ```sh
 docker image rm tp-gpu-base:latest
@@ -377,6 +382,14 @@ rm -f tp-gpu-base.tar.gz tp-gpu-extra.tar.gz             # 在執行 build 的�
 ```
 
 最後刪掉設定包資料夾。
+
+Docker 是用 sudo 讓腳本裝的，而這台不再用 Docker 時，照 Docker 官方文件移除（會刪掉這台所有的映像、容器和建置快取）：
+
+```sh
+sudo apt-get purge docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-ce-rootless-extras
+sudo rm -rf /var/lib/docker /var/lib/containerd
+sudo rm -f /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc
+```
 
 **舊版留下的設定**
 

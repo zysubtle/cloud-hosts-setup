@@ -3933,12 +3933,167 @@ CUDA_CHOICES = [
 ]
 
 
+# ==== 建置用的電腦：補齊 Docker、建置前檢查（只放進 build 角色包；Switch、GPU 角色包沒有這一段）====
+BUILD_UBUNTU = {"22.04": "jammy", "24.04": "noble"}      # 自動安裝 Docker 只支援這兩版
+BUILD_DOCKER_PKGS = ["docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin"]
+BUILD_MIN_FREE = 12 * 1024 ** 3     # 匯出 tp-gpu-base.tar.gz 至少要的空間（分發工具檢查的也是這個數）
+BUILD_SITES = ("https://registry-1.docker.io/v2/", "https://pypi.org/simple/", "https://files.pythonhosted.org/",
+               "https://download.pytorch.org/whl/")
+
+
+def build_engine():
+    """docker version 的結果；沒有 docker 指令時是 None。"""
+    try:
+        return run(["docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"],
+                   check=False, capture=True, show=False)
+    except Fail:
+        return None
+
+
+def build_why(r):
+    for text in (r.stderr, r.stdout):
+        lines = (text or "").strip().splitlines()
+        if lines:
+            return lines[-1][:200]
+    return f"結束碼 {r.returncode}"
+
+
+def build_docker_group():
+    """/etc/group 裡 docker 群組的 (GID, 成員)；沒有這個群組時是 None。"""
+    for line in (read_text(P("/etc/group")) or "").splitlines():
+        f = line.split(":")
+        if len(f) == 4 and f[0] == "docker" and f[2].isdigit():
+            return int(f[2]), [m for m in f[3].split(",") if m]
+    return None
+
+
+def build_in_docker_group(user):
+    grp = build_docker_group()
+    if grp is None:
+        return False
+    try:
+        primary = pwd.getpwnam(user).pw_gid
+    except KeyError:
+        primary = None
+    return user in grp[1] or primary == grp[0]
+
+
+def build_ready():
+    """確認這個帳號能用 Docker。缺的時候：一般帳號說明怎麼補；用 sudo 執行時，說明、問過以後補齊。
+    回傳 False：這次補齊了條件，先不建置（照提示重新登入，不用 sudo 再執行）。"""
+    root = os.geteuid() == 0
+    try:
+        user = os.environ.get("SUDO_USER", "") if root else pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        user = str(os.getuid())
+    user = "" if user == "root" else user
+    engine = build_engine()
+    usable = engine is not None and engine.returncode == 0
+    if usable and not (root and user and not build_in_docker_group(user)):
+        return True                     # 和以前一樣往下做（用 sudo 執行而什麼都不缺時，也照以前用 root 建置）
+    machine = os.uname().machine
+    if machine not in ("x86_64", "amd64"):
+        raise Fail(f"這台的 CPU 是 {machine}：GPU VM 是 x86_64（amd64），請改用 x86_64 的 Linux 電腦建置")
+    osr = os_release()
+    codename = BUILD_UBUNTU.get(osr.get("VERSION_ID", "")) if osr.get("ID") == "ubuntu" else None
+    manual = (f"腳本只會在 Ubuntu 22.04、24.04 自動安裝 Docker，這台是 {osr.get('PRETTY_NAME') or '不明的系統'}："
+              "請照 Docker 官方文件安裝 Docker Engine 和 Buildx")
+    if not root:
+        grp = build_docker_group()
+        if engine is not None and grp and build_in_docker_group(user) and grp[0] not in os.getgroups():
+            raise Fail(f"{user} 已經加進 docker 群組，但這次登入還沒生效：請登出再登入，再執行一次")
+        if engine is None and codename is None:
+            raise Fail(f"這台還沒有 Docker。{manual}，把 {user} 加進 docker 群組，重新登入後再執行")
+        why = "這台還沒有 Docker" if engine is None else f"{user} 還不能使用 Docker（{build_why(engine)}）"
+        raise Fail(f"{why}。請改用 sudo 執行一次：sudo python3 -I gpu-side.py build"
+                   "（會先說明要做什麼，問過才做；做完照提示，之後不用 sudo）")
+    todo = []
+    if engine is None:
+        if codename is None:
+            raise Fail(f"這台還沒有 Docker。{manual}" + (f"，把 {user} 加進 docker 群組" if user else ""))
+        todo.append(("install", f"從 Docker 官方的套件庫（download.docker.com）安裝 {'、'.join(BUILD_DOCKER_PKGS)}"))
+    if not usable:
+        todo.append(("start", "啟動 Docker 服務，並設成開機時自動啟動（systemctl enable --now docker）"))
+    if user and not build_in_docker_group(user):
+        todo.append(("group", f"把 {user} 加進 docker 群組，之後 {user} 不用 sudo 就能建置。"
+                              f"能用 Docker 等於有這台的 root 權限：這台只用來建置、沒有內部資料，所以可以接受"))
+    say("這台要先補齊這些，才能建置：")
+    for i, (_, text) in enumerate(todo, 1):
+        say(f"  {i}. {text}")
+    if not yes("執行？"):
+        raise Stop("選擇先不補齊")
+    done = [k for k, _ in todo]
+    log("補齊建置的條件：" + "、".join(done))
+    if "install" in done:
+        missing = [p for p in ("ca-certificates", "curl") if not pkg_installed(p)]
+        if missing:
+            apt_install(missing)
+        mkdir("/etc/apt/keyrings")
+        key = run(["curl", "-fsSL", "https://download.docker.com/linux/ubuntu/gpg"], capture=True).stdout
+        write_file("/etc/apt/keyrings/docker.asc", key)
+        write_file("/etc/apt/sources.list.d/docker.list", "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] "
+                   f"https://download.docker.com/linux/ubuntu {codename} stable\n")
+        apt_install(BUILD_DOCKER_PKGS)
+    if "start" in done:
+        run(["systemctl", "enable", "--now", "docker"])
+    if "group" in done:
+        run(["usermod", "-aG", "docker", user])
+    engine = build_engine()
+    if engine is None or engine.returncode:
+        raise Fail("Docker 還是不能用" + (f"（{build_why(engine)}）" if engine else "") + "：請看 systemctl status docker")
+    if user and not build_in_docker_group(user):
+        raise Fail(f"{user} 沒有加進 docker 群組：請看 /etc/group 的 docker 那一行")
+    ok("Docker 可以用了" + (f"，{user} 也在 docker 群組裡" if user else ""))
+    if not user:
+        say("接下來再執行一次：")
+    elif "group" in done:
+        say(f"接下來：{user} 先登出再登入（加進 docker 群組要重新登入才生效），再用 {user} 執行（不用 sudo）：")
+    else:
+        say(f"接下來用 {user} 執行（不用 sudo）：")
+    say("  python3 -I gpu-side.py build")
+    return False
+
+
+def build_site_ok(url):
+    """連得到 url 嗎？有回應就算（包括 401、404 這類錯誤碼）。照環境變數 https_proxy 經 proxy。"""
+    import urllib.error
+    import urllib.request
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=10).close()
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
+def build_base_ready():
+    """完整建置前：放得下匯出的映像檔、連得到要下載的網站。"""
+    here = os.getcwd()
+    free = shutil.disk_usage(here).free
+    if free < BUILD_MIN_FREE:
+        raise Fail(f"{here} 所在的磁碟只剩 {free / 1024 ** 3:.1f} GiB 可用：匯出 tp-gpu-base.tar.gz 至少要 12 GiB，"
+                   "Docker 存映像還要另外的空間。清出空間後再執行")
+    hosts = [url.split("/")[2] for url in BUILD_SITES]
+    say("確認連得到建置要下載的網站…")
+    bad = [h for h, url in zip(hosts, BUILD_SITES) if not build_site_ok(url)]
+    if not bad:
+        ok("連得到 " + "、".join(hosts))
+        return
+    warn(f"連不到 {'、'.join(bad)}：建置要從這些網站下載，現在建置多半會失敗。")
+    say("這台要經過 proxy 才能上網，而 proxy 只設在 Docker 裡、這裡測不到時，才繼續。")
+    if not yes("仍要繼續建置？", False):
+        raise Stop("先確認網路再建置")
+
+
 def build_role():
     global ROLE
     ROLE = "build"
     say("==== 建置用的電腦（建置共用映像 tp-gpu-base，或打包加裝的 Python 套件）====")
     say("建置時要從 Docker Hub、PyPI、download.pytorch.org 下載並執行套件的安裝步驟，")
     say("所以請在可以上網、沒有內部資料的電腦上做。GPU 伺服器和 VM 都不用連到這些網站。")
+    if not build_ready():               # 只在 build 角色包：缺 Docker 時說明，用 sudo 執行時補齊
+        return
     engine = run(["docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"],
                  check=False, capture=True, show=False)
     if engine.returncode:
@@ -3957,6 +4112,7 @@ def build_role():
 
 
 def build_base():
+    build_base_ready()                  # 只在 build 角色包：磁碟空間、網路
     try:
         extra = read_extra_req(os.path.join(KIT, "container", EXTRA_REQ))
     except Fail:
