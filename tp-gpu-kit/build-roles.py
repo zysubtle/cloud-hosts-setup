@@ -26,9 +26,9 @@ ROLES = {
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
-# R2.2.3 and R2.2.4 change only the Claude role. The Switch, GPU and build archives stay byte-for-byte
-# identical to R2.2.2, and the jump archive to R2.1.2.
-RELEASE = {role: {"jump": "R2.1.2", "claude": "R2.2.4"}.get(role, "R2.2.2") for role in ROLES}
+# R2.2.3 changes only the Claude role; R2.2.4 changes the Claude and jump roles. The Switch, GPU and build
+# archives stay byte-for-byte identical to R2.2.2.
+RELEASE = {role: {"jump": "R2.2.4", "claude": "R2.2.4"}.get(role, "R2.2.2") for role in ROLES}
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -46,6 +46,12 @@ CARDS = {
 3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
 
 選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
+
+## R2.2.4 的變動
+
+從 Claude 伺服器的來源 IP 只能登入轉送帳號 `tp-relay`，這台的其他帳號（包括 root）都不接受從那裡登入。設定寫在 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`，`00-tp-relay.conf` 不變。寫入後用 `sshd -t` 和實際生效的 `AllowUsers` 檢查，不通過就還原，不重新載入 sshd。換 Claude 伺服器的 IP（選 10）時一起更新，`remove jump` 時一起移除。
+
+已經設定好的跳板機：獨立解壓這個包，執行上方指令一次就會補上，不用重貼代碼，同事不用重新開通。已經連上的連線不受影響。之後不能從 Claude 伺服器登入這台做管理。
 """,
     "switch": """## 第一次交接
 
@@ -163,7 +169,6 @@ def render(rel, role):
     text = p.read_text(encoding="utf-8")
     if rel in ("claude-side.py", "gpu-side.py"):
         text = once(text, 'DEPLOY_ROLE = "source"', f'DEPLOY_ROLE = "{role}"')
-    if rel == "gpu-side.py":
         text = once(text, 'release["release"] != "R2.1.2"', f'release["release"] != "{RELEASE[role]}"')
     if rel == "claude-side.py":
         # Omit entire functions on the opposite side. Markers are checked by index().
@@ -173,7 +178,6 @@ def render(rel, role):
         text = once(text, 'removers = {"jump": jump_remove, "claude": claude_remove}',
                     'removers = {"%s": %s_remove}' % (role, role))
         if role == "claude":
-            text = once(text, 'release["release"] != "R2.1.2"', f'release["release"] != "{RELEASE[role]}"')
             text = cut(text, "# ==== 轉送帳號 tp-relay", "# ==== 舊版 GPU 偵錯工具")
             text = cut(text, "# 跳板機的通道：", "TOOLS = ")
             text = cut(text, "def tunnel_names(", "def user_text(")
@@ -230,5 +234,5 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.4 distribution: Claude R2.2.4, jump R2.1.2, others R2.2.2)."
+    print(f"Created {len(ROLES)} independent archives (R2.2.4 distribution: Claude and jump R2.2.4, others R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

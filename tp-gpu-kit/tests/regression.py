@@ -97,7 +97,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"jump": "R2.1.2", "claude": "R2.2.4"}.get(role, "R2.2.2"))
+            self.assertEqual(meta["release"], {"jump": "R2.2.4", "claude": "R2.2.4"}.get(role, "R2.2.2"))
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
                                  {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",
@@ -459,6 +459,62 @@ class Audit(unittest.TestCase):
             self.assertEqual(check.main(["check","--before-start"]),1)
         with patch.object(check,"maintenance_active",return_value=False):
             self.assertEqual(check.main(["check","--before-start"]),0)
+
+    @unittest.skipUnless(os.path.exists("/usr/sbin/sshd"), "needs the OpenSSH server binary (sshd -t/-T only)")
+    def test_jump_claude_source_only_relay(self):
+        """跳板機：從 Claude 伺服器的來源只能登入 tp-relay。用真的 sshd -t/-T 檢查，不通過就還原、不重新載入；
+        已設定好的跳板機執行這一版時補上；remove jump 時移除。"""
+        c = self.c
+        d = Path(c.P("/etc/ssh/sshd_config.d"))
+        d.mkdir(parents=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.w/"hk")], check=True)
+        base = f"HostKey {self.w}/hk\nPidFile {self.w}/pid\nUsePAM no\n"
+        cfg, bare = self.w/"sshd_config", self.w/"sshd_config.no-include"
+        cfg.write_text(base + f"Include {d}/*.conf\nAllowUsers admin\n")
+        bare.write_text(base + "AllowUsers admin\n")
+        conf = Path(c.P(c.CLAUDE_SOURCE_CONF))
+        reloads, real = [], c.run
+
+        def run(cmd, **kw):
+            if cmd[0] == "systemctl":
+                reloads.append(cmd[1:])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real(cmd, **kw)
+
+        def allowed(addr, user="root"):
+            r = subprocess.run(["/usr/sbin/sshd", "-T", "-f", str(cfg), "-C", f"user={user},host=x,addr={addr}"],
+                               capture_output=True, text=True, check=True)
+            return [x.split(" ", 1)[1] for x in r.stdout.splitlines() if x.startswith("allowusers ")]
+
+        st = {"claude": "198.51.100.7,203.0.113.0/28"}
+        with patch.dict(os.environ, TP_RELAY_SSHD_CONFIG=str(cfg), TP_RELAY_USER="tp-relay"), \
+                patch.object(c, "run", run):
+            c.jp_claude_source_missing(st)
+            self.assertEqual(conf.read_text(),
+                             "Match Address 198.51.100.7,203.0.113.0/28\n    AllowUsers tp-relay\nMatch all\n")
+            self.assertEqual([allowed(a, u) for a in ("198.51.100.7", "203.0.113.15") for u in ("root", "tp-relay")],
+                             [["tp-relay"]] * 4)
+            self.assertEqual(allowed("203.0.113.16"), ["admin"])
+            self.assertEqual(reloads, [["try-reload-or-restart", "ssh.service"]])
+            c.jp_claude_source_missing(st)
+            self.assertEqual(len(reloads), 1)
+            for other, why in (("Match Address 198.51.100.0/24\n    AllowUsers alice\n", "tp-relay alice"),
+                               ("Match User root\n    AllowUsers root\n", "以 root 登入")):
+                (d/"50-site.conf").write_text(other)
+                with self.assertRaisesRegex(c.Fail, why):
+                    c.claude_source("198.51.100.8")
+                self.assertTrue(conf.read_text().startswith("Match Address 198.51.100.7,"))
+            (d/"50-site.conf").unlink()
+            conf.unlink()
+            with patch.dict(os.environ, TP_RELAY_SSHD_CONFIG=str(bare)):
+                c.jp_claude_source_missing(st)
+            self.assertFalse(conf.exists())
+            self.assertEqual(len(reloads), 1)
+            c.claude_source("198.51.100.8")
+            c.claude_source(None)
+            self.assertFalse(conf.exists())
+            self.assertEqual(allowed("198.51.100.8"), ["admin"])
+            self.assertEqual(len(reloads), 3)
 
 
 if __name__ == "__main__":

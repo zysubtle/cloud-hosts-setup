@@ -20,10 +20,10 @@ from zipfile import BadZipFile, ZipFile
 
 HERE = Path(__file__).resolve().parent
 MASTER = "tp-gpu-kit-r2.2.4.zip"
-MASTER_SHA = "7393b3f5ff31ce4e2db022fa1c8a7c07a7decae4d8d2e7610f658f900268c9e2"
+MASTER_SHA = "5ade92131f14ee9584805d524426453c0effbde23e85c157ce55d1803e984f76"
 # 固定为此次发布的五个 ZIP。不会根据源目录中可被替换的清单自动信任新包。
 PACKAGES = {
-    "jump":   ("跳板机", "1c2212e62c7ab1e6b23190dc4b29c4436709c74bccd5c37d0fea05f382793d38", "sudo python3 -I claude-side.py jump"),
+    "jump":   ("跳板机", "b700b4757c06f18a2b446ab605f96e6b7c7d1b0491c1e7dbefdcd775fc698901", "sudo python3 -I claude-side.py jump"),
     "switch": ("Switch 服务器", "a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb", "sudo python3 -I gpu-side.py switch"),
     "build":  ("镜像构建机", "174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4", "python3 -I gpu-side.py build"),
     "gpu":    ("GPU 宿主机", "4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846", "sudo python3 -I gpu-side.py gpu"),
@@ -88,8 +88,8 @@ def load_packages(src):
             raise Error(filename(role) + " 校验不符，已停止。")
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read(ROOT + "release.json"))
-            # R2.2.3 and R2.2.4 change only the Claude role: the jump role stays R2.1.2, the others R2.2.2.
-            expected_version = {"jump": "R2.1.2", "claude": "R2.2.4"}.get(role, "R2.2.2")
+            # R2.2.3 changed only the Claude role; R2.2.4 changes the Claude and jump roles. The others stay R2.2.2.
+            expected_version = {"jump": "R2.2.4", "claude": "R2.2.4"}.get(role, "R2.2.2")
             if (m["role"], m["release"], m["protocol"]) != (role, expected_version, "TPGPU1"):
                 raise Error("角色清单与 R2.2.4 不一致。")
             if set(z.namelist()) != {ROOT + f for f in m["files"]} | {ROOT + "release.json"}:
