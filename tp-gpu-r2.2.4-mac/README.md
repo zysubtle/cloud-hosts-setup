@@ -119,7 +119,7 @@ GPU_VPN_IP 和 Switch 的地址是 **GPU 端地址**：只在你、Switch 管理
   - 有 BMC 或控制台；约好重启时段。
   - 决定分给 VM 多少 CPU 和内存；`/var/lib/libvirt/images` 放得下 VM 的磁盘（例子是 500 GB）。
   - GPU 宿主机已经配好 GPU_VPN_IP，连得到 Ubuntu、Docker、NVIDIA 的软件源。
-  - 一台能上网、没有内部资料的 Linux amd64 构建机：有 Docker，家目录至少 12 GiB 可用空间。
+  - 一台能上网、没有内部资料的 x86_64 Linux 构建机（不需要 GPU，不要用 GPU 宿主机或其他角色的机器兼任），家目录至少 12 GiB 可用空间。Docker 可以先装好；Ubuntu 22.04、24.04 也可以在 B1 让脚本装。
   - 准备登录 VM 用的 ed25519 公钥。
 - **Claude 服务器管理员**：
   - 这台没有其他角色的管理账号、密钥或旧资料。
@@ -155,7 +155,7 @@ GPU_VPN_IP 和 Switch 的地址是 **GPU 端地址**：只在你、Switch 管理
 b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
-174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4  tp-build.zip
+f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
 e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
 ```
 
@@ -174,7 +174,7 @@ e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
    python3 -I distribute.py --check-only
    ```
 
-   依序输入每个角色的 SSH 别名。GPU 只填宿主机；暂时不发的按 Enter 跳过。核对清单后输入 `y`。有待核实项时，把那几行转给对应的管理员，处理完再预检一次。预检只看基本条件，sudo 权限、软件源、VPN、GPU 直通仍要各管理员确认。
+   依序输入每个角色的 SSH 别名。GPU 只填宿主机；暂时不发的按 Enter 跳过。核对清单后输入 `y`。有待核实项时，把那几行转给对应的管理员，处理完再预检一次。构建机只差 Docker（“构建机缺少 Docker”“当前账号无法使用 Docker 引擎”）而它是 Ubuntu 22.04、24.04 时，可以先分发，B1 会补齐。预检只看基本条件，sudo 权限、软件源、VPN、GPU 直通仍要各管理员确认。
 
 2. **正式分发**：
 
@@ -269,7 +269,9 @@ unzip tp-<角色>.zip                       # 得到 ~/tp-r2.2.4/tp-gpu-kit；�
   python3 -I gpu-side.py build
   ```
 
-  选 1「建置完整的共用映像」，再选 CUDA 版本。完成后得到 `tp-gpu-base.tar.gz` 和它的 SHA-256。他自己把文件搬到 GPU 宿主机管理账号的家目录（不要放进 `tp-gpu-kit` 目录），记下 SHA-256，B3 要用。构建机上的镜像要留着，以后加装套件会用到。
+  构建机还没有 Docker，或他的账号还不能用 Docker 时，脚本说明缺什么后停下。Ubuntu 22.04、24.04 请他改用 `sudo python3 -I gpu-side.py build` 执行一次：脚本列出要做的事（安装 Docker、启动服务、把他的账号加进 docker 群组），他核对后回答 y。做完脚本会请他登出再登入，再不用 sudo 执行上面的命令。其他系统请他先照 Docker 官方文档装好 Docker。
+
+  选 1「建置完整的共用映像」，再选 CUDA 版本（脚本会先检查磁盘空间和网络）。完成后得到 `tp-gpu-base.tar.gz` 和它的 SHA-256。他自己把文件搬到 GPU 宿主机管理账号的家目录（不要放进 `tp-gpu-kit` 目录），记下 SHA-256，B3 要用。构建机上的镜像要留着，以后加装套件会用到。
 - 交给你："镜像好了"。镜像和校验值不用给你。
 
 **B2　GPU 服务器管理员（GPU 宿主机）**
@@ -464,7 +466,7 @@ grep -Fx '4.0' outputs/verify.txt
 
 ## 9. 从 R2.1.2～R2.2.3 升级到 R2.2.4
 
-**换 Claude 服务器和跳板机的包。** Switch、构建机、GPU 角色包和 R2.2.2 逐字节相同，这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，Claude 服务器的包没有变，只做第 5 步。
+**换 Claude 服务器和跳板机的包。** Switch 和 GPU 角色包和 R2.2.2 逐字节相同；构建机的包只多了补齐 Docker 和构建前检查，已经能用的构建机不用换。这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，Claude 服务器的包没有变，只做第 5 步。
 
 1. **你：先通知所有用户。** 可以直接转发这段：
 

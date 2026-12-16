@@ -516,7 +516,17 @@ docker --version; docker compose version; runc --version; nvidia-ctk --version
 
 ### 共用映像 tp-gpu-base（在建置用的電腦上）
 
-建置時要從 Docker Hub、PyPI、download.pytorch.org 下載，並執行套件的安裝步驟。所以在建置用的電腦上建置，再把映像檔搬進 VM，GPU 伺服器和 VM 都不需要對外連線。
+建置時要從 Docker Hub、PyPI、download.pytorch.org 下載，並執行套件的安裝步驟。所以在建置用的電腦上建置，再把映像檔搬進 VM，GPU 伺服器和 VM 都不需要對外連線。建置用的電腦要另外一台：能上網、沒有內部資料的 x86_64 Linux，不需要 GPU；不要用 GPU 伺服器、VM 或其他角色的機器兼任。
+
+**建置用的電腦缺 Docker 時（R2.2.4 起）**：`gpu-side.py build` 先確認這個帳號能用 Docker（`docker version`）。能用就照以前的流程。不能用時，一般帳號只說明缺什麼後停下，不動系統：還沒有 Docker、帳號不在 docker 群組或 Docker 服務沒有在執行，就請管理員改用 `sudo python3 -I gpu-side.py build` 執行一次；已經加進 docker 群組、但這次登入還沒生效，就請他登出再登入。用 sudo 執行時，腳本列出缺的項目，問過才做，只做缺的那幾項：
+
+- 還沒有 Docker（只支援 Ubuntu 22.04、24.04，其他系統說明後停下）：照 Docker 官方文件的做法（和 VM 的步驟一樣），把 `https://download.docker.com/linux/ubuntu/gpg` 存成 `/etc/apt/keyrings/docker.asc`，在 `/etc/apt/sources.list.d/docker.list` 加上 download.docker.com 的套件庫，安裝 `docker-ce`、`docker-ce-cli`、`containerd.io`、`docker-buildx-plugin`。
+- Docker 服務沒有在執行：`systemctl enable --now docker`。
+- 執行 sudo 的帳號（`SUDO_USER`）不在 docker 群組：`usermod -aG docker <帳號>`。能用 Docker 等於有這台的 root 權限，所以這台只用來建置。直接用 root 登入時不加任何帳號。
+
+做完再確認一次 `docker version`，然後就結束，不用 root 建置：帳號加進 docker 群組以後要重新登入才生效，之後不用 sudo 執行。本來什麼都不缺時，用 sudo 執行和以前一樣直接建置。不是 x86_64 時一律停下。
+
+選 1 完整建置之前，先確認執行的資料夾所在的磁碟至少有 12 GiB 可用（不夠就停下），再對 `registry-1.docker.io`、`pypi.org`、`files.pythonhosted.org`、`download.pytorch.org` 各送一個 HEAD 請求（照環境變數 `https_proxy` 經 proxy，等候 10 秒）。有回應就算連得到，包括 401、404；連不到時列出來，問要不要繼續，預設不繼續（proxy 只設在 Docker 裡時，這裡會測不到）。
 
 用腳本時，在建置用的電腦執行 `python3 -I gpu-side.py build`，選 1，它做的就是下面這幾個指令。手動的話，進到 `container/` 資料夾：
 
@@ -826,7 +836,7 @@ table inet tp_gpu {
 
 ## R2.2.4 客戶端設定
 
-`tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受單一的 tp、唯讀指令（pwd ls cat head tail wc rg grep stat file du df which）、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。整理檔案的指令碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。跳板角色沿用 R2.1.2；Switch、構建機和 GPU 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），R2.2.3 和 R2.2.4 只改 Claude 角色。
+`tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受單一的 tp、唯讀指令（pwd ls cat head tail wc rg grep stat file du df which）、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。整理檔案的指令碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 和 GPU 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版）。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。
 
 `tp data <名稱>` 只查指定容器路徑，印出檔案數、大小，以及 `/data` 的資料集有沒有匯入時的檔案清單（`/data/.tp-manifest/<名稱>.sha256`），清單的行數和檔案數不同時結束碼 1。`tp data --verify <名稱> [<摘要值>]` 在容器裡重新計算 `/data/<名稱>` 每個檔案的 SHA-256（`find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`，不含符號連結），和清單比對；摘要值是清單的 SHA-256，給了就一併比對。相符時結束碼 0；不符時 1，列出內容不同、少了或讀不到、多出來的檔案（各最多 10 個）；沒有清單、讀不到資料集或參數錯誤時 2，連不上 255。兩者都經 `tp run` 的同一個監看程式執行，在這裡停止或斷線時容器裡的計算也會停。這個核對確認容器裡的檔案和管理員匯入、回覆的是同一份；版本是否正確要靠官方來源和校驗值。資料集放在 GPU 端，Claude Code 伺服器留程式和文件，結果按需用 `tp pull` 拉回。上傳沒有大小上限：同步、前後台執行、自訂上傳（`tp push`）和 `prune --yes` 直接用 rsync 傳一次，不先試跑、不查容器剩餘空間，也不詢問。只有自己在終端執行 `tp sync`、`tp push`、`tp prune --yes` 時加 `--info=progress2` 顯示進度（`tp run`、`tp bg` 不顯示，免得每次都印一行）。rsync 沒有加 `--partial`：傳輸中斷時，傳完的檔案保留，沒傳完的那個檔案下次從頭再傳。`tp sync --check` 和 `tp push --check <路徑>` 用同樣的來源、目的、排除和連結規則試跑一次，印出本次待傳的普通檔案合計大小（檔案的完整長度，不計容器裡已經相同的檔案），不上傳、不建立目錄、不登記首次同步；它們會傳檔案清單，須先核對範圍。首次同步仍須先看 `tp info`、得到使用者同意，`tp push` 前也要先問使用者（CLAUDE.md 規則）。`tp push` 傳送前才在容器建立目的地的上層目錄，不依賴 rsync 的 `--mkpath`。PreToolUse Hook 另外阻擋 Claude 用 `script`、`expect`、`tmux`、`screen`、pty 程式庫或 `ssh -t` 等方式製造終端（只有 `tp mode` 需要使用者的終端）；這是防誤操作的檢查，無法攔截使用者在終端外另行執行的程式。容器的 `/workspace` 和共用的 `/data` 都在 VM 的磁碟上，所有同事共用，請 GPU 伺服器的管理員定期看剩餘空間。
 

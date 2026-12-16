@@ -2,7 +2,7 @@
 
 ## 发行范围
 
-R2.2.4 更新 Claude 服务器角色、跳板角色和 Mac 分发工具，协议仍为 `TPGPU1`。Switch、镜像构建机和 GPU 角色 ZIP 与 R2.2.2 逐字节相同。从已开通的 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 升级时分发 Claude 包和跳板包。Claude 服务器管理员选 2 更新，每位同事重新执行个人安装；跳板机执行一次新包的 `claude-side.py jump`。具体步骤见同目录 [README.md](README.md)。
+R2.2.4 更新 Claude 服务器角色、跳板角色、镜像构建机角色和 Mac 分发工具，协议仍为 `TPGPU1`。Switch 和 GPU 角色 ZIP 与 R2.2.2 逐字节相同。从已开通的 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 升级时分发 Claude 包和跳板包；构建机包只多了补齐 Docker 和构建前检查，构建出的镜像不变，已经能用的构建机不用换。Claude 服务器管理员选 2 更新，每位同事重新执行个人安装；跳板机执行一次新包的 `claude-side.py jump`。具体步骤见同目录 [README.md](README.md)。
 
 个人工具在 `~/.config/tp/modes.json` 记录项目模式。用户范围的 Claude Code 规则和 Hooks 随个人安装更新，不改写项目文件。`tp mode` 离线切换，只接受本人在终端输入，未设置时为 `gpu`。嵌套项目未单独设置时沿用上层模式。`local` 会在 `tp` 发起连接前拒绝远端命令。`gpu` 通过 Claude Code 的 Hooks 提示执行位置，按引号判断并拦截常见的 Bash 本机误操作，放行整理文件和 Git。各模式都阻止 Claude 用 Bash 或编辑工具修改 `~/.config/tp` 和 tp 程序。切换不清理已传数据，也不迁移已有任务。
 
@@ -18,6 +18,11 @@ R2.2.4 更新 Claude 服务器角色、跳板角色和 Mac 分发工具，协议
    - 写入后用 `sshd -t` 和 `sshd -T` 检查实际生效的 `AllowUsers` 只有 tp-relay，不通过或中途中断就还原，不重新载入 sshd。
    - 检查通过后重新载入 sshd：`ssh.service`（或 `sshd.service`）原本在执行、`systemctl reload` 成功、之后仍在执行，才印出成功并记为完成。失败时印出「✗ sshd 沒有重新載入…」，不记为完成；再执行脚本时即使文件内容相同也会再试。
    - 已经建立的连接不受影响。不要从 Claude 服务器登录跳板机做管理。
+6. **构建机：缺 Docker 时可以补齐**：
+   - `python3 -I gpu-side.py build` 先确认这个账号能用 Docker，能用就照以前的流程。不能用时，普通账号只说明缺什么后停下，不动系统。
+   - 在 Ubuntu 22.04、24.04 改用 `sudo python3 -I gpu-side.py build` 执行一次：脚本列出缺的项目，问过才做，只做缺的那几项——从 download.docker.com 安装 `docker-ce`、`docker-ce-cli`、`containerd.io`、`docker-buildx-plugin`，`systemctl enable --now docker`，把执行 sudo 的账号加进 docker 群组。做完不构建，请他重新登录后不用 sudo 执行。其他系统、不是 x86_64 时说明后停下。
+   - 完整构建前先确认目前目录所在的磁盘至少 12 GiB 可用，并连得到 Docker Hub、PyPI 和 download.pytorch.org；连不到时问过才继续，预设不继续。
+   - 这些代码只在构建机包里，Switch 和 GPU 包没有变。
 
 ## R2.2.3 的变动（从 R2.2.2 或更早版本升级时适用）
 
@@ -40,9 +45,9 @@ R2.2.4 更新 Claude 服务器角色、跳板角色和 Mac 分发工具，协议
 在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.4.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.4-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
 
 ```text
-e3e1a594b936dcc5fb7a1b525261882e8100884cc71f356405016c0ba28876a0  distribute.py
-4cb13e43809127870292dd0210e819fe635ca46fc39dbbf2b4af7212f55fb1e1  tp-gpu-kit-r2.2.4.zip
-174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4  tp-build.zip
+036a7fc2858c67adc3bb09406b9908a81da2f156076b2a2ee571362d614c37de  distribute.py
+e20a91630a2a26b0c4c91345e19ae7639f943a73b12956c7043836b0b9eeecba  tp-gpu-kit-r2.2.4.zip
+f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
 e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
@@ -55,13 +60,13 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 
 | 检查 | 结果 |
 | --- | --- |
-| 回归、首次安装、双人交接 | 分别通过 28、30、39 项。角色包换成 R2.2.4 后重跑双人交接。回归新增跳板机的来源限制，用真实的 `sshd -t`、`sshd -T` 检查：写入、已生效时不重写，其他设置替同一来源多允许账号、放行 root 或没有 Include 时还原，以及移除。另一项模拟 sshd 重新载入失败（reload 失败、没有在执行、重新载入后停了）：明确报错、不印成功、不记为完成，再执行一次会再试并成功；换 IP 和移除时失败也能再试成功。双人交接时，跳板机的 sshd 不设全局 `AllowUsers`，Claude 来源完全靠载入的 `00-tp-claude-source.conf` 限制，用户照常连接。 |
+| 回归、首次安装、双人交接 | 分别通过 31、30、39 项。角色包换成 R2.2.4 后重跑双人交接。回归新增三项构建机检查：用假的构建机模拟 Docker 套件、服务和 docker 群组，普通账号只说明、不动系统；sudo 回答 n 时不动系统，回答 y 时依序装好并加进群组，做完不构建；重新登录后普通账号照原流程构建；只缺群组或服务停了时只补那一项；Debian、aarch64 说明后停下；空间不够时不执行任何命令，连不到网站时预设不继续。另查 Switch、GPU 包里没有这些代码。回归新增跳板机的来源限制，用真实的 `sshd -t`、`sshd -T` 检查：写入、已生效时不重写，其他设置替同一来源多允许账号、放行 root 或没有 Include 时还原，以及移除。另一项模拟 sshd 重新载入失败（reload 失败、没有在执行、重新载入后停了）：明确报错、不印成功、不记为完成，再执行一次会再试并成功；换 IP 和移除时失败也能再试成功。双人交接时，跳板机的 sshd 不设全局 `AllowUsers`，Claude 来源完全靠载入的 `00-tp-claude-source.conf` 限制，用户照常连接。 |
 | `tests/modes.py` | 30 项通过。含两种模式和默认的 `gpu`、拒绝 `tp mode auto`、旧版存的 `auto` 读作 `gpu`、交互选择、终端限制（非终端或有 `CLAUDECODE` 时不能切换）、离线切换、并发保存、账号与路径隔离、嵌套项目、损坏配置的具体提示（不会改用默认的 `gpu`）、按引号判断、`gpu` 放行整理文件和 `git init`、`git clone` 但拒绝会运行程序的选项、整理文件碰到 tp 的设置和程序或包含它们的文件夹时拒绝（含 `~`、通配符、`{a,b}`、`{1..3}` 和相对路径）、家目录提示、拒绝为 `tp` 制造终端且不误拒普通命令、编辑工具保护、Hooks、升级补 Hook、符号链接、安装和移除。 |
 | `tests/uploads.py` | 17 项通过。验证真实 rsync 增量、`--check` 的合计大小、排除项、链接和查询，以及不用 `--mkpath` 建立多层目的目录。上传不限大小：0、1 GiB、100 GiB 的待传量在 sync、run、bg、push、prune 下都只传一次，不试算、不询问、不显示进度（有无 `CLAUDECODE` 相同）；只在终端执行 sync、push、prune 时显示进度；传输失败时提示原因、不启动任务，连不上时结束码为 255。`tp pull` 不限大小（3 GiB 稀疏文件），本机空间不足或读不到时拒绝。`tp data` 的文件数、大小和清单行数比对；`tp data --verify` 相符、摘要值不同、内容不同、缺少和多出文件、没有清单、读不到数据集时的结果和结束码，参数错误时不联网。`tp import-script` 的参数检查。 |
 | `tests/imports.py` | 10 项通过。用本机 HTTPS 服务（自签证书）和 SSH、sudo 替身执行生成的脚本：下载、续传、SHA-256 不符时停止且不连 VM、转址到 http 被拒、解开 tar 和 zip 时不写到暂存目录外面（含前一个 tar 留下的符号链接）、没有官方校验值时打印实际值、使用 VM 已设置的数据目录、拒绝不正确的数据目录、回答不是 `y` 时不导入、空间不足时停止、导入后的权限；先传到只有 root 能进的暂存目录再改名，同名已存在时停止且不下载，中断后接着传且容器看不到未完成的数据，导入期间名称被占用时停止并保留两边内容；生成的文件清单和手册命令的结果相同，和下载记录一起发布在 `.tp-manifest`（目录 0755、文件 0644）；上次中断留下大小、时间都相同的旧文件时，VM 上的核对不符，不发布；要导入的内容里没有文件时停止。 |
 | `tests/loopback.py` | 52 项通过，未跳过。本次环境允许 Unix 套接字，专用 SSH 配置按原样启用连接复用。可达时验证默认的 `gpu`、`local` 的拒绝、非终端不能切换、`gpu` 远端执行和拒绝 `tp mode auto`。经真实 SSH 执行 `tp data`（文件数和大小）和 `tp data --verify`（读不到时结束码 2）。经真实 SSH 由 Claude Code 环境（有 `CLAUDECODE`、无终端）直接上传 1 GiB，不询问、不显示进度；传完后 `--check` 显示待传 0 bytes；在终端执行时显示进度。 |
 | `tests/loopback.py --upgrade-from` | 核对旧版 Claude ZIP 后从 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3 演练升级，含共用流程分别通过 58、61、61、61、61 项，未跳过。均保留原密钥、连接状态、个人权限和其他 Hooks，个人安装程序提示已取消 `auto`。从 R2.2、R2.2.1、R2.2.2、R2.2.3 升级时还核对已保存的项目模式，以及旧版存成 `auto` 的项目读作 `gpu`；从 R2.2、R2.2.1 升级只补上编辑工具的 Hook，从 R2.2.2、R2.2.3 升级 `settings.json` 不变。 |
-| 管理包 | 总包内容与源码一致。五个角色包重建两次逐字节相同，Switch、构建机和 GPU 包与 R2.2.2 相同，Claude 包与 12-15 发布的相同，只有跳板包是新的。12-16 改版后重新验证了提取、离线预览和总包被改动时停止。分发工具只改了校验值和跳板包的版本标签。12-15 用本机替身代替 SSH 演练过接收端（只读预检、首次分发、重复分发跳过、已有文件被改时停止、旧目录有其他角色包时拒绝，含 `~/tp-r2.2.3`），这次没有重做。 |
+| 管理包 | 总包内容与源码一致。五个角色包重建两次逐字节相同，Switch 和 GPU 包与 R2.2.2 相同，Claude 包和跳板包与上一版 Mac 管理包里的相同，只有构建机包是新的。这次改版后重新验证了提取、离线预览，总包或构建机包被改动时停止。分发工具只改了校验值、构建机包的版本标签，以及预检发现构建机缺 Docker 时的提示。12-15 用本机替身代替 SSH 演练过接收端（只读预检、首次分发、重复分发跳过、已有文件被改时停止、旧目录有其他角色包时拒绝，含 `~/tp-r2.2.3`），这次没有重做。 |
 
 详细测试步骤和现场复核清单在总包的 `tp-gpu-kit/REVIEW.md`。传送期间请保持来源文件稳定。分发脚本在 Linux 上用 Python 3.12 演练，另按 Python 3.9 语法检查，未在真实 macOS 上运行，也未经真实 SSH 连接其他主机。Hooks 使用模拟事件调用。下载导入脚本只在本机替身上执行，未在真实的 GPU 服务器和 VM 上运行。未连接生产服务器，未运行真实 Claude Code、GPU、VM、容器和生产网络。
 
@@ -78,3 +83,4 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
    - 在跳板机执行 `sudo sshd -T -C user=root,host=x,addr=<Claude 服务器 IP> | grep allowusers`，应只有 `allowusers tp-relay`。
    - 从 Claude 服务器用其他账号 SSH 登录跳板机，应被拒绝。
    - 同事的 `tp` 照常可用。
+9. 在全新的 Ubuntu 22.04 或 24.04 构建机上：先用普通账号执行 `python3 -I gpu-side.py build`，应说明缺 Docker、请改用 sudo；用 sudo 执行，核对列出的项目后回答 y，应提示重新登录；重新登录后不用 sudo 执行，选 1 构建，核对镜像 SHA-256。构建机补齐 Docker 的流程只用模拟测试过，这是第一次真正执行。

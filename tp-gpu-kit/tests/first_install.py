@@ -337,6 +337,7 @@ class FirstRun(unittest.TestCase):
         out = copy / "tp-gpu-base.tar.gz"
         out.write_bytes(b"prior-good")
         with patch.object(b,"choose",return_value="1"),patch.object(b,"yes",return_value=False), \
+             patch.object(b,"build_base_ready"), \
              patch.object(b,"run",return_value=result([])),patch.object(b.subprocess,"Popen") as popen:
             p=popen.return_value
             p.stdout=io.BytesIO(b"incomplete")

@@ -20,12 +20,12 @@ from zipfile import BadZipFile, ZipFile
 
 HERE = Path(__file__).resolve().parent
 MASTER = "tp-gpu-kit-r2.2.4.zip"
-MASTER_SHA = "4cb13e43809127870292dd0210e819fe635ca46fc39dbbf2b4af7212f55fb1e1"
+MASTER_SHA = "e20a91630a2a26b0c4c91345e19ae7639f943a73b12956c7043836b0b9eeecba"
 # 固定为此次发布的五个 ZIP。不会根据源目录中可被替换的清单自动信任新包。
 PACKAGES = {
     "jump":   ("跳板机", "b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7", "sudo python3 -I claude-side.py jump"),
     "switch": ("Switch 服务器", "a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb", "sudo python3 -I gpu-side.py switch"),
-    "build":  ("镜像构建机", "174c83ed554b934445e26c400c3d3c0a4fad50a6b67ab9f487ffabbcaf692ce4", "python3 -I gpu-side.py build"),
+    "build":  ("镜像构建机", "f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1", "python3 -I gpu-side.py build"),
     "gpu":    ("GPU 宿主机", "4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846", "sudo python3 -I gpu-side.py gpu"),
     "claude": ("Claude 服务器", "e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab", "sudo python3 -I claude-side.py claude"),
 }
@@ -88,8 +88,8 @@ def load_packages(src):
             raise Error(filename(role) + " 校验不符，已停止。")
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read(ROOT + "release.json"))
-            # R2.2.3 changed only the Claude role; R2.2.4 changes the Claude and jump roles. The others stay R2.2.2.
-            expected_version = {"jump": "R2.2.4", "claude": "R2.2.4"}.get(role, "R2.2.2")
+            # R2.2.3 changed only the Claude role; R2.2.4 changes the Claude, jump and build roles. The others stay R2.2.2.
+            expected_version = {"jump": "R2.2.4", "claude": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
             if (m["role"], m["release"], m["protocol"]) != (role, expected_version, "TPGPU1"):
                 raise Error("角色清单与 R2.2.4 不一致。")
             if set(z.namelist()) != {ROOT + f for f in m["files"]} | {ROOT + "release.json"}:
@@ -438,7 +438,8 @@ ADVICE = {
     "SSH":"请核对 openssh-server 和 openssh-client", "SSHD_CONFIG":"未找到主 SSH 服务配置",
     "IPTOOL":"请检查 iproute2", "KEYSCAN":"缺少 ssh-keyscan，请核实 openssh-client",
     "RSYNC":"缺少 rsync，Claude 端安装器会提示安装", "CLIENT":"缺少 SSH 客户端工具，安装器会提示安装",
-    "DOCKER":"构建机缺少 Docker", "ENGINE":"当前账号无法使用 Docker 引擎",
+    "DOCKER":"构建机缺少 Docker：Ubuntu 22.04、24.04 分发后在构建机用 sudo 执行一次 build 即可补齐",
+    "ENGINE":"当前账号无法使用 Docker 引擎：分发后在构建机用 sudo 执行一次 build 补齐，刚加进 docker 群组的请重新登录",
     "ARCH":"要使用 Linux amd64 主机或 Docker 引擎", "BUILDX":"请核实 Docker Buildx 组件",
     "BUILDSPACE":"家目录可用空间少于 12 GiB，请核对镜像导出空间",
     "VIRT":"未检测到 CPU 虚拟化标志，请核实 BIOS 或宿主机配置",

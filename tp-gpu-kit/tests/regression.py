@@ -3,17 +3,21 @@
 import base64
 import builtins
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
 import subprocess
 import symtable
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -97,7 +101,11 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"jump": "R2.2.4", "claude": "R2.2.4"}.get(role, "R2.2.2"))
+            self.assertEqual(meta["release"], {"jump": "R2.2.4", "claude": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2"))
+            if role in ("switch", "gpu", "build"):
+                # 補齊 Docker、建置前檢查只放進 build 包；Switch、GPU 包和 R2.2.2 相同
+                for name in ("build_ready", "build_base_ready", "build_site_ok", "BUILD_SITES"):
+                    self.assertEqual(hasattr(mod, name), role == "build", (role, name))
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
                                  {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",
@@ -598,6 +606,209 @@ class Audit(unittest.TestCase):
             c.claude_source(None)
             self.assertFalse(conf.exists())
             self.assertEqual(reloads, [1, 0, 0, 0, 1, 0, 1, 0])
+
+    def build_machine(self, version="24.04", name="Ubuntu 24.04.1 LTS", distro="ubuntu"):
+        """假的構建機：Docker 套件、服務、docker 群組都照指令變化。role() 執行 build_role，回傳 (輸出, 有沒有開始建置)。"""
+        b = load(self.kits["build"]/"gpu-side.py")
+        self.assertTrue(b.TEST)
+        etc = Path(b.P("/etc"))
+        etc.mkdir(parents=True, exist_ok=True)
+        (etc/"group").write_text("root:x:0:\nadm:x:4:\n")
+        (etc/"os-release").write_text(f'ID={distro}\nVERSION_ID="{version}"\nPRETTY_NAME="{name}"\n')
+        m = types.SimpleNamespace(docker=False, running=False, root=False, pkgs={"ca-certificates"},
+                                  groups=[os.getgid()], cmds=[], b=b, etc=etc)
+
+        def docker_group():
+            for line in (etc/"group").read_text().splitlines():
+                f = line.split(":")
+                if f[0] == "docker":
+                    return line, int(f[2]), [x for x in f[3].split(",") if x]
+            return None
+
+        def run(cmd, **kw):
+            if cmd[0] == "dpkg-query":
+                have = cmd[-1] in m.pkgs
+                return subprocess.CompletedProcess(cmd, 0 if have else 1, "ii " if have else "", "")
+            if cmd[:2] == ["docker", "version"]:
+                if not m.docker:
+                    raise b.Fail("找不到指令 docker")
+                if not m.running:
+                    return subprocess.CompletedProcess(cmd, 1, "/\n", "Cannot connect to the Docker daemon at "
+                                                       "unix:///var/run/docker.sock. Is the docker daemon running?")
+                g = docker_group()
+                if m.root or (g and g[1] in m.groups):
+                    return subprocess.CompletedProcess(cmd, 0, "linux/amd64\n", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "permission denied while trying to connect to the "
+                                                   "Docker daemon socket at unix:///var/run/docker.sock")
+            m.cmds.append(cmd)
+            if cmd[0] == "curl":
+                return subprocess.CompletedProcess(cmd, 0, "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfixture\n", "")
+            if cmd[0] == "apt-get" and "install" in cmd:
+                pkgs = cmd[cmd.index("-y") + 1:]
+                m.pkgs.update(pkgs)
+                if "docker-ce" in pkgs:           # 套件安裝時建立 docker 群組並啟動服務
+                    m.docker = m.running = True
+                    with open(etc/"group", "a") as f:
+                        f.write("docker:x:988:\n")
+            elif cmd[:3] == ["systemctl", "enable", "--now"]:
+                m.running = True
+            elif cmd[0] == "usermod":
+                line, gid, members = docker_group()
+                (etc/"group").write_text((etc/"group").read_text().replace(
+                    line, f"docker:x:{gid}:{','.join(members + [cmd[-1]])}"))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def role(*answers, root=False, sudo_user="", machine="x86_64"):
+            m.root = root
+            out = io.StringIO()
+            uname = types.SimpleNamespace(machine=machine)
+            with patch.object(b, "run", run), patch.object(b, "build_base") as base, \
+                    patch.object(b.os, "geteuid", return_value=0 if root else os.getuid()), \
+                    patch.object(b.os, "getgroups", return_value=list(m.groups)), \
+                    patch.object(b.os, "uname", return_value=uname), \
+                    patch.dict(os.environ, SUDO_USER=sudo_user), \
+                    patch("builtins.input", side_effect=list(answers)), contextlib.redirect_stdout(out):
+                try:
+                    b.build_role()
+                finally:
+                    m.out = out.getvalue()
+            return m.out, base.called
+
+        m.role = role
+        m.docker_group = docker_group
+        return m
+
+    def test_build_machine_installs_docker_with_sudo(self):
+        """全新的 Ubuntu 構建機：一般帳號只說明缺 Docker、不動系統；用 sudo 執行時列出要做的事，問過才安裝 Docker、
+        啟動服務、把帳號加進 docker 群組，做完先不建置；重新登入以後一般帳號照原來的流程建置。"""
+        m = self.build_machine()
+        b, me = m.b, pwd.getpwuid(os.getuid()).pw_name
+        with self.assertRaisesRegex(b.Fail, r"這台還沒有 Docker。請改用 sudo 執行一次：sudo python3 -I gpu-side.py build"):
+            m.role()
+        with self.assertRaisesRegex(b.Stop, "選擇先不補齊"):
+            m.role("n", root=True, sudo_user=me)
+        self.assertEqual(m.cmds, [])
+        self.assertIn("1. 從 Docker 官方的套件庫（download.docker.com）安裝 docker-ce、docker-ce-cli、containerd.io、"
+                      "docker-buildx-plugin", m.out)
+        self.assertIn("2. 啟動 Docker 服務", m.out)
+        self.assertIn(f"3. 把 {me} 加進 docker 群組", m.out)
+
+        out, built = m.role("y", root=True, sudo_user=me)
+        apt = ["apt-get", "-o", "DPkg::Lock::Timeout=600"]
+        self.assertEqual(m.cmds, [apt + ["update"], apt + ["install", "-y", "curl"],
+                                  ["curl", "-fsSL", "https://download.docker.com/linux/ubuntu/gpg"],
+                                  apt + ["update"],
+                                  apt + ["install", "-y", "docker-ce", "docker-ce-cli", "containerd.io",
+                                         "docker-buildx-plugin"],
+                                  ["systemctl", "enable", "--now", "docker"], ["usermod", "-aG", "docker", me]])
+        self.assertEqual(Path(b.P("/etc/apt/keyrings/docker.asc")).read_text(),
+                         "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfixture\n")
+        self.assertEqual(Path(b.P("/etc/apt/sources.list.d/docker.list")).read_text(),
+                         "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] "
+                         "https://download.docker.com/linux/ubuntu noble stable\n")
+        self.assertEqual(m.docker_group()[2], [me])
+        self.assertIn(f"✓ Docker 可以用了，{me} 也在 docker 群組裡", out)
+        self.assertIn(f"接下來：{me} 先登出再登入（加進 docker 群組要重新登入才生效），再用 {me} 執行（不用 sudo）：\n"
+                      "  python3 -I gpu-side.py build\n", out)
+        self.assertFalse(built)                 # 補齊以後先不建置，也不用 root 建置
+
+        installed = list(m.cmds)
+        with self.assertRaisesRegex(b.Fail, f"{me} 已經加進 docker 群組，但這次登入還沒生效：請登出再登入"):
+            m.role()
+        m.groups.append(988)                    # 重新登入以後
+        out, built = m.role("1")
+        self.assertTrue(built)
+        self.assertNotIn("補齊", out)
+        out, built = m.role("1", root=True, sudo_user=me)
+        self.assertTrue(built)                  # 什麼都不缺時，用 sudo 執行和以前一樣直接建置
+        self.assertEqual(m.cmds, installed)
+
+    def test_build_machine_partial_or_unsupported(self):
+        """只缺一部分時只補那一部分；不支援的系統、不是 x86_64 時說明後停下，不動系統。"""
+        m = self.build_machine("12", "Debian GNU/Linux 12 (bookworm)", "debian")
+        b, me = m.b, pwd.getpwuid(os.getuid()).pw_name
+        for kw in ({}, {"root": True, "sudo_user": me}):
+            with self.assertRaisesRegex(b.Fail, r"腳本只會在 Ubuntu 22.04、24.04 自動安裝 Docker，這台是 Debian GNU/Linux 12 "
+                                                r"\(bookworm\)：請照 Docker 官方文件安裝 Docker Engine 和 Buildx，"
+                                                f"把 {me} 加進 docker 群組"):
+                m.role(**kw)
+        with self.assertRaisesRegex(b.Fail, "這台的 CPU 是 aarch64"):
+            m.role(root=True, sudo_user=me, machine="aarch64")
+        self.assertEqual(m.cmds, [])
+
+        m = self.build_machine("22.04", "Ubuntu 22.04.5 LTS")
+        b = m.b
+        out, built = m.role("y", root=True)     # 直接用 root 登入：沒有要加進 docker 群組的帳號
+        self.assertFalse(built)
+        self.assertEqual([c[0] for c in m.cmds], ["apt-get", "apt-get", "curl", "apt-get", "apt-get", "systemctl"])
+        self.assertIn(" jammy stable\n", Path(b.P("/etc/apt/sources.list.d/docker.list")).read_text())
+        self.assertNotIn("docker 群組", out)
+        self.assertIn("接下來再執行一次：\n  python3 -I gpu-side.py build\n", out)
+
+        m.cmds.clear()
+        out, built = m.role("y", root=True, sudo_user=me)        # 只差帳號不在 docker 群組
+        self.assertIn(f"1. 把 {me} 加進 docker 群組", out)
+        self.assertNotIn("從 Docker 官方的套件庫", out)
+        self.assertNotIn("啟動 Docker 服務", out)
+        self.assertEqual(m.cmds, [["usermod", "-aG", "docker", me]])
+        self.assertIn(f"接下來：{me} 先登出再登入", out)
+        m.groups.append(988)
+
+        m.running = False                       # Docker 服務停了
+        m.cmds.clear()
+        with self.assertRaisesRegex(b.Fail, f"{me} 還不能使用 Docker（Cannot connect to the Docker daemon at "
+                                            r"unix:///var/run/docker.sock. Is the docker daemon running\?）。請改用 sudo"):
+            m.role()
+        out, built = m.role("y", root=True, sudo_user=me)
+        self.assertEqual(m.cmds, [["systemctl", "enable", "--now", "docker"]])
+        self.assertIn("1. 啟動 Docker 服務", out)
+        self.assertNotIn("從 Docker 官方的套件庫", out)
+        self.assertNotIn("加進 docker 群組", out)
+        self.assertIn(f"接下來用 {me} 執行（不用 sudo）：", out)
+        self.assertTrue(m.role("1")[1])
+
+    def test_build_base_checks_space_and_network(self):
+        """完整建置前先確認磁碟空間和網路：空間不夠就停，連不到要下載的網站時問過才繼續；有回應（含 401、404）就算連得到。"""
+        b = load(self.kits["build"]/"gpu-side.py")
+        usage = lambda gib: types.SimpleNamespace(total=0, used=0, free=int(gib * 1024 ** 3))
+        with patch.object(b.shutil, "disk_usage", return_value=usage(11.9)), patch.object(b, "run") as run, \
+                patch.object(b, "build_site_ok") as site, self.assertRaisesRegex(b.Fail, "只剩 11.9 GiB 可用"):
+            b.build_base()
+        run.assert_not_called()
+        site.assert_not_called()
+        with patch.object(b.shutil, "disk_usage", return_value=usage(12)), \
+                patch.object(b, "build_site_ok", side_effect=lambda url: "pypi.org" not in url):
+            with patch("builtins.input", return_value=""), self.assertRaisesRegex(b.Stop, "先確認網路再建置"):
+                b.build_base_ready()
+            with patch("builtins.input", return_value="y"):
+                b.build_base_ready()
+        out = io.StringIO()
+        with patch.object(b.shutil, "disk_usage", return_value=usage(12)), \
+                patch.object(b, "build_site_ok", return_value=True), contextlib.redirect_stdout(out):
+            b.build_base_ready()
+        self.assertIn("✓ 連得到 registry-1.docker.io、pypi.org、files.pythonhosted.org、download.pytorch.org", out.getvalue())
+
+        class Reply(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(401 if self.path == "/v2/" else 404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Reply)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        no_proxy = {k: "" for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")}
+        with patch.dict(os.environ, no_proxy):
+            self.assertTrue(b.build_site_ok(f"http://127.0.0.1:{server.server_port}/v2/"))
+            self.assertTrue(b.build_site_ok(f"http://127.0.0.1:{server.server_port}/simple/"))
+            self.assertFalse(b.build_site_ok(f"http://127.0.0.1:{port}/"))
 
 
 if __name__ == "__main__":

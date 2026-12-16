@@ -24,7 +24,7 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 已部署 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3
 
-更新 Claude 角色和跳板角色。Switch、镜像构建机和 GPU 角色包与 R2.2.2 完全相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包），已部署的不必更新或重装。
+更新 Claude 角色和跳板角色。Switch 和 GPU 角色包与 R2.2.2 完全相同（R2.2.2 只因共用的 `gpu-side.py` 修正了 VM 维护连接命令而重新打包），已部署的不必更新或重装。镜像构建机的包只多了缺 Docker 时的补齐（Ubuntu 22.04、24.04 用 sudo 执行一次）和构建前的磁盘、网络检查，构建出的镜像不变，已经能用的构建机不用换。
 
 1. 管理员核对新版 `tp-claude.zip`，在独立新目录解压。进入其中的 `tp-gpu-kit`，执行 `sudo python3 -I claude-side.py claude` 并选 **2**。
 2. 每位同事在 Claude 服务器以个人账号执行 `python3 -I /opt/tp-gpu/install-tp.py`，换上新的 `tp` 和 CLAUDE.md 规则（从 R2.2 或 R2.2.1 升级时会在 `~/.claude/settings.json` 补上编辑工具的 Hook，从 R2.2.2 或 R2.2.3 升级不改动 `settings.json`）。升级后没有设置或原来设为 `auto` 的项目都是 `gpu`，Claude 不再在 Claude 服务器运行项目程序，请事先告知同事；只在本机处理的项目在终端进入项目执行 `tp mode local`，用 `tp mode show` 核对后重开 Claude Code。
@@ -36,7 +36,7 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 源码与验证
 
-`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `f5c603d509596595d21c456fd1a227408253470c0d1e4a9202815d305e677a57`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `0dfcbe0860600bd075d5fb126ba108da86834d9c977b49f2f28fe21863d5bbb7`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 
