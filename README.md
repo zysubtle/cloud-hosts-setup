@@ -2,7 +2,7 @@
 
 ## tp-gpu-kit R2.2.4
 
-[下载 Mac 管理包](releases/tp-gpu-r2.2.4-mac.zip?raw=true) · [单独下载 Claude 角色包](tp-gpu-kit/packages/tp-claude.zip?raw=true) · [安装与升级](tp-gpu-r2.2.4-mac/README.md) · [用户手册](tp-gpu-kit/手冊-用戶.md) · [安装复核记录](tp-gpu-r2.2.4-mac/INSTALL-REVIEW.md)
+[下载 Mac 管理包](releases/tp-gpu-r2.2.4-mac.zip?raw=true) · [单独下载 Claude 角色包](tp-gpu-kit/packages/tp-claude.zip?raw=true) · [分发人手册（安装与升级）](tp-gpu-r2.2.4-mac/README.md) · [用户手册](tp-gpu-kit/手冊-用戶.md) · [安装复核记录](tp-gpu-r2.2.4-mac/INSTALL-REVIEW.md)
 
 R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需选择的 `auto`。没有设置或原来设为 `auto` 的项目都是 `gpu`；极少数只在 Claude 服务器处理的项目，由同事本人在终端进入项目目录执行 `tp mode local`（或运行 `tp mode` 选 1）。切换须由本人在终端执行，Claude Code 只能用 `tp mode show` 查询。模式按个人账号和项目绝对路径保存，设置与查询均不联网、不上传文件、不修改项目。子目录另有 `.git` 或 `.tp-project` 而未单独设置时，沿用上层目录的模式。切换后请重新打开 Claude Code。
 
@@ -31,11 +31,11 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 3. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04（OpenSSH 8.9p1）时，旧版打印的 VM 维护连接命令会挡下 archive.ubuntu.com。之后开维护连接时，改用 [README-IT.md](tp-gpu-kit/README-IT.md)「VM 的維護連線」中第一个网站写两次的命令。
 4. 从 R2.2.2 或更早版本升级时，已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 [GPU 服务器手册](tp-gpu-kit/手冊-GPU伺服器.md)「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
 
-首次部署请使用管理用 Mac 上的 [R2.2.4 分发目录](tp-gpu-r2.2.4-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。
+首次部署请使用管理用 Mac 上的 [R2.2.4 分发目录](tp-gpu-r2.2.4-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。负责分发的人照[分发人手册](tp-gpu-r2.2.4-mac/README.md)安排各角色的顺序、转交代码。
 
 ### 源码与验证
 
-`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `9cbe780bf2feb845ebcd822fee888e7bf5df6c14bb120d5966fc8266c920d2dc`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `42d903fe4c1664bb17f3ff8b2865da415c96fa7a918f5c30f70692332f176e3f`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 
