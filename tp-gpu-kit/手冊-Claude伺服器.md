@@ -33,4 +33,37 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 - `tp` 使用 `~/.ssh/tp-gpu.conf` 連線，另在一般 SSH 設定中加入 Include。容器支援互動式開發、同步與取回結果。進入互動終端請用 `tp sh`。設備名稱、日誌和路徑若含敏感資訊，應於資料放入容器前處理。
 - 個人設定主要在 `~/.ssh/tp-gpu.conf`、`~/.ssh/tp-gpu.known_hosts`、`~/.ssh/tp-gpu.json`、`~/.ssh/tp_gpu_ed25519` 及其公鑰、`~/.local/bin/tp` 和 `~/.claude/CLAUDE.md` 的受管區塊。必要時安裝程式會補上 PATH。
 - 若發現舊檔、舊指紋或無法核實的設定，暫停安裝並保全資料。程式只檢查已知的歷史紀錄，不會清除所有歷史紀錄。可在管理員選單 3 檢查工具及跳板主機指紋。換 SITE 用選單 1，更新本機工具用選單 2。各帳戶仍須重新執行個人安裝程式。
-- 離職或撤銷授權時，先由獨立管理員停用入口、撤銷相應金鑰和現有連線。個人用 `python3 -I /opt/tp-gpu/install-tp.py --remove` 預覽並按提示確認。整機移除由管理員在核准的角色目錄執行 `sudo python3 -I claude-side.py remove claude`。移除可能刪除設定、專用金鑰及舊工具，先保存必要資料並核對範圍。
+- 離職或撤銷授權時，先由獨立管理員停用入口、撤銷相應金鑰和現有連線。個人用 `python3 -I /opt/tp-gpu/install-tp.py --remove` 預覽並按提示確認（見 `手冊-用戶.md` 的「移除」）。整台不再使用時，見下面的「移除這台的設定」。
+
+## 移除這台的設定
+
+不再使用，或要整個重來時用。整套不用了的話，先請跳板機的管理員移除跳板機（停掉每位同事的通道）；這台什麼時候移除都可以。先請同事用 `tp pull` 拉回要留的結果，用 `tp ps` 看還有沒有背景任務、不要的用 `tp kill <名稱>` 停掉：移除以後就拉不回、停不了了。
+
+在角色包解開後的 `tp-gpu-kit` 目錄執行（使用 Mac 分發時是 `~/tp-r2.2.4/tp-gpu-kit`；已經刪掉的話，重新核對並解開 `tp-claude.zip`）：
+
+```sh
+sudo python3 -I claude-side.py remove claude
+```
+
+腳本先列出這台找到的 tp 設定（包括以前的版本留下的），問「移除上面這些？」（預設「否」）才動手：
+
+1. 同事帳號裡的 tp：列出裝過 tp 的帳號，另外問「也替這些帳號移除 tp？」（預設「否」）。回答 y 時，用每個帳號自己的身分執行 `install-tp.py --remove --yes`，只動 tp 和舊版工具加的檔案和設定（清單見 `手冊-用戶.md` 的「移除」），`~/.config/tp/modes.json` 會留著。回答 n，或有帳號沒有移除乾淨時，腳本最後會列出這些帳號，請同事照用戶手冊的「移除」自己處理。
+2. `/opt/tp-gpu`：同事用的 `install-tp.py`、`tp`、`tp-mode.py` 和設定碼 `site.code`。刪掉以後不能再用 `install-tp.py` 安裝、更新或移除，還沒移除的同事要照用戶手冊的清單手動刪。
+3. 以前的版本留下的（見下面）。
+4. 進度紀錄 `/var/lib/tp-gpu-setup/claude.json`（`/var/log/tp-gpu-setup.log` 留著）。
+
+腳本不會動，請自己處理：
+
+- 同事的專案資料夾和其他個人設定
+- 已經開著的 Claude Code：要重新開啟，才不會再用到 tp 的規則
+- 同事在跳板機的登記，以及 Switch、VM 上的通道金鑰和容器：由跳板機的管理員安排，照各自手冊的「移除同事」處理
+
+腳本不能用時，手動的指令見 `README-IT.md` 的「移除：手動做法」。
+
+**舊版留下的設定**（`remove claude` 會一起找出來移除）：最早的 GPU 偵錯工具（`setup-gpu-server` 資料夾）的機器分法和現在不同，哪一台裝過哪一部分不一定，所以每台移除時都檢查全部，只動找到的：
+
+- 服務 `dbg-gpu-uplink.service`、`dbg-gpu-sshd.service`，和有 `local.gpu-debug.setup` 標籤的容器
+- 帳號 `dbg-uplink`、`dbg-run`、`dbg-hop`、`dbg-relay`，和 `/etc/ssh/dbg-keys`
+- `sshd_config` 裡 `# BEGIN gpu-debug …` 到 `# END gpu-debug …` 的區塊、`/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf`（改完先用 `sshd -t` 檢查，不通過就還原）
+- `/etc/dbg-gpu`、`/etc/dbg-uplink`、`/var/lib/dbg-uplink`、`/var/lib/dbg-run`、`/etc/sudoers.d/dbg-gpu`（和它寫到一半留下的 `/etc/sudoers.d/tmp…`）、`/usr/local/sbin/dbg-container-exec`、`/usr/local/libexec/dbg-ssh-command`
+- 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）

@@ -20,7 +20,7 @@ from zipfile import BadZipFile, ZipFile
 
 HERE = Path(__file__).resolve().parent
 MASTER = "tp-gpu-kit-r2.2.4.zip"
-MASTER_SHA = "e20a91630a2a26b0c4c91345e19ae7639f943a73b12956c7043836b0b9eeecba"
+MASTER_SHA = "d16e64de20c5cc14f5d7e2e6c1f7f187abf71730d3c22431ce76c478ad4f8042"
 # 固定为此次发布的五个 ZIP。不会根据源目录中可被替换的清单自动信任新包。
 PACKAGES = {
     "jump":   ("跳板机", "b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7", "sudo python3 -I claude-side.py jump"),
