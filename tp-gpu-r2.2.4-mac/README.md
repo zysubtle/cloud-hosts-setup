@@ -156,7 +156,7 @@ b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
-f25fd79466cc518d2af7aaaefac3e80ca53755175d7fb1e65002c85718f98a3d  tp-claude.zip
+33276ac50279d671a931a95ce1434b4c022519452796215d808aa3a2e2dcc99c  tp-claude.zip
 ```
 
 **Claude 服务器管理员和用户只拿上表列给他们的东西。** 不给其他角色包、总包、这份手册、`INSTALL-REVIEW.md`、`README-IT.md`、`REVIEW.md`，也不转给他们 Switch 码、开通码或 GPU 端地址。
@@ -253,7 +253,7 @@ unzip tp-<角色>.zip                       # 得到 ~/tp-r2.2.4/tp-gpu-kit；�
   sudo python3 -I claude-side.py claude
   ```
 
-  贴上设定码。脚本从这台连到跳板机核对主机金钥，把 `site.code`、`install-tp.py`、`tp`、`tp-mode.py` 放到 `/opt/tp-gpu`。
+  贴上设定码。脚本从这台连到跳板机核对主机金钥，把 `site.code`、`install-tp.py`、`tp`、`tp-mode.py`、`tp-env.py` 放到 `/opt/tp-gpu`。
 - 交给你："装好了"。
 - 你接着做：连接线完成，可以叫第一位用户做 U1。
 
@@ -421,7 +421,7 @@ grep -Fx '4.0' outputs/verify.txt
 | 新用户要用 | 用户 | 第 5 节 U1～U6 |
 | 用户连不上超过几分钟 | 用户，带着 `tp up` 的讯息 | 跳板机选 5「檢查設定」，照结果转给 Switch 或 GPU 服务器管理员（对照 `手冊-跳板機.md`「同事連不上時」）。对方修好后给了新的开通码时，照 U4、U5 重新开通，新的连线码给用户；用户执行 `install-tp.py`，选「貼上新的連線碼」 |
 | 用户要用数据集 | 用户 | 先请他用 `tp data <名称>` 查有没有现成的。要导入公开数据集时，他把 `tp import-script` 产生的 `tp-import-<名称>.sh` 给你，你转给 GPU 服务器管理员。对方导入后回复容器里的路径 `/data/<名称>`、版本、摘要值和可用范围，你转给用户，用户用 `tp data --verify <名称> <摘要值>` 核对 |
-| 用户缺 Python 套件 | 用户 | 转给 GPU 服务器管理员。套件清单在角色包里，加套件要改清单、重新发布角色包（`手冊-GPU伺服器.md`「日常維護」）；新的角色包照第 3 节发给他 |
+| 用户缺软件（Python 或 Ubuntu 套件） | 用户 | 先请他用 `tp env` 自己装：套件写在项目根目录的 `requirements.txt`、`apt.txt`，执行 `tp env`（`手冊-用戶.md`「專案要用的軟體（tp env）」），不用找 GPU 服务器管理员。`tp env` 说 Claude 服务器连不到 PyPI 或 Ubuntu 套件库、缺 pip 时，转给 Claude 服务器管理员（`手冊-Claude伺服器.md`「套件環境（tp env）」）。`tp env` 装不了的（要 root、系统服务、驱动）或要给所有人共用的，才转给 GPU 服务器管理员：套件清单在角色包里，加套件要改清单、重新发布角色包（`手冊-GPU伺服器.md`「日常維護」）；新的角色包照第 3 节发给他 |
 | 用户换金钥（怀疑外泄） | 用户，给你新的同事码 | 跳板机选 1 贴上。问是否取代时，只有同一个人才选 y。之后照 U3～U6 |
 | 某人的容器重建了 | GPU 服务器管理员，给你新的开通码 | 照 U4、U5，把新的连线码给用户 |
 | 移除用户（离职、调职） | 用户或主管 | 照下面的顺序 |
@@ -466,14 +466,16 @@ grep -Fx '4.0' outputs/verify.txt
 
 ## 9. 从 R2.1.2～R2.2.3 升级到 R2.2.4
 
-**换 Claude 服务器和跳板机的包。** Switch 和 GPU 角色包和 R2.2.2 逐字节相同；构建机的包只多了补齐 Docker 和构建前检查，已经能用的构建机不用换。这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，做第 5 步。Claude 服务器的包 12-17 只改了个人安装程序的安装前检查：不通过时会说出是哪个文件、为什么和怎么处理，检查本身不变。已经装好的用户不用重新安装；想让之后安装的人看到新的说明，照第 2、3 步换上新包。
+**换 Claude 服务器和跳板机的包。** Switch 和 GPU 角色包和 R2.2.2 逐字节相同；构建机的包只多了补齐 Docker 和构建前检查，已经能用的构建机不用换。这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，做第 5 步。Claude 服务器的包 12-17 只改了个人安装程序的安装前检查：不通过时会说出是哪个文件、为什么和怎么处理，检查本身不变。12-18 Claude 服务器的包加了 `tp env`：用户把项目要用的软件写在 `requirements.txt`、`apt.txt`，用 `tp env` 自己装进自己的容器，不用再请 GPU 服务器管理员加进镜像。要用的话照第 2、3、4 步换上新包、请用户重新执行个人安装；Claude 服务器要先装好 `python3-pip`，并能连到 PyPI 和 Ubuntu 套件库（`手冊-Claude伺服器.md`「套件環境（tp env）」）。只要 12-17 的新说明、不用 `tp env` 时，照第 2、3 步换上新包即可，已经装好的用户不用重新安装。
 
 1. **你：先通知所有用户。** 可以直接转发这段：
 
    > R2.2.4 起，项目程序默认都在 GPU 容器执行（`gpu` 模式），取消 `auto`。没有设定或原来设成 `auto` 的项目，Claude 不再在 Claude 服务器上执行项目程序，只需 CPU、几秒钟跑完的也一样。只在 Claude 服务器处理的项目，请自己在终端进入项目目录执行 `tp mode local`。
 
    从 R2.2.2 或更早升级时再加一句：上传和 `tp pull` 取消大小上限；新增 `tp import-script`（请管理员导入公开数据集）和 `tp data --verify`（核对 `/data` 的数据集）。
-2. **你：把 Claude 角色包放到 Claude 服务器。** `claude-admin` 换成 Claude 服务器的 SSH 别名：
+
+   换上 12-18 的 Claude 包时再加一句：项目缺软件时，把 PyPI 套件写在项目根目录的 `requirements.txt`、Ubuntu 套件写在 `apt.txt`，执行 `tp env` 自己装进容器，不用再请管理员加装；要 root、系统服务或驱动的软件仍找管理员。
+2. **你：把 Claude 角色包放到 Claude 服务器。** Claude 服务器上如果已经有之前发过的 `~/tp-r2.2.4`（例如 12-14、12-17 的包），请 Claude 服务器管理员先改名移开（例如 `mv ~/tp-r2.2.4 ~/tp-r2.2.4-old`），否则 distribute.py 会停下、不覆盖。`claude-admin` 换成 Claude 服务器的 SSH 别名：
 
    ```bash
    cd ~/Downloads/tp-gpu-r2.2.4-mac
@@ -489,7 +491,7 @@ grep -Fx '4.0' outputs/verify.txt
    sudo python3 -I claude-side.py claude
    ```
 
-   选 2「更新 /opt/tp-gpu 的檔案」，核对 `/opt/tp-gpu` 里有 `site.code`、`install-tp.py`、`tp`、`tp-mode.py`。设定码不变，不用重贴。做完告诉你。
+   选 2「更新 /opt/tp-gpu 的檔案」，核对 `/opt/tp-gpu` 里有 `site.code`、`install-tp.py`、`tp`、`tp-mode.py`（12-18 的包还有 `tp-env.py`）。设定码不变，不用重贴。做完告诉你。
 4. **你：通知每位用户**在 Claude 服务器上用自己的账号执行 `python3 -I /opt/tp-gpu/install-tp.py`（不要加 sudo），用 `tp mode show` 核对模式，再重新打开 Claude Code。金钥和授权沿用，不用重新开通。
 5. **你（跳板机）：换跳板角色包。**
    - 跳板机上如果已经有之前发过的 `~/tp-r2.2.4`，先改名移开（例如 `mv ~/tp-r2.2.4 ~/tp-r2.2.4-old`），否则 distribute.py 会停下、不覆盖。
@@ -511,9 +513,10 @@ grep -Fx '4.0' outputs/verify.txt
    - 之后从 Claude 服务器不能再登录跳板机的其他账号，已经连着的会话不受影响。
    - 看到「✗」开头的说明（例如 sshd 没有重新载入，或别的设定替同一个来源另外允许了账号）时，照着修正后再执行一次，会再试。
    - 在跳板机执行 `sudo sshd -T -C user=root,host=x,addr=<Claude 服务器 IP> | grep allowusers` 核对，应只有 `allowusers tp-relay`。
-6. 另外两种情况要告诉 GPU 服务器管理员：
+6. 另外几种情况要告诉 GPU 服务器管理员：
    - 从 R2.2.1 或更早升级、GPU 宿主机是 Ubuntu 22.04：以后开 VM 维护连线，改用 `README-IT.md`「VM 的維護連線」里第一个网站写两次的指令。
    - 从 R2.2.2 或更早升级、共用的 `/data` 已经有数据集：照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步补上文件清单，把每个数据集的摘要值给你，你再转给在用的用户。
+   - 换上 12-18 的 Claude 包、用户开始用 `tp env` 以后：每个项目自己的套件环境放在各自的 `/workspace`，占共用的磁盘（装了编译器和中文字体的环境约 1.5 GB），请他照样留意剩余空间；他重建镜像或加装套件后，用到 `tp env` 的项目会提示用户重新执行 `tp env`，请事先通知。
 
 ## 10. 测试状态
 

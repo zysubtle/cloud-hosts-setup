@@ -18,7 +18,7 @@ from unittest.mock import patch
 import zipfile
 
 KIT = Path(__file__).resolve().parents[1]
-ROLES = "up down info data import-script sync run bg log wait ps kill pull push prune sh".split()
+ROLES = "up down info data import-script sync run bg log wait ps kill pull push prune sh env".split()
 # Claude Code sets CLAUDECODE for the commands it runs, and tp then treats them as not typed by the user.
 # These tests play the user, also when they are run from Claude Code.
 os.environ.pop("CLAUDECODE", None)
@@ -287,6 +287,9 @@ class Modes(unittest.TestCase):
         self.assertIn("tp push 上傳資料前先問使用者", ctx)
         self.assertIn("沒有大小上限", ctx)
         self.assertIn("run_in_background", ctx)
+        # Missing packages: requirements.txt, apt.txt and tp env, not the administrator.
+        for text in ("requirements.txt", "apt.txt", "tp env", "500 MB", "tp-env.lock"):
+            self.assertIn(text, ctx)
         self.assertNotIn("1 GB", ctx)
         self.assertNotIn(str(self.root), ctx)
         for cmd in ("python train.py", "make", "pytest", "gcc a.c", "bash train.sh", "./run",
@@ -298,7 +301,8 @@ class Modes(unittest.TestCase):
                     "tp data --verify ecg-v2 " + "ab" * 32,
                     "tp sync", 'tp run "make && ./run"', 'tp bg learn "python train.py"',
                     "tp wait learn", "tp pull outputs/metrics.json",
-                    "tp import-script --extract mnist https://example.org/m.tar.gz -"):
+                    "tp import-script --extract mnist https://example.org/m.tar.gz -",
+                    "tp env", "tp env --check", "tp env --yes"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd), {})
         self.assertEqual(self.event("cmd", tool="Edit"), {})
@@ -326,6 +330,7 @@ class Modes(unittest.TestCase):
                 self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
         (self.home/".config").mkdir()        # as on a real account; the mode store itself is not there yet
         tp_files = ("rm -rf ~/.config", "rm ~/.local/bin/tp", "cp x ~/.local/bin/", "mv ~/.local/bin/tp-mode.py .",
+                    "rm ~/.local/bin/tp-env.py", "cp x.py ~/.local/bin/tp-env.py",
                     "ln -sf ./x ~/.local/bin/tp", "chmod -R 755 ~", "rm -rf ~/.c*", "rm -rf /",
                     "rm -rf ~/.{config,cache}", "mv ~/.{cfg,con{f,fig}} x", "rm -rf ~/{.,x}local",
                     "cp --target-directory=~/.local/bin x", "mv -t ~/.local/bin x", f"touch {self.home}/.config/tp/x",
@@ -339,7 +344,7 @@ class Modes(unittest.TestCase):
                 self.assertIn("tp 程式", result["permissionDecisionReason"])
         local_bin = self.home/".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
-        for name in ("tp", "tp-mode.py"):         # as installed, so that * finds them
+        for name in ("tp", "tp-mode.py", "tp-env.py"):         # as installed, so that * finds them
             (local_bin/name).touch()
         for cmd in ("rm ~+/tp", "rm tp", "chmod 000 .", "rm *"):
             with self.subTest(cmd=cmd, cwd=local_bin):
@@ -390,6 +395,7 @@ class Modes(unittest.TestCase):
         self.settings.parent.mkdir()
         self.settings.write_text(json.dumps(existing))
         self.install()
+        self.assertEqual(stat.S_IMODE(Path(self.u.ENV_HELPER).stat().st_mode), 0o600)
         self.mode("gpu")
         before = self.settings.read_bytes()
         self.install()
@@ -402,6 +408,7 @@ class Modes(unittest.TestCase):
         self.assertEqual(json.loads(self.settings.read_text()), existing)
         self.assertFalse(self.tp.exists())
         self.assertFalse(Path(self.u.MODE_HELPER).exists())
+        self.assertFalse(Path(self.u.ENV_HELPER).exists())
         self.assertTrue(self.db.exists())
 
     def test_invalid_settings_preserved(self):
@@ -549,7 +556,7 @@ class Modes(unittest.TestCase):
                    ("MultiEdit", {"file_path": "~/.config/tp/new.json"}), ("Write", {"file_path": str(self.db.parent)}),
                    ("Edit", {"file_path": str(self.w/"link/modes.json")}), ("Write", {"file_path": "relative"}),
                    ("NotebookEdit", {"notebook_path": str(bin_dir/"tp-mode.py")}),
-                   ("Edit", {"file_path": str(bin_dir/"tp")}))
+                   ("Edit", {"file_path": str(bin_dir/"tp")}), ("Write", {"file_path": str(bin_dir/"tp-env.py")}))
         allowed = (("Edit", {"file_path": str(self.root/"main.py")}), ("Write", {"file_path": str(self.home/".config/x")}),
                    ("Edit", {}), ("Read", {"file_path": str(self.db)}), ("Edit", {"file_path": str(bin_dir/"tpx")}))
         for broken in (False, True):
@@ -571,7 +578,9 @@ class Modes(unittest.TestCase):
             for cmd in ("rm ~/.config/tp/modes.json", "echo {} > ~/.config/tp/modes.json", "mv ~/.config/tp x",
                         "sed -i s/local/gpu/ ~/.config/tp/modes.json", "chmod 777 ~/.config/tp",
                         "python3 ~/.local/bin/tp-mode.py check sync", "rm ~/.local/bin/tp", "mv ~/.config ~/.cfg",
-                        "cp ./tp ~/.local/bin/tp", "ln -sf ~/x ~/.local/bin/tp-mode.py", "rm -rf ~/.local/bin"):
+                        "cp ./tp ~/.local/bin/tp", "ln -sf ~/x ~/.local/bin/tp-mode.py", "rm -rf ~/.local/bin",
+                        "python3 ~/.local/bin/tp-env.py env . /w /w tp-gpu ssh",
+                        "sed -i s/500/5000/ ~/.local/bin/tp-env.py"):
                 with self.subTest(mode=value, cmd=cmd):
                     self.assertEqual(self.event(cmd)["permissionDecision"], "deny")
             self.assertEqual(self.event("rm -rf .config/tp", cwd=self.home)["permissionDecision"], "deny")

@@ -9,7 +9,7 @@
 ## 從 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 更新
 
 1. 已開通的環境只更新 Claude 角色。先保全既有設定與金鑰。核對新版 `tp-claude.zip` 摘要，展開到新的受控目錄。跳板、Switch、構建機和 GPU 端沿用已部署的版本，不必重建容器。
-2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.4/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方列出的四個檔案。
+2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.4/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方「初次部署」第 3 步列出的五個檔案。要讓同事用 `tp env` 自己裝套件，先照下方「套件環境（tp env）」準備這台。
 3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並把 tp 的 Hooks（`SessionStart` 一組，`PreToolUse` 的 Bash 和編輯工具各一組）合併到 `~/.claude/settings.json`，從舊版升級時只補上缺少的一組（R2.2.3、R2.2.4 沒有新增 Hooks，從 R2.2.2 或 R2.2.3 升級時不改動 `settings.json`）。R2.2.4 起預設模式是 `gpu`、取消 `auto`：沒有設定或原本設成 `auto` 的專案，Claude 不再在這台執行專案程式，請事先告知同事；要在這台執行的專案由同事本人執行 `tp mode local`。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。`settings.json` 是符號連結時不改寫，安裝程式會印出要手動合併的內容；`~/.claude/CLAUDE.md` 是符號連結時會停下，並說明怎麼換成一般檔案。
 4. 先用一個無敏感資料的測試專案。`tp mode show` 應顯示「尚未設定，使用預設的 gpu」。在終端用 `tp mode local` 後確認 `tp ps` 被拒絕；`tp mode auto` 應被拒絕並說明已取消。改回 `tp mode gpu`，核對 `tp mode show` 並重新開啟 Claude Code，在 `/hooks` 確認 `SessionStart` 和 `PreToolUse`（Bash、編輯工具）。請 Claude 執行 `tp mode local`，應被拒絕（在 Claude Code 裡執行時即使有終端也會拒絕）；請 Claude 執行 `mkdir tmp-check`，tp 的 Hook 不應拒絕；執行 `python3 -c 'print(1)'` 應被拒絕，並提示改用 `tp run` 或 `tp bg`。按 `START.md` 完成首次同步與容器測試。每次切換後重開 Claude Code。
 5. `local` 的遠端限制和「切換模式須在終端」由 `tp` 執行。`gpu` 對 Claude Code 的 Bash 指令依賴 Hooks，無法強制攔截手動終端、其他工具或外部服務。安裝、更新個人工具仍會測試連線。
@@ -20,11 +20,25 @@
 
 R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp push`，確認直接傳完、沒有詢問或選單，傳完後 `tp push --check` 顯示待傳 0 bytes。在自己的終端執行 `tp push` 時會顯示進度。`tp import-script` 只在目前目錄產生腳本，不連線。共用的 `/data` 有資料集時，請 GPU 管理員照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步產生檔案清單並告訴你摘要值，再請 Claude 執行 `tp data --verify <名稱> <摘要值>`，應印出「相符」；給錯一個字元的摘要值時應印出「不符」、結束碼 1。`tp pull` 也沒有大小上限，只在這台拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕。同事上傳的資料放在 VM 的磁碟上，所有容器共用，剩餘空間由 GPU 伺服器的管理員定期查看。詳細用法見 `手冊-用戶.md`，管理員執行下載匯入腳本的方式見 `手冊-GPU伺服器.md`。
 
+## 套件環境（tp env）
+
+同事把專案要的 Python 套件和 Ubuntu 套件寫在專案根目錄的 `requirements.txt`、`apt.txt`，執行 `tp env`：由這台解析版本、下載、核對 SHA-256，傳到他自己的容器，裝成那個專案的環境，不用再請 GPU 伺服器的管理員改映像。GPU 伺服器、VM、映像、Switch 和跳板都不用改。用法見 `手冊-用戶.md` 的「專案要用的軟體」。
+
+這台要準備：
+
+- 和容器同一版的 Ubuntu（24.04，amd64）和 Python（3.12）。不同時 `tp env` 會停下來說明，不下載。
+- `python3-pip`（pip 22.3 以上；Ubuntu 24.04 的是 24.0）：`sudo apt install python3-pip`。`tp env` 只用它解析 `requirements.txt`，不在這台安裝任何套件，也不讀這台 pip 的鏡像設定。沒有時，用了 `requirements.txt` 的 `tp env` 會停下，請同事轉告你。
+- apt 的套件清單要新：系統的 apt-daily 會定期更新，剛裝好的伺服器先執行一次 `sudo apt update`。`tp env` 用這台的 apt 設定解析 `apt.txt`（只模擬，不安裝），只接受來自 Ubuntu 套件庫的套件；鏡像站已經沒有的舊版本改從 Launchpad 下載。
+- 能用 HTTPS 連到 PyPI（`pypi.org`、`files.pythonhosted.org`）、Launchpad（`launchpad.net`、`launchpadlibrarian.net`），以及這台 apt 設定的套件庫。同事在 `requirements.txt` 另外指定的 https 套件庫（例如 PyTorch 的 `https://download.pytorch.org/whl/cu126`）也要連得到。下載時的 User-Agent 是 `tp-env`，不帶帳號資料。
+- 磁碟：每位同事下載的檔案放在自己的 `~/.cache/tp/env`，60 天沒用到的自動刪除；下載後這台的磁碟會剩不到 1 GB 時，`tp env` 會拒絕。
+
+測試：在已同步的測試專案（`gpu` 模式）寫 `apt.txt`（內容 `gcc`）和 `requirements.txt`（內容 `numpy==2.3.5`），請 Claude 執行 `tp env --check`，應列出要裝的套件和大小，不下載、不傳送；再執行 `tp env`，應印出「套件環境已就緒」並產生 `tp-env.lock`。接著 `tp run "gcc --version"` 應印出 gcc 13，`tp run "python3 -c 'import numpy; print(numpy.__version__)'"` 應印出 2.3.5。在 `requirements.txt` 加一行註解後執行 `tp run "true"`，應被拒絕並提示先執行 `tp env`。
+
 ## 初次部署
 
-1. 從可信管道獨立核對 ZIP 的 SHA-256。解壓到新的受控目錄。核對 `START.md` 和 `release.json` 的角色、版本和檔案。資料夾內只應有這兩個檔案、`claude-side.py`、`claude-side/install-tp.py`、`claude-side/tp` 和 `claude-side/tp-mode.py`。
+1. 從可信管道獨立核對 ZIP 的 SHA-256。解壓到新的受控目錄。核對 `START.md` 和 `release.json` 的角色、版本和檔案。資料夾內只應有這兩個檔案、`claude-side.py`、`claude-side/install-tp.py`、`claude-side/tp`、`claude-side/tp-mode.py` 和 `claude-side/tp-env.py`。
 2. 進入解壓後的 `tp-gpu-kit`，確認程式由可信人員管理，執行 `sudo python3 -I claude-side.py claude`。管理員只貼獨立核實的 SITE 設定碼，核對入口和主機指紋。無法核對主機身分時先停止。
-3. 檢查 `/opt/tp-gpu/` 應有 `site.code`、`install-tp.py`、`tp` 和 `tp-mode.py`。一般帳戶只能讀取或執行。這個目錄的檔案清單不代表整台伺服器已完成歷史資料檢查。
+3. 檢查 `/opt/tp-gpu/` 應有 `site.code`、`install-tp.py`、`tp`、`tp-mode.py` 和 `tp-env.py`。一般帳戶只能讀取或執行。這個目錄的檔案清單不代表整台伺服器已完成歷史資料檢查。
 4. 每位用戶以自己的帳戶執行 `python3 -I /opt/tp-gpu/install-tp.py`，不要加 sudo。登記中性名稱，將 USER 同事碼交給跳板管理員，只收自己的 ACCESS 連線碼。拿到後再執行同一指令。不要代轉其他代碼，也不要把完整代碼或錯誤截圖貼入對話。
 5. 執行 `tp ps` 檢查狀態。選一個可公開的測試專案，依序執行 `tp info`、`tp sync`、`tp sh` 和 `tp run "python3 -c 'print(6 * 7)'"`，確認可以開啟終端、執行程式和返回結果。
 
@@ -48,7 +62,7 @@ sudo python3 -I claude-side.py remove claude
 腳本先列出這台找到的 tp 設定（包括以前的版本留下的），問「移除上面這些？」（預設「否」）才動手：
 
 1. 同事帳號裡的 tp：列出裝過 tp 的帳號，另外問「也替這些帳號移除 tp？」（預設「否」）。回答 y 時，用每個帳號自己的身分執行 `install-tp.py --remove --yes`，只動 tp 和舊版工具加的檔案和設定（清單見 `手冊-用戶.md` 的「移除」），`~/.config/tp/modes.json` 會留著。回答 n，或有帳號沒有移除乾淨時，腳本最後會列出這些帳號，請同事照用戶手冊的「移除」自己處理。
-2. `/opt/tp-gpu`：同事用的 `install-tp.py`、`tp`、`tp-mode.py` 和設定碼 `site.code`。刪掉以後不能再用 `install-tp.py` 安裝、更新或移除，還沒移除的同事要照用戶手冊的清單手動刪。
+2. `/opt/tp-gpu`：同事用的 `install-tp.py`、`tp`、`tp-mode.py`、`tp-env.py` 和設定碼 `site.code`。刪掉以後不能再用 `install-tp.py` 安裝、更新或移除，還沒移除的同事要照用戶手冊的清單手動刪。
 3. 以前的版本留下的（見下面）。
 4. 進度紀錄 `/var/lib/tp-gpu-setup/claude.json`（`/var/log/tp-gpu-setup.log` 留著）。
 

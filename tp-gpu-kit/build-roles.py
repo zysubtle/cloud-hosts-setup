@@ -20,7 +20,8 @@ VM = BASE + ["container/" + s for s in (
     "Dockerfile", "compose.yaml", "check-containers.py", "firewall.sh",
     "systemd/tp-gpu-firewall.timer", "systemd/tp-gpu-firewall.service", "systemd/tp-gpu.service")]
 ROLES = {
-    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp", "claude-side/tp-mode.py"],
+    "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp", "claude-side/tp-mode.py",
+               "claude-side/tp-env.py"],
     "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service"] + RELAY,
     "switch": ["gpu-side.py"] + RELAY,
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
@@ -108,6 +109,8 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 預設模式改為 gpu，取消 auto：沒有設定的專案，專案程式（含編譯、測試，只需要 CPU 的也一樣）一律經 tp 在 GPU 容器執行，原本設成 auto 的專案也當作 gpu。只在這台處理的專案改用 `tp mode local`。gpu 模式的 Claude 在這台除了讀寫檔案和 Git，也可以整理檔案（cd、mkdir、rmdir、touch、rm、mv、cp、ln、chmod）和用 git init、git clone 建立專案，但碰到 ~/.config/tp、tp 程式本身或包含它們的資料夾（例如家目錄）的仍會被擋下。在家目錄開啟 Claude Code 時，SessionStart 會提示先進入專案資料夾。
 
+新增 `tp env`：專案要用的軟體不必再請管理員加進映像。寫在專案根目錄的 requirements.txt（PyPI 套件）和 apt.txt（Ubuntu 套件），由這台下載、核對 SHA-256 後傳到容器，裝成這個專案自己的套件環境；`tp run`、`tp bg`、`tp sh` 自動使用，確切版本記在 tp-env.lock。這台要能連到 PyPI 和 Ubuntu 套件庫，並有 pip 22.3 以上（Ubuntu 24.04 的 python3-pip 即可）。說明見下方「專案要用的軟體」。GPU 伺服器、VM、映像、Switch 和跳板都不變；已經裝好的同事重新執行個人安裝程式就能使用。
+
 個人安裝程式的安裝前檢查沒有通過時（例如以前安裝留下的 `~/.ssh/config.bak-tp-gpu`），會說出是哪個檔案、為什麼和處理方法。檢查本身不變，已經裝好的同事不用重新安裝。
 
 從 R2.2.2 以前升級的，另見 R2.2.3 的變動：上傳和 `tp pull` 取消大小上限，新增 `tp import-script` 和 `tp data --verify`（說明見下方「要用資料集時」）。
@@ -117,6 +120,12 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 沒有設定的專案是 gpu。要改時由使用者本人在 Claude 伺服器的專案根目錄，於終端執行 `tp mode`。選 1 僅在 Claude 伺服器執行（local）、2 專案程式在 GPU 容器執行（gpu，預設）、0 不改。也可用 `tp mode local`、`tp mode gpu`，以 `tp mode show` 查詢。沒有終端時（例如由 Claude Code 執行）只能查詢，不能切換。切換後重新開啟 Claude Code。設定只存於該帳號的 ~/.config/tp/modes.json。非 Git 專案若要跨目錄使用，請先在根目錄建立 .tp-project。子資料夾另有 .git 或 .tp-project 而未另行設定時，沿用上層的模式。
 
 local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code、編輯、整理檔案與 Git 仍在本機；交給容器的指令含 $ 或反引號時整段用單引號。啟用 Claude Code 的 SessionStart 和 PreToolUse Hooks 可提醒和阻擋常見誤操作，並防止 Claude 修改 ~/.config/tp；普通終端的任意指令不會自動轉送。首次同步須另外確認。切換模式不會停止或搬移既有工作。
+
+## 專案要用的軟體（tp env）
+
+容器不能上網，在容器裡 `pip install`、`apt install` 都會失敗。專案需要的軟體寫在專案根目錄：requirements.txt 寫 PyPI 套件（例如 `numpy==2.3.5`，只用 PyPI 上編好的 wheel，要編譯原始碼的套件不支援），apt.txt 寫 Ubuntu 套件名稱（例如 `gcc`、`fonts-noto-cjk`）。然後在專案資料夾執行 `tp env`；加 `--check` 只列出要裝什麼、要傳多少。這次要下載或傳送超過 500 MB 時會先停下，確認後執行 `tp env --yes`。容器原有的套件（例如映像裡的 torch）照常可用，清單只補上缺的或要換版本的。
+
+下載的檔案留在這台的 ~/.cache/tp/env 和容器的 /workspace/.tp-cache/env，下次只傳沒有的，60 天沒用到的自動刪除。Ubuntu 套件只解開檔案，不執行安裝腳本、沒有 root 權限，C 函式庫沿用容器的；要背景服務、裝置或安裝後設定的軟體（例如資料庫伺服器、驅動程式）請管理員加進映像。清單改過還沒執行 `tp env` 時，`tp run`、`tp bg` 會停下提示。管理員更新映像或加裝套件後也會提示重新執行 `tp env`：它照容器現有的套件重新比對、在容器裡重裝，已經傳過的檔案不再傳。
 
 ## 要用資料集時
 

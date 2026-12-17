@@ -2276,7 +2276,7 @@ def claude_source(frm):
 # Claude Code 伺服器
 # ======================================================================
 TOOLS = {"ssh": "openssh-client", "ssh-keygen": "openssh-client", "ssh-keyscan": "openssh-client", "rsync": "rsync"}
-CLIENT_FILES = ("tp-mode.py", "tp", "install-tp.py")
+CLIENT_FILES = ("tp-mode.py", "tp-env.py", "tp", "install-tp.py")
 SITE_HEADER = "# Claude 伺服器的管理員用 claude-side.py 寫入的設定碼；同事的 install-tp.py 會讀這個檔案。不要手動修改。\n"
 
 
@@ -2301,7 +2301,7 @@ def claude_role():
             save_state(st)
     run_steps(st, [
         ("tools", "確認 SSH 和 rsync", cl_tools),
-        ("site", f"貼上設定碼，把同事用的 install-tp.py、tp、tp-mode.py 放到 {OPT}", cl_site),
+        ("site", f"貼上設定碼，把同事用的 install-tp.py、tp、tp-mode.py、tp-env.py 放到 {OPT}", cl_site),
     ])
     if refresh_notes(f"{OPT}/site.code", SITE_HEADER + st["site"] + "\n"):
         ok("site.code 換成這一版的說明文字（設定碼沒變）")
@@ -2494,8 +2494,8 @@ def tp_accounts():
         pairs = [tuple(x.split(":", 1)) for x in os.environ.get("TP_TEST_HOMES", "").split(",") if ":" in x]
     else:
         pairs = [(p.pw_name, p.pw_dir) for p in pwd.getpwall() if p.pw_uid >= 1000 and p.pw_uid != 65534]
-    marks = (".local/bin/tp-mode.py", ".ssh/tp-gpu.conf", ".ssh/tp-gpu.json", ".ssh/tp_gpu_ed25519", ".ssh/id_ed25519_dbg_gpu",
-             ".ssh/known_hosts_dbg_gpu")
+    marks = (".local/bin/tp-mode.py", ".local/bin/tp-env.py", ".ssh/tp-gpu.conf", ".ssh/tp-gpu.json",
+             ".ssh/tp_gpu_ed25519", ".ssh/id_ed25519_dbg_gpu", ".ssh/known_hosts_dbg_gpu")
     out = []
     for user, home in pairs:
         if not home.startswith("/") or not os.path.isdir(home):
@@ -2542,7 +2542,7 @@ def claude_remove():
                       lambda: remove_for_users(accounts, done),
                       "也替這些帳號移除 tp？（只動 tp 和舊版工具加的檔案和設定。不替他們移除的話，請他們照用戶手冊自己移除）"))
     if os.path.isdir(P(OPT)):
-        items.append((f"{OPT}（同事用的 install-tp.py、tp、tp-mode.py 和設定碼）", lambda: rm_path(OPT), None))
+        items.append((f"{OPT}（同事用的 install-tp.py、tp、tp-mode.py、tp-env.py 和設定碼）", lambda: rm_path(OPT), None))
     old, notes = dbg_found()
     items += old + removed_state("claude")
     if remove_all("Claude 伺服器", items, notes):

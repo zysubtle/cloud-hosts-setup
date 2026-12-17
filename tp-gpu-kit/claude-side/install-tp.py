@@ -359,7 +359,7 @@ CLAUDE_BLOCK = """\
 限制
 - 資源：GPU、CPU、VM 的記憶體和磁碟都和所有同事共用，每個容器另有記憶體上限（容器的 `/tmp` 和家目錄放在記憶體裡，也算在內）；GPU 的可用量和顯示記憶體、核心數、記憶體上限都看 `tp ps`。跑大任務前先 `tp ps` 看現在還剩多少，照剩下的量決定 batch size、資料一次讀進記憶體還是分批讀；DataLoader 的 num_workers 和 numpy、PyTorch 的執行緒數（預設會用滿所有核心）不要超過空著的核心數，留一些給同事。剩下的不夠、GPU 被別人的任務佔用、顯示記憶體不足（CUDA out of memory）或記憶體不足（程式被系統強制結束，結束碼 137）時，告訴使用者，不要一直重試。
 - 只停止這次對話裡自己啟動的背景任務；其他任務要停之前先問使用者。
-- 容器不能上網：`pip install`、下載資料集或預訓練權重都會失敗。缺套件時告訴使用者：請跳板機的管理員轉告 GPU 伺服器的管理員加裝（裝好以後容器裡馬上能用，不用重新連線）。
+- 容器不能上網：在容器裡 `pip install`、`apt-get`、下載資料集或預訓練權重都會失敗。缺 Python 套件或系統套件（編譯器、字型、模擬器等）時不用找管理員：把套件寫進專案根目錄的 `requirements.txt`（Python 套件，建議寫成 `名稱==版本`）或 `apt.txt`（Ubuntu 套件，一行一個），再執行 `tp env`。它在這台解析、下載、核對校驗值後傳到容器，裝成這個專案自己的環境（`tp run`、`tp bg`、`tp sh` 會自動使用），並寫出 `tp-env.lock` 記下確切版本和校驗值，請和這兩個檔一起提交到 Git。`tp env --check` 只列出要裝什麼、要下載和傳送多少，不下載也不傳；要傳的多、可能要好幾分鐘時，用 Bash 工具的背景執行（run_in_background）執行 `tp env`，等完成的通知。`tp env` 說超過 500 MB 時，把它列出的套件和大小告訴使用者，同意後才執行 `tp env --yes`。`requirements.txt`、`apt.txt` 改過之後 `tp run`、`tp bg` 會拒絕，先執行 `tp env`。只寫 PyPI 和 Ubuntu 套件庫裡的公開套件；`tp env` 做不到的（例如沒有 wheel、要從原始碼編譯的 Python 套件，要 root 權限或改系統設定的軟體）才告訴使用者，請跳板機的管理員轉告 GPU 伺服器的管理員加裝。
 - 指令輸出會進到對話裡：只印摘要（指標、形狀、少量樣本），不要把整份資料印出來。
 - `tp` 的結束碼 255 一定是連不上（在容器裡執行的指令自己的 255 會回報成 254）：可以自己執行一次 `tp up` 重新連線（只用金鑰，不需要人輸入）；還是失敗就停下來，把 `tp up` 的訊息告訴使用者。不要修改 SSH 設定，也不要重產金鑰。
 - 執行時直接寫 `tp …`：不要先檢查 `tp` 在不在（例如 `command -v tp ||`），不要在前面加環境變數，也不要寫完整路徑，不然使用者允許過的 `tp` 指令還會再問一次。只有出現 `tp: command not found`（zsh 是 `command not found: tp`）時，才改用 `~/.local/bin/tp`。
@@ -947,6 +947,10 @@ SETTINGS = os.path.join(HOME, ".claude", "settings.json")
 MODE_HELPER = os.path.join(BIN_DIR, "tp-mode.py")
 MODE_MARK = '"""tp-gpu project modes.'
 MODE_FILE = os.path.join(HOME, ".config", "tp", "modes.json")
+# tp env 的程式和它在這台下載的檔案（tp-env.py 用同樣的位置）
+ENV_HELPER = os.path.join(BIN_DIR, "tp-env.py")
+ENV_MARK = '"""tp-gpu project environments.'
+ENV_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "tp", "env")
 HOOK_COMMAND = '/usr/bin/python3 -IB "$HOME/.local/bin/tp-mode.py" hook'
 # Same helper for every group. The file tools are checked so Claude cannot edit ~/.config/tp or tp itself.
 HOOK_EVENTS = (("SessionStart", ({},)),
@@ -1061,14 +1065,19 @@ def install_hooks(plan):
 
 def install_tp():
     os.makedirs(BIN_DIR, exist_ok=True)
-    with open(os.path.join(HERE, "tp-mode.py"), encoding="utf-8") as f:
-        helper = f.read()
-    if MODE_MARK not in helper:
-        raise Fail("缺少配套的 tp-mode.py，請重新核對 Claude 角色包。")
-    if os.path.lexists(MODE_HELPER) and (os.path.islink(MODE_HELPER)
-            or not os.path.isfile(MODE_HELPER) or MODE_MARK not in (read(MODE_HELPER) or "")):
-        raise Fail("既有 tp-mode.py 並非本工具，未覆蓋。")
-    put(MODE_HELPER, helper, 0o600)
+    helpers = []
+    # tp 用到的兩個程式：都核對過再寫，才不會只裝了一半
+    for name, mark, dst in (("tp-mode.py", MODE_MARK, MODE_HELPER), ("tp-env.py", ENV_MARK, ENV_HELPER)):
+        with open(os.path.join(HERE, name), encoding="utf-8") as f:
+            helper = f.read()
+        if mark not in helper:
+            raise Fail(f"缺少配套的 {name}，請重新核對 Claude 角色包。")
+        if os.path.lexists(dst) and (os.path.islink(dst)
+                or not os.path.isfile(dst) or mark not in (read(dst) or "")):
+            raise Fail(f"既有 {name} 並非本工具，未覆蓋。")
+        helpers.append((dst, helper))
+    for dst, helper in helpers:
+        put(dst, helper, 0o600)
     with open(os.path.join(HERE, "tp"), encoding="utf-8") as f:
         text = f.read()
     dst = os.path.join(BIN_DIR, "tp")
@@ -1291,6 +1300,18 @@ def find_removals():
         add(f"tp 指令 {home_path(tp)}", lambda: [rm(f) for f in ((tp, tp + ".tp-new") if ours else (tp + ".tp-new",))])
     if os.path.lexists(tp) and not ours:
         notes.append(f"{home_path(tp)} 不是這個 tp 指令，不會動")
+    env_ours = (not os.path.islink(ENV_HELPER) and os.path.isfile(ENV_HELPER)
+                and ENV_MARK in (read(ENV_HELPER) or ""))
+    if env_ours:
+        add(f"tp 套件環境工具 {home_path(ENV_HELPER)}", lambda: rm(ENV_HELPER))
+    elif os.path.lexists(ENV_HELPER):
+        notes.append(f"{home_path(ENV_HELPER)} 不是這個工具，不會動")
+    if os.path.isdir(ENV_CACHE) and not os.path.islink(ENV_CACHE):
+        size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(ENV_CACHE) for f in fs
+                   if os.path.isfile(os.path.join(d, f)))
+        extra.append((f"tp env 下載的套件檔案 {home_path(ENV_CACHE)}（{size / 1024 ** 2:.1f} MB；"
+                      "刪了之後再執行 tp env 會重新下載。容器裡裝好的環境不受影響）",
+                      lambda: (shutil.rmtree(ENV_CACHE), _rmdir(os.path.dirname(ENV_CACHE)))))
     md = read(CLAUDE_MD)
     if md is not None and BEGIN_MARK in md:
         if strip_block(md, BEGIN_MARK, END_MARK)[2]:
@@ -1314,6 +1335,8 @@ def find_removals():
         managed.add("tp")
     if remove_helper:
         managed.add("tp-mode.py")
+    if env_ours:
+        managed.add("tp-env.py")
     others = sorted(set(os.listdir(BIN_DIR)) - managed) if os.path.isdir(BIN_DIR) else []
     if rcs and others:
         notes.append(f"{'、'.join(home_path(f) for f in rcs)} 裡把 ~/.local/bin 加進 PATH 的那一行（{PATH_MARK}）留著："
@@ -1515,6 +1538,8 @@ def install():
     say("   告訴你會把哪個資料夾同步到 GPU 容器，你同意後才執行 tp sync。")
     say("資料集放在 GPU 端：先用 tp data <名稱> 查詢，/data 的資料集第一次使用前用 tp data --verify <名稱> <摘要值> 核對；")
     say("只有這台有的資料用 tp push 上傳（沒有大小上限）；公開資料集可用 tp import-script 產生下載匯入腳本，交給 GPU 管理員。")
+    say("容器缺 Python 套件或系統套件（編譯器、字型等）時不用找管理員：寫進專案根目錄的 requirements.txt、apt.txt，")
+    say("執行 tp env，它在這台下載、核對後裝進這個專案在容器裡的環境（tp run、tp bg、tp sh 自動使用）。")
     say("3. Claude 第一次執行各個 tp 指令時會問你是否允許。tp sync、tp push 會把檔案傳到 GPU 容器，請看清楚再允許；")
     say("   tp run、tp bg、tp log、tp ps 等可以選「不再詢問」（只對那個專案有效）。")
     say("   要所有專案都不用問：在 Claude Code 輸入 /permissions，把 Bash(tp run:*)、Bash(tp bg:*)、Bash(tp wait:*)、")

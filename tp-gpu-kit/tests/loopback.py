@@ -32,8 +32,8 @@ user=pwd.getpwuid(os.getuid()).pw_name
 os.environ.pop('CLAUDECODE',None)
 
 
-def run(cmd,env=None,cwd=None,check=True):
-    r=sp.run([str(x) for x in cmd],cwd=cwd,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=12,text=True)
+def run(cmd,env=None,cwd=None,check=True,timeout=12):
+    r=sp.run([str(x) for x in cmd],cwd=cwd,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=timeout,text=True)
     if check and r.returncode:
         raise Exception(str(cmd[:3])+' exit '+str(r.returncode)+' '+r.stdout[:800]+' '+r.stderr[:800])
     return r
@@ -204,10 +204,13 @@ def test(previous=None):
             '5047eb0e823083dc125efd3347ccb25d6c43ce53c77803d837e6064c6cc58596': 'R2.2.1',
             'f46640fe16e0b429ef4d2331bcaf94ef2cc5234b919cce737f9b94f036ae6e6f': 'R2.2.2',
             'a935d818f0775b6fc7719f19d4c0f549c77eba3ff7a2abaaffdf1f3304d0b455': 'R2.2.3',
+            # R2.2.4 before tp env: the first release and the one with the clearer preflight messages
+            'e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab': 'R2.2.4',
+            'f25fd79466cc518d2af7aaaefac3e80ca53755175d7fb1e65002c85718f98a3d': 'R2.2.4',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
-            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1, R2.2.2 or R2.2.3 tp-claude.zip")
+            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1, R2.2.2, R2.2.3 or R2.2.4 tp-claude.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             archive.extractall(W/'old')
         old = W/'old/tp-gpu-kit'
@@ -274,8 +277,10 @@ def test(previous=None):
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(client,'cl_tools',lambda st:None)):
         invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
     u.HERE=str(W/'claude-machine/opt/tp-gpu')
-    files = ['install-tp.py','site.code','tp','tp-mode.py']
-    verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == (files[:3] if previous and version == 'R2.1.2' else files))
+    files = ['install-tp.py','site.code','tp','tp-env.py','tp-mode.py']
+    # Before this version there was no tp-env.py; R2.1.2 had no tp-mode.py either.
+    first = (files[:3] if version == 'R2.1.2' else files[:3] + ['tp-mode.py']) if previous else files
+    verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == first)
     Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
     Path(u.CLAUDE_MD).write_text('UNRELATED_USER_TEXT\n')
     u.save_state(dict(name='audit',profile=u.CODE_VER))
@@ -294,9 +299,10 @@ def test(previous=None):
             mode_dir = Path(u.HOME)/'mode-test'
             mode_dir.mkdir()
             typed([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
-            auto_dir = Path(u.HOME)/'auto-test'   # R2.2 to R2.2.3 still had auto
-            auto_dir.mkdir()
-            typed([Path(u.BIN_DIR)/'tp','mode','auto'],cwd=auto_dir)
+            if version != 'R2.2.4':
+                auto_dir = Path(u.HOME)/'auto-test'   # R2.2 to R2.2.3 still had auto
+                auto_dir.mkdir()
+                typed([Path(u.BIN_DIR)/'tp','mode','auto'],cwd=auto_dir)
         os.close(client._LOCK)  # equivalent to the old administrator CLI exiting
         new_user.HERE = u.HERE
         client, u = new_client, new_user
@@ -305,10 +311,12 @@ def test(previous=None):
     with (contextlib.nullcontext() if shutil.which('rsync') else patch.object(u,'check_tools',lambda:None)):
         upgrade_text = invoke(u,lambda:u.main(['install-tp.py']),[])
         verify('installer says auto is gone', '取消了 auto' in upgrade_text)
+        verify('tp env helper installed', (Path(u.BIN_DIR)/'tp-env.py').is_file())
         if previous:
             if version != 'R2.1.2':
                 verify('user project mode retained', '目前模式：local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
-                verify('saved auto reads as gpu', '目前模式：gpu' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=auto_dir).stdout)
+                if version != 'R2.2.4':
+                    verify('saved auto reads as gpu', '目前模式：gpu' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=auto_dir).stdout)
                 # R2.2 and R2.2.1 only get the file-tool group (new in R2.2.2). Existing groups stay as they were.
                 expected = json.loads(json.dumps(existing))
                 if version in ('R2.2', 'R2.2.1'):
@@ -448,6 +456,29 @@ def test(previous=None):
     verify('background completion','BACKGROUND' in r.stdout)
     r=run([tp,'ps'],env=env,cwd=local)
     verify('resource summary','GPU' in r.stdout)
+    # tp env end to end: the installed tp-env.py, the real SSH chain and the endpoint's Python.
+    # apt.txt asks for the base-files version already installed, so nothing is downloaded or sent.
+    installed = sp.run(['dpkg-query','-W','-f=${Version}','base-files'],stdout=sp.PIPE,
+                       stderr=sp.DEVNULL,text=True) if shutil.which('dpkg-query') and shutil.which('apt-get') else None
+    if installed and installed.returncode == 0 and installed.stdout:
+        envenv = {**env,'TP_ENV_PYTHON':sys.executable,'XDG_CACHE_HOME':str(W/'client/.cache')}
+        def files(p): return [x for x in p.rglob('*') if x.is_file()]
+        (local/'apt.txt').write_text(f'base-files={installed.stdout}\n')
+        made = run([tp,'env'],env=envenv,cwd=local,timeout=120)
+        lock = json.loads((local/'tp-env.lock').read_text())
+        verify('tp env over SSH needs no download', lock['apt'] == lock['pip'] == [] and '套件環境已就緒' in made.stdout
+               and not files(W/'client/.cache/tp') and not files(remote.parent/'.tp-cache'), made)
+        used = run([tp,'run','echo "$TP_ENV"'],env=envenv,cwd=local).stdout.strip()
+        verify('tp run uses the environment', used == f"{remote}/.tp/env/{lock['id']}", used)
+        (local/'apt.txt').write_text(f'# changed\nbase-files={installed.stdout}\n')
+        stale = run([tp,'run','true'],env=envenv,cwd=local,check=False)
+        verify('changed apt.txt stops tp run', stale.returncode == 3 and '先執行 tp env' in stale.stderr, stale)
+        (local/'apt.txt').unlink()
+        run([tp,'env'],env=envenv,cwd=local,timeout=120)
+        plain = run([tp,'run','echo "[$TP_ENV]"'],env=envenv,cwd=local).stdout.strip()
+        verify('without the lists tp env removes the lock', not (local/'tp-env.lock').exists() and plain == '[]', plain)
+    else:
+        print('SKIP tp env: no dpkg-query, apt-get or base-files')
     run([tp,'down'],cwd=local,check=False)
     try:
         with socket.socket(socket.AF_UNIX):pass
@@ -465,7 +496,8 @@ def test(previous=None):
         verify(label+' tp up',r.returncode!=0 and clean(r.stderr+r.stdout))
     with contextlib.redirect_stdout(io.StringIO()):
         assert u.main(['install-tp.py','--remove','--yes'])==0
-    verify('removal keeps personal text',not tp.exists() and 'UNRELATED_USER_TEXT' in Path(u.CLAUDE_MD).read_text())
+    verify('removal keeps personal text',not tp.exists() and not (Path(u.BIN_DIR)/'tp-env.py').exists()
+           and 'UNRELATED_USER_TEXT' in Path(u.CLAUDE_MD).read_text())
 
 
 def available(ip,port):
@@ -477,7 +509,7 @@ def available(ip,port):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2, R2.2.1, R2.2.2 or R2.2.3 tp-claude.zip for an upgrade rehearsal')
+    parser.add_argument('--upgrade-from',type=Path,help='R2.1.2, R2.2, R2.2.1, R2.2.2, R2.2.3 or R2.2.4 tp-claude.zip for an upgrade rehearsal')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='tp-lab-', dir=Path.home()) as name,patch.dict(os.environ,{}):
         W=Path(name)

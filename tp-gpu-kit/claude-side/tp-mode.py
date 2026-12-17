@@ -23,7 +23,7 @@ import tempfile
 HOME = Path.home().resolve()
 DIRECTORY = HOME / ".config" / "tp"
 DB = DIRECTORY / "modes.json"
-TOOLS = (HOME / ".local" / "bin" / "tp", HOME / ".local" / "bin" / "tp-mode.py")
+TOOLS = (HOME / ".local" / "bin" / "tp", HOME / ".local" / "bin" / "tp-mode.py", HOME / ".local" / "bin" / "tp-env.py")
 LIMIT = 4 * 1024 * 1024
 LABELS = {"local": "僅在 Claude 伺服器執行", "gpu": "專案程式在 GPU 容器執行"}
 DEFAULT = "gpu"
@@ -36,7 +36,7 @@ RULES = {
            "使用者不同意同步，或要求在這台執行時，停下來告訴使用者：只在這台處理的專案，要由使用者本人在終端執行 tp mode local。"
            "連線失敗就停止並報告，禁止改在本機執行。",
 }
-REMOTE = frozenset("up down info data import-script sync run bg log wait ps kill pull push prune sh".split())
+REMOTE = frozenset("up down info data import-script sync run bg log wait ps kill pull push prune sh env".split())
 READ = frozenset("pwd ls cat head tail wc rg grep stat file du df which".split())
 GIT = frozenset("status log show diff ls-files rev-parse branch add commit restore switch checkout "
                 "stash pull fetch push merge rebase tag remote blame mv rm init clone".split())
@@ -50,9 +50,9 @@ FILE_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path
 MANUAL = "請由使用者在專案終端執行 tp mode，Claude 不得自行變更設定。"
 # Text anywhere in a command, including compound commands and sh -c strings. auto was a mode until R2.2.3.
 MODE_CHANGE = re.compile(r"(?<![\w.-])tp(?:-mode\.py)?[\"']?\s+[\"']?mode[\"']?\s+[\"']?(?:local|gpu|auto)(?![\w.-])")
-STORE = re.compile(r"\.config/tp(?![\w.-])|\.local/bin/tp-mode\.py")
+STORE = re.compile(r"\.config/tp(?![\w.-])|\.local/bin/tp-(?:mode|env)\.py")
 GUARDED = "這是 tp 的專案模式設定或 tp 程式本身，Claude 不得修改、刪除或直接執行（可用 cat、ls 讀取）。" + MANUAL
-GUARDED_FILES = ("這個指令碰到 tp 的專案模式設定（~/.config/tp）、tp 程式（~/.local/bin/tp、tp-mode.py），"
+GUARDED_FILES = ("這個指令碰到 tp 的專案模式設定（~/.config/tp）、tp 程式（~/.local/bin/tp、tp-mode.py、tp-env.py），"
                  "或包含它們的資料夾（例如家目錄、~/.config、~/.local/bin），Claude 不得用它修改、搬移或刪除"
                  "（可用 cat、ls 讀取）。請只處理專案裡的路徑；確實需要時請使用者在終端自己執行。")
 TERMINAL = ("tp: 變更模式要由使用者本人在終端執行 tp mode。目前不是使用者的終端"
@@ -540,7 +540,9 @@ def hook(event):
             "先用 tp data <名稱> 查詢資料集，/data 的資料集第一次使用前用 tp data --verify <名稱> <管理員回覆的摘要值> 核對，"
             "同版直接用；企業資料優先用 GPU 端備份；公開資料集可用 tp import-script "
             "產生下載匯入腳本，交給 GPU 管理員。用 tp push 上傳資料前先問使用者。上傳沒有大小上限，"
-            "可能要傳好幾分鐘的 tp push、tp sync 用 Bash 工具的背景執行（run_in_background）。")
+            "可能要傳好幾分鐘的 tp push、tp sync 用 Bash 工具的背景執行（run_in_background）。"
+            "容器缺 Python 套件或系統套件（編譯器、字型等）時不用找管理員：寫進專案根目錄的 requirements.txt、apt.txt，"
+            "再執行 tp env（說超過 500 MB 時先問使用者），tp-env.lock 和這兩個檔一起提交到 Git。")
         if mode == "gpu":
             extra = " " + QUOTING + extra
         if root == HOME or root in HOME.parents or root.parent == root:
