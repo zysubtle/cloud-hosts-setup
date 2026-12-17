@@ -632,11 +632,39 @@ def ssh_conf_text(site, acc):
 
 LEGACY = re.compile(r"(?i)\b(?:tp-hop2|tp-switch|gpu-debug|tp-switch-proxy)\b|TPGPU[0-9]+-(?:SWITCH|GRANT)-")
 MAX_CONFIG = 2 * 1024 * 1024
+# 安裝前的檢查沒有通過時，說出是哪個檔案、為什麼、怎麼處理。只說路徑和第幾行，不印檔案的內容
+# （裡面可能有舊的位址或代碼）。檢查本身不變：有疑問就不開通。
+REMOVE_CMD = "python3 -I /opt/tp-gpu/install-tp.py --remove"
+FIX_LEFTOVER = ("確認不用保留後，移出原來的資料夾或刪掉，再執行一次安裝。備份是設定檔改動前的樣子，"
+                "可以先用 diff 和現在的檔案比較；不確定的話，請管理員先保全一份")
+FIX_OLD = ("先請跳板機的管理員確認以前的授權已經撤銷。tp 自己的檔案（~/.ssh/tp-gpu.*、~/.ssh/tp_gpu_ed25519*）"
+           f"用 {REMOVE_CMD} 移除，列出後問過才刪，之後要用新的同事碼重新登記；其他檔案請自己刪掉那幾行。"
+           "再執行一次安裝")
+FIX_PLAIN = ("改成一般檔案和一般的 Include 寫法（路徑用 ~/ 開頭或相對於 ~/.ssh，不用 %、$ 和「~帳號」），"
+             "再執行一次安裝；不清楚這些設定從哪裡來的，請管理員核對")
+FIX_ADMIN = "請管理員核對這個檔案，處理好再執行一次安裝；不要只為了通過檢查就刪掉進度紀錄或金鑰"
+FIX_OUTSIDE = "這個檔案不在你的家目錄裡，請這台伺服器的管理員處理後，再執行一次安裝"
 
 
-def fail_legacy():
-    raise Fail("偵測到舊路由、備份、異常檔案或無法完整驗證的設定。未開通新權限；舊連線與舊檔不會自動消失。"
-               "請先由獨立管理員停用舊授權、保全及隔離歷史資料，再用乾淨環境安裝。")
+def fail_legacy(paths, why, fix=FIX_ADMIN):
+    paths = [paths] if isinstance(paths, str) else paths
+    if any(p != HOME and not p.startswith(HOME + os.sep) for p in paths):
+        fix = FIX_OUTSIDE
+    gap = "" if why.startswith("（") else " "
+    raise Fail(f"安裝前的檢查沒有通過：{'、'.join(home_path(p) for p in paths)}{gap}{why}。"
+               f"未開通新權限；舊連線與舊檔不會自動消失。\n  處理方法：{fix}。")
+
+
+def legacy_hit(text):
+    """舊版的路線或代碼第一次出現在第幾行、是什麼：(行號, 說明)；沒有時是 None。"""
+    for n, line in enumerate(text.splitlines(), 1):
+        m = LEGACY.search(line)
+        if m:
+            t = m.group(0).lower()
+            return n, ("有 Switch 碼或開通碼（這兩種代碼不該放在這台）" if t.startswith("tpgpu")
+                       else "有最早的 GPU 偵錯工具（gpu-debug）的設定" if t == "gpu-debug"
+                       else "有舊版直接連 Switch 的設定（tp-hop2、tp-switch）")
+    return None
 
 
 def checked_text(path):
@@ -644,15 +672,21 @@ def checked_text(path):
         # Limit input and never execute SSH directives during inspection.
         st = os.stat(path)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG:
-            fail_legacy()
+            fail_legacy(path, "不是一般檔案，或超過 2 MB，無法檢查")
         with open(path, encoding="utf-8") as f:
             return f.read(MAX_CONFIG + 1)
     except (UnicodeError, OSError):
-        fail_legacy()
+        fail_legacy(path, "讀不到，或不是 UTF-8 文字，無法檢查")
 
 
 def has_old_switch_route(path):
-    return os.path.lexists(path) and bool(LEGACY.search(checked_text(path)))
+    return os.path.lexists(path) and legacy_hit(checked_text(path)) is not None
+
+
+def stop_old_route(path, text):
+    hit = legacy_hit(text)
+    if hit:
+        fail_legacy(path, f"第 {hit[0]} 行{hit[1]}", FIX_OLD)
 
 
 def check_old_ssh_files():
@@ -663,44 +697,48 @@ def check_old_ssh_files():
     def visit(path, base, ancestors):
         real = os.path.realpath(path)
         if real in ancestors or len(ancestors) >= 16 or len(visited) >= 256:
-            fail_legacy()
+            fail_legacy(path, "所在的 Include 互相引用、超過 16 層或超過 256 個檔案，無法完整檢查", FIX_PLAIN)
         if (real, base) in visited:
             return
         visited.add((real, base))
         text = checked_text(path)
-        if LEGACY.search(text):
-            fail_legacy()
-        for line in text.splitlines():
+        stop_old_route(path, text)
+        for n, line in enumerate(text.splitlines(), 1):
             m = re.match(r"^\s*Include(?:\s*=\s*|\s+)(.*)$", line, re.I)
             if not m:
                 continue
             try:
                 patterns = shlex.split(m[1], comments=True)
             except ValueError:
-                fail_legacy()
+                patterns = []
             if not patterns:
-                fail_legacy()
+                fail_legacy(path, f"第 {n} 行的 Include 無法解析", FIX_PLAIN)
             for spec in patterns:
                 if "%" in spec or "$" in spec or spec.startswith("~") and not spec.startswith("~/"):
-                    fail_legacy()
+                    fail_legacy(path, f"第 {n} 行的 Include 用了 %、$ 或「~帳號」，安裝前無法確定它會讀哪些檔案",
+                                FIX_PLAIN)
                 if spec.startswith("~/"):
                     spec = os.path.join(HOME, spec[2:])
                 full = os.path.join(base, spec)
                 for item in glob.iglob(full):
                     visit(item, base, ancestors | {real})
 
-    for pattern in (CONF + ".bak*", CONFIG + ".bak-tp-gpu*", STATE + ".*",
-                    KNOWN + ".*", CONF + ".tp-new", CLAUDE_MD + ".bak-tp-gpu-*",
-                    os.path.join(SSH_DIR, "known_hosts_dbg_gpu*"), os.path.join(SSH_DIR, ".tp-stage-*")):
-        if next(glob.iglob(pattern), None) is not None:
-            fail_legacy()
+    left = [f for pattern in (CONF + ".bak*", CONFIG + ".bak-tp-gpu*", STATE + ".*",
+                              KNOWN + ".*", CONF + ".tp-new", CLAUDE_MD + ".bak-tp-gpu-*",
+                              os.path.join(SSH_DIR, "known_hosts_dbg_gpu*"), os.path.join(SSH_DIR, ".tp-stage-*"))
+            for f in sorted(glob.glob(pattern))]
+    if left:
+        fail_legacy(left, "是以前安裝 tp 時留下的備份或暫存檔", FIX_LEFTOVER)
     if os.path.islink(CLAUDE_MD):
         raise Fail("~/.claude/CLAUDE.md 是符號連結（例如由 dotfiles 管理）。安裝程式不改寫連結指向的檔案，未做任何修改。"
                    "請先把它換成內容相同的一般檔案，例如：cp ~/.claude/CLAUDE.md ~/.claude/CLAUDE.md.real && "
                    "mv ~/.claude/CLAUDE.md.real ~/.claude/CLAUDE.md，再執行一次。")
     for p in (CONF, KNOWN, STATE, KEY, KEY + ".pub", CONFIG, os.path.join(BIN_DIR, "tp")):
         if os.path.islink(p):
-            fail_legacy()
+            q = home_path(p)
+            fail_legacy(p, "是符號連結，安裝程式不改寫連結指向的檔案",
+                        f"換成內容相同的一般檔案，例如：cp {q} {q}.real && mv {q}.real {q}；或確認不用保留後移走。"
+                        "再執行一次安裝")
     for p in (CONFIG, CONF):
         if os.path.lexists(p):
             visit(p, SSH_DIR, set())
@@ -708,48 +746,55 @@ def check_old_ssh_files():
         visit("/etc/ssh/ssh_config", "/etc/ssh", set())
     for pattern in ("*.conf*", "config*", "*known_hosts*", "tp-gpu*"):
         for path in glob.iglob(os.path.join(SSH_DIR, pattern)):
-            if os.path.isfile(path) and has_old_switch_route(path):
-                fail_legacy()
-    if has_old_switch_route(CLAUDE_MD):
-        fail_legacy()
+            if os.path.isfile(path):
+                stop_old_route(path, checked_text(path))
+    if os.path.lexists(CLAUDE_MD):
+        stop_old_route(CLAUDE_MD, checked_text(CLAUDE_MD))
     st = {}
     if os.path.lexists(STATE):
+        bad = "（tp 的進度紀錄）的內容不是這一版能驗證的格式"
         try:
             st = json.loads(checked_text(STATE))
         except ValueError:
-            fail_legacy()
+            fail_legacy(STATE, bad, FIX_OLD)
         if not isinstance(st, dict) or set(st) - {"name", "site", "shown", "done", "access", "profile"}:
-            fail_legacy()
+            fail_legacy(STATE, bad, FIX_OLD)
         if st.get("profile", CODE_VER) != CODE_VER:
-            fail_legacy()
+            fail_legacy(STATE, "（tp 的進度紀錄）是另一個協定版本寫的", FIX_OLD)
         if "site" in st:
             try:
                 code_decode(st["site"], "SITE")
             except (TypeError, CodeError):
-                fail_legacy()
+                fail_legacy(STATE, bad, FIX_OLD)
         if "access" in st:
             try:
                 code_encode("ACCESS", st["access"])
             except (TypeError, ValueError, KeyError):
-                fail_legacy()
+                fail_legacy(STATE, bad, FIX_OLD)
     if os.path.lexists(KNOWN):
-        for row in checked_text(KNOWN).splitlines():
+        for n, row in enumerate(checked_text(KNOWN).splitlines(), 1):
             if row.strip() and row.split()[0] not in ("tp-hop1", "tp-gpu"):
-                fail_legacy()
+                fail_legacy(KNOWN, f"（tp 的主機金鑰檔）第 {n} 行不是 tp-hop1、tp-gpu 的金鑰", FIX_OLD)
     for p in (KEY, KEY + ".pub", CONF, KNOWN, STATE):
         if os.path.lexists(p) and (not os.path.isfile(p) or os.stat(p).st_nlink != 1):
-            fail_legacy()
+            fail_legacy(p, "不是一般檔案，或同一份內容還有別的檔名（硬連結）")
     if os.path.exists(KEY) and (os.stat(KEY).st_mode & 0o077):
-        fail_legacy()
+        fail_legacy(KEY, "（tp 的私鑰）權限太寬，別的帳號可能讀過",
+                    "請管理員判斷金鑰有沒有外洩。不確定就當作外洩：請跳板機的管理員撤銷舊的登記，"
+                    f"再用 {REMOVE_CMD} 移除後重新安裝，會產生新的金鑰和同事碼；確定沒有外洩，才用 chmod 600 改回，"
+                    "再執行一次安裝")
     if os.path.exists(CONF):
         # A managed file has a single purpose. Never silently overwrite arbitrary files.
         text = checked_text(CONF)
         if re.findall(r"(?mi)^\s*Host\s+([^\r\n]+)", text) != ["tp-hop1", "tp-gpu"]:
-            fail_legacy()
+            fail_legacy(CONF, "的 Host 不是安裝程式寫的那兩個（tp-hop1、tp-gpu）",
+                        "安裝程式會覆寫這個檔案：自己加的 Host 請移到 ~/.ssh/config，不知道從哪裡來的請管理員核對。"
+                        "再執行一次安裝")
     if os.path.exists(os.path.join(BIN_DIR, "tp")):
         installed = checked_text(os.path.join(BIN_DIR, "tp"))
         if TP_MARK not in installed:
-            fail_legacy()
+            fail_legacy(os.path.join(BIN_DIR, "tp"), "不是這個安裝程式裝的 tp",
+                        "先確認它是什麼程式：還要用的話改名或移到別的資料夾（安裝會用這個名稱），再執行一次安裝")
 
 
 def validate_access(site, acc):

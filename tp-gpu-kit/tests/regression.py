@@ -294,6 +294,70 @@ class Audit(unittest.TestCase):
                 u.check_old_ssh_files()
         Path(u.STATE).unlink()
 
+    def test_preflight_names_the_file_and_the_fix(self):
+        u = self.u
+        def stop():
+            with self.assertRaises(u.Fail) as e:
+                u.check_old_ssh_files()
+            text = str(e.exception)
+            self.assertNotIn("192.0.2.", text)        # names and line numbers only, never the content
+            self.assertNotIn("TEST_LABEL", text)
+            self.assertIn("未開通新權限", text)
+            self.assertIn("\n  處理方法：", text)
+            return text
+        Path(u.CONFIG+".bak-tp-gpu").write_text("TEST_LABEL\n")
+        Path(u.CONF+".bak").write_text("TEST_LABEL\n")
+        text = stop()
+        self.assertIn("~/.ssh/tp-gpu.conf.bak、~/.ssh/config.bak-tp-gpu 是以前安裝 tp 時留下的備份或暫存檔", text)
+        self.assertIn(u.FIX_LEFTOVER, text)
+        for p in (u.CONFIG+".bak-tp-gpu", u.CONF+".bak"):
+            self.assertEqual(Path(p).read_text(), "TEST_LABEL\n")
+            Path(p).unlink()
+        Path(u.CONFIG).write_text("Host lab\n  HostName 192.0.2.24\nHost tp-hop2\n  HostName 192.0.2.25\n")
+        text = stop()
+        self.assertIn("~/.ssh/config 第 3 行有舊版直接連 Switch 的設定", text)
+        self.assertIn(u.FIX_OLD, text)
+        Path(u.CONFIG).write_bytes(b"Host lab\n\xff\n")
+        self.assertIn("~/.ssh/config 讀不到，或不是 UTF-8 文字", stop())
+        Path(u.CONFIG).write_text("Host lab\n  Include $HOME/x\n")
+        self.assertIn("~/.ssh/config 第 2 行的 Include 用了", stop())
+        outside = self.w/"elsewhere.conf"
+        outside.write_text("Host tp-hop2\n")
+        Path(u.CONFIG).write_text(f"Include {outside}\n")
+        text = stop()
+        self.assertIn(f"{outside} 第 1 行有舊版直接連 Switch 的設定", text)
+        self.assertIn(u.FIX_OUTSIDE, text)
+        Path(u.CONFIG).write_text("Host lab\n")
+        Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
+        Path(u.CLAUDE_MD).write_text("# notes\nTPGPU1-GRANT-TEST_LABEL\n")
+        self.assertIn("~/.claude/CLAUDE.md 第 2 行有 Switch 碼或開通碼", stop())
+        Path(u.CLAUDE_MD).unlink()
+        (self.w/"real.conf").write_text("Host tp-hop1\nHost tp-gpu\n")
+        os.symlink(self.w/"real.conf", u.CONF)
+        text = stop()
+        self.assertIn("~/.ssh/tp-gpu.conf 是符號連結", text)
+        self.assertIn("cp ~/.ssh/tp-gpu.conf ~/.ssh/tp-gpu.conf.real && mv ~/.ssh/tp-gpu.conf.real ~/.ssh/tp-gpu.conf", text)
+        os.unlink(u.CONF)
+        u.save_state({"grant":{"server":"192.0.2.26"}})
+        self.assertIn("~/.ssh/tp-gpu.json（tp 的進度紀錄）的內容不是這一版能驗證的格式", stop())
+        Path(u.STATE).unlink()
+        Path(u.KNOWN).write_text("tp-hop1 "+key()+"\nlab "+key()+"\n")
+        self.assertIn("~/.ssh/tp-gpu.known_hosts（tp 的主機金鑰檔）第 2 行不是 tp-hop1、tp-gpu 的金鑰", stop())
+        Path(u.KNOWN).unlink()
+        Path(u.KEY).write_text("TEST_LABEL\n")
+        os.chmod(u.KEY, 0o644)
+        self.assertIn("~/.ssh/tp_gpu_ed25519（tp 的私鑰）權限太寬", stop())
+        Path(u.KEY).unlink()
+        Path(u.CONF).write_text("Host tp-hop1\nHost lab\n")
+        self.assertIn("~/.ssh/tp-gpu.conf 的 Host 不是安裝程式寫的那兩個", stop())
+        Path(u.CONF).unlink()
+        tp = Path(u.BIN_DIR)/"tp"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text("#!/bin/sh\necho TEST_LABEL\n")
+        self.assertIn("~/.local/bin/tp 不是這個安裝程式裝的 tp", stop())
+        tp.unlink()
+        u.check_old_ssh_files()
+
     def test_first_install_waiting_for_access(self):
         u = self.u
         with patch.object(u,"check_tools"),patch.object(u,"load_site",return_value=self.c.site_data(self.st)), \
