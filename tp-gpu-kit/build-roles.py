@@ -108,6 +108,8 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 預設模式改為 gpu，取消 auto：沒有設定的專案，專案程式（含編譯、測試，只需要 CPU 的也一樣）一律經 tp 在 GPU 容器執行，原本設成 auto 的專案也當作 gpu。只在這台處理的專案改用 `tp mode local`。gpu 模式的 Claude 在這台除了讀寫檔案和 Git，也可以整理檔案（cd、mkdir、rmdir、touch、rm、mv、cp、ln、chmod）和用 git init、git clone 建立專案，但碰到 ~/.config/tp、tp 程式本身或包含它們的資料夾（例如家目錄）的仍會被擋下。在家目錄開啟 Claude Code 時，SessionStart 會提示先進入專案資料夾。
 
+個人安裝程式的安裝前檢查沒有通過時（例如以前安裝留下的 `~/.ssh/config.bak-tp-gpu`），會說出是哪個檔案、為什麼和處理方法。檢查本身不變，已經裝好的同事不用重新安裝。
+
 從 R2.2.2 以前升級的，另見 R2.2.3 的變動：上傳和 `tp pull` 取消大小上限，新增 `tp import-script` 和 `tp data --verify`（說明見下方「要用資料集時」）。
 
 ## 選擇專案的執行位置

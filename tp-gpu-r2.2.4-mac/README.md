@@ -156,7 +156,7 @@ b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
-e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
+f25fd79466cc518d2af7aaaefac3e80ca53755175d7fb1e65002c85718f98a3d  tp-claude.zip
 ```
 
 **Claude 服务器管理员和用户只拿上表列给他们的东西。** 不给其他角色包、总包、这份手册、`INSTALL-REVIEW.md`、`README-IT.md`、`REVIEW.md`，也不转给他们 Switch 码、开通码或 GPU 端地址。
@@ -466,7 +466,7 @@ grep -Fx '4.0' outputs/verify.txt
 
 ## 9. 从 R2.1.2～R2.2.3 升级到 R2.2.4
 
-**换 Claude 服务器和跳板机的包。** Switch 和 GPU 角色包和 R2.2.2 逐字节相同；构建机的包只多了补齐 Docker 和构建前检查，已经能用的构建机不用换。这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，Claude 服务器的包没有变，只做第 5 步。
+**换 Claude 服务器和跳板机的包。** Switch 和 GPU 角色包和 R2.2.2 逐字节相同；构建机的包只多了补齐 Docker 和构建前检查，已经能用的构建机不用换。这些机器不用重新分发、不用重建镜像、不用重启。比 R2.1.2 更早的版本不适用这一节，先核对原有的协议、权限和部署进度。12-16 以前已经按 R2.2.4 部署好的，做第 5 步。Claude 服务器的包 12-17 只改了个人安装程序的安装前检查：不通过时会说出是哪个文件、为什么和怎么处理，检查本身不变。已经装好的用户不用重新安装；想让之后安装的人看到新的说明，照第 2、3 步换上新包。
 
 1. **你：先通知所有用户。** 可以直接转发这段：
 

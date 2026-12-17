@@ -23,6 +23,7 @@ R2.2.4 更新 Claude 服务器角色、跳板角色、镜像构建机角色和 M
    - 在 Ubuntu 22.04、24.04 改用 `sudo python3 -I gpu-side.py build` 执行一次：脚本列出缺的项目，问过才做，只做缺的那几项——从 download.docker.com 安装 `docker-ce`、`docker-ce-cli`、`containerd.io`、`docker-buildx-plugin`，`systemctl enable --now docker`，把执行 sudo 的账号加进 docker 群组。做完不构建，请他重新登录后不用 sudo 执行。其他系统、不是 x86_64 时说明后停下。
    - 完整构建前先确认目前目录所在的磁盘至少 12 GiB 可用，并连得到 Docker Hub、PyPI 和 download.pytorch.org；连不到时问过才继续，预设不继续。
    - 这些代码只在构建机包里，Switch 和 GPU 包没有变。
+7. **个人安装程序说清楚是哪个文件**：安装前检查的条件不变，有疑问就不开通。不通过时说出是哪个文件（旧路线、Include 和主机金钥档另说第几行）、原因和处理方法；只印路径和行号，不印文件内容。以前安装留下的备份（例如 `~/.ssh/config.bak-tp-gpu`）确认不用保留后移走或删掉即可。已经装好的同事不用重新安装。
 
 ## R2.2.3 的变动（从 R2.2.2 或更早版本升级时适用）
 
@@ -45,10 +46,10 @@ R2.2.4 更新 Claude 服务器角色、跳板角色、镜像构建机角色和 M
 在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.4.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.4-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
 
 ```text
-888b96ca2c3d2f2d5560d5eac939da66d16f983290f152bbce513981411efdf9  distribute.py
-d16e64de20c5cc14f5d7e2e6c1f7f187abf71730d3c22431ce76c478ad4f8042  tp-gpu-kit-r2.2.4.zip
+c3c2bffde1a9324a6eff88cea3058e18b95bbf999ea66d7433e06dbc2611d8de  distribute.py
+f0aa55f5731592411fed1a97ec9a451e0c11c16ff6ec06fd391a33f5efc58fa0  tp-gpu-kit-r2.2.4.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
-e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab  tp-claude.zip
+f25fd79466cc518d2af7aaaefac3e80ca53755175d7fb1e65002c85718f98a3d  tp-claude.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
