@@ -156,7 +156,7 @@ b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
-603c195a6d009dcb41d70e96e527f5b4d9590e25e5dee08c01a5442caf144754  tp-claude.zip
+822398432c6ada41e9f9413917bb1861f66efcadf5dc13b14c8b15120c5c24c4  tp-claude.zip
 ```
 
 **Claude 服务器管理员和用户只拿上表列给他们的东西。** 不给其他角色包、总包、这份手册、`INSTALL-REVIEW.md`、`README-IT.md`、`REVIEW.md`，也不转给他们 Switch 码、开通码或 GPU 端地址。
@@ -477,7 +477,9 @@ grep -Fx '4.0' outputs/verify.txt
    换上 12-18 的 Claude 包时再加一句：项目缺软件时，把 PyPI 套件写在项目根目录的 `requirements.txt`、Ubuntu 套件写在 `apt.txt`，执行 `tp env` 自己装进容器，不用再请管理员加装；装好后它会先检查，没通过时照它的说明改清单再执行；要 root、系统服务或驱动的软件仍找管理员。
 
    换上 12-18 后发的 Claude 包时再加一句：重新执行个人安装以后，Claude 在 `gpu` 模式下可以用 `|` 把查阅命令接起来（例如 `cat 文件 | grep x | head`），`sha256sum`、`diff`、`find` 等也不再被拦下；`tp run` 仍不能接 `|`，要过滤容器里的输出时写在单引号里，例如 `tp run 'python a.py 2>&1 | tail -20'`。
-2. **你：把 Claude 角色包放到 Claude 服务器。** Claude 服务器上如果已经有之前发过的 `~/tp-r2.2.4`（例如 12-14、12-17 或 12-18 先发的包），请 Claude 服务器管理员先改名移开（例如 `mv ~/tp-r2.2.4 ~/tp-r2.2.4-old`；已经有 `~/tp-r2.2.4-old` 时换个名字，例如 `~/tp-r2.2.4-old2`，否则会被移进那个目录里），否则 distribute.py 会停下、不覆盖。`claude-admin` 换成 Claude 服务器的 SSH 别名：
+
+   换上 12-18 第三版 Claude 包时再加一句：在 Claude 服务器停掉 `tp env`（中断、请 Claude 停掉后台任务、断线）时，容器里的安装和检查也会停下，原有的环境不动，再执行一次 `tp env` 就好；`tp env --check` 不再下载套件。
+2. **你：把 Claude 角色包放到 Claude 服务器。** Claude 服务器上如果已经有之前发过的 `~/tp-r2.2.4`（例如 12-14、12-17 或 12-18 先发、后发的包），请 Claude 服务器管理员先改名移开（例如 `mv ~/tp-r2.2.4 ~/tp-r2.2.4-old`；已经有 `~/tp-r2.2.4-old` 时换个名字，例如 `~/tp-r2.2.4-old2`，否则会被移进那个目录里），否则 distribute.py 会停下、不覆盖。`claude-admin` 换成 Claude 服务器的 SSH 别名：
 
    ```bash
    cd ~/Downloads/tp-gpu-r2.2.4-mac

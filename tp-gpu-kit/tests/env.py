@@ -17,15 +17,22 @@ and the clean-up of old environments and cached files. The checks of a new envir
 can fail (a library ldd cannot find, an import that fails, pip check, a gcc without the C library
 headers, a package shadowed by PYTHONPATH, a wheel pip cannot install, the project's tp-env-check.sh,
 SIGTERM in the middle) removes the new environment and keeps the one in use, which tp run still uses
-once the spec files are back; a library in a directory of its own is found. The CUDA check against
-the GPU driver (from TP_ENV_DRIVER_CUDA, and from a fake libcuda.so.1 through ctypes). Two tests
-resolve requirements.txt with the real pip (already met by the container): one of them runs the
-project's tp-env-check.sh when it changes, also on an environment that is already built. Another
-runs the real pip check on stubs of the container's packages: the conflicts a new package would
-bring are found, the container's own are not counted.
+once the spec files are back; a library in a directory of its own is found. tp env stopped here
+(tp-env.py killed, the container side only loses its output, as over ssh): the container side stops
+too, also while the project's check prints nothing, on a new environment and on one already built;
+stopped just after a new environment passed, nothing is deleted and the next tp env uses it. The
+CUDA check against the GPU driver (from TP_ENV_DRIVER_CUDA, and from a fake libcuda.so.1 through
+ctypes). Three tests resolve requirements.txt with the real pip (already met by the container): one
+of them runs the project's tp-env-check.sh when it changes, also on an environment that is already
+built. They need the pip tp env resolves with (RESOLVER): TP_ENV_RESOLVER_WHEEL, this account's tp
+env cache, or else one download from PyPI per run (1.7 MB, SHA-256 checked); without it they are
+skipped. Its download, check and replacement are tested from a file: URL. Another test runs the
+real pip check on stubs of the container's packages: the conflicts a new package would bring are
+found, the container's own are not counted.
 
 Network (TP_ENV_NETWORK=1): a real project's packages (numpy, matplotlib, gcc, a CJK font,
-the ARM cross compiler with newlib, qemu) resolved against this server's dpkg status without them,
+the ARM cross compiler with newlib, qemu) resolved against this server's dpkg status without them
+(--check downloads the pip that resolves and no package file, and leaves nothing in pip's cache),
 downloaded from PyPI and the Ubuntu mirror, built and used: C compiled, linked and run with the
 toolchain from root/, ARM code compiled and linked against newlib, a semihosting program run in
 qemu, the font found by matplotlib. And numpy 2.3.5 asked for while a package of the container's
@@ -34,6 +41,7 @@ wants numpy<2: tp env stops after resolving, before anything is downloaded.
 TP_ENV_TEST_DIR: where the temporary directories go (the network test needs about 4 GB).
 """
 import base64
+import contextlib
 import fcntl
 import gzip
 import hashlib
@@ -53,6 +61,8 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
+import urllib.request
 import zipfile
 
 KIT = Path(__file__).resolve().parents[1]
@@ -259,6 +269,45 @@ def wait_for(path, seconds=30):
     raise AssertionError(f"{path} did not appear")
 
 
+def parent(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[1])
+
+
+def running(pid):
+    """Still running: neither gone nor a zombie waiting for its parent."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def ended(pid, seconds=10):
+    end = time.monotonic() + seconds
+    while running(pid) and time.monotonic() < end:
+        time.sleep(0.1)
+    return not running(pid)
+
+
+def resolver_wheel(tmp):
+    """The pip that tp env resolves requirements.txt with (tp-env.py's RESOLVER), for the offline tests that resolve:
+    TP_ENV_RESOLVER_WHEEL, this account's tp env cache, or one download from PyPI per run. Checked against RESOLVER's
+    SHA-256; None when there is none to use."""
+    want = te.RESOLVER
+    for p in (os.environ.get("TP_ENV_RESOLVER_WHEEL"), te.CACHE / "tools" / want["file"]):
+        if p and Path(p).is_file() and sha256(p) == want["sha256"]:
+            return Path(p)
+    p = Path(tmp) / want["file"]
+    try:
+        with urllib.request.urlopen(want["url"], timeout=60) as r, open(p, "wb") as f:
+            shutil.copyfileobj(r, f)
+    except OSError as e:
+        print(f"\ntp env tests: pip {want['version']} not downloaded ({e})", file=sys.stderr)
+        return None
+    return p if sha256(p) == want["sha256"] else None
+
+
 def under(path, top):
     p = os.path.normpath(path)
     return p == str(top) or p.startswith(str(top) + "/")
@@ -359,6 +408,7 @@ class Env(unittest.TestCase):
         cls.outside.mkdir()
         pk = shared / "packages"
         pk.mkdir()
+        cls.resolver = resolver_wheel(pk)
         cls.wheel = pk / "tpdemo-1.0-py3-none-any.whl"
         make_wheel(cls.wheel, "tpdemo", "1.0", {"tpdemo/__init__.py": "VALUE = 42\n"},
                    scripts={"tpdemo-show": "#!python\nimport tpdemo\nprint('OWN-SHOW', tpdemo.VALUE)\n"})
@@ -444,10 +494,36 @@ class Env(unittest.TestCase):
         self.assertEqual(r.returncode, code, f"tp {' '.join(args)}:\n{out}")
         return out
 
-    def tp_started(self, *args):
+    def tp_started(self, *args, tp=TP):
         self.trace.unlink(missing_ok=True)
-        return sp.Popen(["/bin/sh", str(TP), *args], cwd=self.project, env=self.env, stdin=sp.DEVNULL,
+        return sp.Popen(["/bin/sh", str(tp), *args], cwd=self.project, env=self.env, stdin=sp.DEVNULL,
                         stdout=sp.PIPE, stderr=sp.STDOUT, encoding="utf-8", errors="replace")
+
+    def stop_here(self, p, build):
+        """Kill tp-env.py here while the container side (build: its pid) runs, as a stopped task or a dropped
+        connection ends it. Only tp-env.py: the container side gets no signal from here, as over a real ssh, where
+        sshd closes its output (here: the pipe tp-env.py reads). Returns what tp printed, the container side too."""
+        local = parent(parent(build))                   # build <- the fake ssh <- tp-env.py
+        self.assertIn(b"tp-env.py", Path(f"/proc/{local}/cmdline").read_bytes())
+        os.kill(local, signal.SIGKILL)
+        try:
+            out = p.communicate(timeout=120)[0]
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        self.assertNotEqual(p.returncode, 0, out)
+        if SHOW:
+            print(f"\n--- stopped here\n{out}", file=sys.stderr)
+        return out
+
+    def with_resolver(self):
+        """For tests where tp env resolves requirements.txt: the pip it resolves with, where tp env keeps it."""
+        if not self.resolver:
+            self.skipTest(f"no pip {te.RESOLVER['version']} to resolve with (TP_ENV_RESOLVER_WHEEL, or PyPI)")
+        d = self.lcache / "tools"
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.resolver, d / te.RESOLVER["file"])
 
     def remote(self):
         """The commands the last tp sent through ssh."""
@@ -606,6 +682,7 @@ class Offline(Env):
 
     def test_requirements_the_container_already_meets(self):
         # The real pip resolves requirements.txt against the container's packages; nothing to download.
+        self.with_resolver()
         self.specs(req="tpdemo==0.9\n", apt=None)
         out = self.tp("env")
         self.assertIn("Python 套件（requirements.txt）：容器原有的已經符合，不用另外裝", out)
@@ -925,17 +1002,7 @@ class Checks(Env):
             self.assertIn(text, out)
         self.assertEqual(self.envs_now(), [good])
         self.assertFalse((self.envs / new).exists())
-        sleeper = Path(f"/proc/{int(sleepfile.read_text())}/stat")
-        end = time.monotonic() + 10
-        while sleeper.exists() and time.monotonic() < end:
-            try:
-                if sleeper.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                    break
-            except OSError:
-                break
-            time.sleep(0.1)
-        self.assertFalse(sleeper.exists() and sleeper.read_text().rsplit(")", 1)[1].split()[0] != "Z",
-                         "the check's sleep is still running")
+        self.assertTrue(ended(int(sleepfile.read_text())), "the check's sleep is still running")
         (self.project / "tp-env-check.sh").unlink()
 
         # The lists as they were: tp run uses the environment that was kept.
@@ -949,6 +1016,7 @@ class Checks(Env):
         # The lists change here and tp env resolves them (the container's tpdemo 0.9 meets them, so nothing to
         # download); the new environment fails its check. The one of the lock is still there: tp env says how to go
         # back to it, and tp run uses it again once the lists are changed back.
+        self.with_resolver()
         (self.project / "apt.txt").unlink()
         self.specs(req="tpdemo==0.9\n", apt=None)
         (self.project / "tp-env-check.sh").write_text("echo CHECK-BACK\nexit 5\n")
@@ -963,6 +1031,50 @@ class Checks(Env):
         for n, data in saved.items():
             (self.project / n).write_bytes(data)
         self.expect_env(self.tp("run", "python check_env.py"), self.envs / good)
+
+    def test_stopping_here_stops_the_container(self):
+        # tp env stopped here (Ctrl-C, a stopped task, a dropped connection): the container side stops as well, also
+        # while the project's check prints nothing, and leaves the environment tp run uses as it was.
+        self.specs()
+        good = te.env_id(self.lock())
+        self.seed()
+        self.tp("env")
+        pidfile, sleepfile = self.home / "build.pid", self.home / "sleep.pid"
+        (self.project / "tp-env-check.sh").write_text(f"sleep 300 &\necho $! > {sleepfile}\necho $PPID > {pidfile}\nwait\n")
+        self.specs(apt="tp-demo-tool\n")
+        new = te.env_id(self.lock(debs=self.debs[:1]))
+        self.seed(debs=self.debs[:1])
+        lock = (self.project / "tp-env.lock").read_bytes()
+        p = self.tp_started("env")
+        out = self.stop_here(p, int(wait_for(pidfile, 120)))
+        self.assertIn("tp env 在容器裡被停止了（signal 1），新環境已刪除，容器裡原有的環境沒動。", out)
+        self.assertTrue(ended(int(sleepfile.read_text())), "the check's sleep is still running")
+        self.assertEqual(self.envs_now(), [good])
+        self.assertEqual((self.project / "tp-env.lock").read_bytes(), lock)
+
+        # Stopped here just after the new environment passed every check (a tp-env.py that waits there): tp env here
+        # did not record it in tp-env.lock, so the container side deletes nothing; the next tp env uses it as it is.
+        (self.project / "tp-env-check.sh").unlink()
+        self.lock(debs=self.debs[:1])
+        late = self.home / "late"
+        late.mkdir()
+        for n in ("tp", "tp-mode.py"):
+            shutil.copy(TP.parent / n, late / n)
+        mark = self.home / "passed.pid"
+        anchor = "        FINISHING = True        # a stop from here on keeps the new environment (see finish)\n"
+        text = HELPER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(anchor), 1)
+        (late / "tp-env.py").write_text(text.replace(anchor, anchor + f"        open({str(mark)!r}, 'w').write(str(os.getpid()))\n"
+                                                                    "        GONE.wait(120)\n"), encoding="utf-8")
+        p = self.tp_started("env", tp=late / "tp")
+        out = self.stop_here(p, int(wait_for(mark, 120)))
+        self.assertIn("tp env 已經停了：這個環境留在容器裡（再執行 tp env 會直接使用），其他環境都沒動。", out)
+        self.assertEqual(self.envs_now(), sorted([good, new]))
+        self.assertTrue((self.envs / new / "ready").exists())
+        out = self.tp("env")
+        self.assertIn("容器裡已經裝好這個環境", out)
+        self.assertEqual(self.python_runs(), 1)
+        self.assertIn(f"USING {self.envs / new}", self.tp("run", 'echo USING "$TP_ENV"'))
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc to make the programs")
     def test_a_library_in_a_directory_of_its_own(self):
@@ -979,6 +1091,7 @@ class Checks(Env):
 
     def test_project_check(self):
         # requirements.txt the container already meets: the real pip resolves it here, nothing to download.
+        self.with_resolver()
         self.specs(req="tpdemo==0.9\n", apt=None)
         (self.project / "tp-env-check.sh").write_text(CHECK_V1)
         out = self.tp("env")
@@ -1016,6 +1129,21 @@ class Checks(Env):
         self.assertEqual((env / "activate.sh").read_bytes(), activate)
         self.assertTrue((env / "ready").exists())
         self.assertIn("在上次 tp env 之後改過", self.tp("run", "true", code=3))
+
+        # tp env stopped here while the check runs and prints nothing: the check stops in the container too, and the
+        # environment, its record and the lock stay as they were.
+        pidfile = self.home / "check.pid"
+        (self.project / "tp-env-check.sh").write_text(f"echo $$ > {pidfile}\nexec sleep 300\n")
+        p = self.tp_started("env")
+        check = int(wait_for(pidfile, 120))
+        out = self.stop_here(p, parent(check))
+        self.assertIn("tp env 在容器裡被停止了（signal 1），這個環境和它的檢查記錄都沒改。", out)
+        self.assertTrue(ended(check), "the check is still running")
+        self.assertEqual((self.project / "tp-env.lock").read_bytes(), lock_before)
+        self.assertEqual((env / "activate.sh").read_bytes(), activate)
+        self.assertEqual(self.envs_now(), [env.name])
+        self.assertFalse((env / ".check").exists())
+        (self.project / "tp-env-check.sh").write_text("echo CHECK-V3\nexit 7\n")
 
         # The container's base changes and the check still fails: the old record of the base stays, so the
         # environment is not used until tp env passes.
@@ -1109,7 +1237,7 @@ class Checks(Env):
                          "請使用者轉告管理員更新 GPU 驅動"):
                 self.assertIn(text, out)
             self.assertEqual((self.count("rsync"), self.python_runs()), (0, 1))
-            self.assertFalse(self.lcache.exists() and any(self.lcache.rglob("*.whl")))
+            self.assertEqual(list((self.lcache / "pip").glob("*.whl")), [])     # no package downloaded
         self.env["TP_ENV_DRIVER_CUDA"] = "13.0"
         out = self.tp("env", "--check")
         self.assertNotIn("CUDA", out)
@@ -1180,6 +1308,48 @@ class Checks(Env):
         self.assertIn("weird", unknown)
         if shutil.which("apt-cache"):
             self.assertIn(("libGL.so.1", "libgl1"), found)
+
+    def test_the_pip_that_resolves(self):
+        # requirements.txt is resolved with pip of a fixed version (RESOLVER): downloaded into the cache here the first
+        # time, checked before every use, downloaded again when it was changed. A made-up wheel from a file: URL here.
+        tmp = Path(tempfile.mkdtemp(dir=WORK, prefix="tp-env-resolver."))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / "src" / "pip-0-py3-none-any.whl"
+        src.parent.mkdir()
+        src.write_bytes(b"PK\x03\x04 made-up pip\n")
+        cache = tmp / "cache"
+        fake = dict(te.RESOLVER, file=src.name, size=src.stat().st_size, sha256=sha256(src), url=src.as_uri())
+        with mock.patch.object(te, "CACHE", cache), mock.patch.object(te, "RESOLVER", fake), \
+                mock.patch.object(te.time, "sleep"):
+            def resolver():
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    return te.resolver(), err.getvalue()
+            got, said = resolver()
+            self.assertEqual(got, cache / "tools" / src.name)
+            self.assertEqual(got.read_bytes(), src.read_bytes())
+            self.assertIn(f"pip {fake['version']}（{te.human(src.stat().st_size)}，只在第一次）到 {cache / 'tools'}", said)
+            old = time.time() - 3 * 86400
+            os.utime(got, (old, old))
+            self.assertEqual(resolver(), (got, ""))                 # checked, used as it is
+            self.assertGreater(got.stat().st_mtime, old + 86400)    # and kept by the clean-up
+            got.write_bytes(b"cut short")
+            self.assertIn("只在第一次", resolver()[1])                # changed: downloaded again
+            self.assertEqual(got.read_bytes(), src.read_bytes())
+            got.unlink()
+            src.write_bytes(b"PK\x03\x04 not the one\n")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(te.Stop) as stop:
+                te.resolver()
+            self.assertIn(f"下載 {src.name} 失敗（校驗值不符）", str(stop.exception))
+            self.assertEqual(list((cache / "tools").iterdir()), [])
+        # Package files pip downloaded while resolving (only when the index has no metadata files of their own)
+        d = tmp / "pip-cache"
+        (d / "http-v2/a/b").mkdir(parents=True)
+        (d / "http-v2/a/b/1.body").write_bytes(b"PK\x03\x04" + b"0" * 96)
+        (d / "http-v2/a/b/2.body").write_bytes(b"Metadata-Version: 2.1\nName: x\n")
+        (d / "http-v2/a/b/3").write_bytes(b"\x00\x01")
+        self.assertEqual(te.whole_files(d), 100)
+        self.assertEqual(te.whole_files(tmp / "nowhere"), 0)
 
 
 HELLO_C = r"""#include <math.h>
@@ -1281,6 +1451,13 @@ class Network(Env):
         print("\n--- tp env --check\n" + out, file=sys.stderr)
         self.assertEqual(self.count("rsync"), 0)
         self.assertFalse(self.lcache.exists() and any(self.lcache.rglob("*.deb")))
+        # The pip that resolves, downloaded the first time and checked. It read only the metadata files PyPI publishes
+        # next to each wheel: no package file was downloaded, and this account's pip cache got nothing.
+        self.assertIn(f"下載解析 requirements.txt 用的 pip {te.RESOLVER['version']}", out)
+        self.assertEqual(te.sha256_file(self.lcache / "tools" / te.RESOLVER["file"]), te.RESOLVER["sha256"])
+        self.assertEqual(list((self.lcache / "pip").glob("*.whl")), [])
+        self.assertNotIn("解析時 pip 下載了", out)
+        self.assertEqual(te.whole_files(self.home / ".cache/pip"), 0)
         started = time.monotonic()
         out = self.tp("env", "--yes", timeout=3600)
         print(f"--- tp env --yes ({round(time.monotonic() - started)} s)\n" + out, file=sys.stderr)
@@ -1370,7 +1547,7 @@ class Network(Env):
         self.assertIn("tpholdsnumpy 1.0 has requirement numpy<2, but you have numpy 2.3.5", out)
         self.assertFalse((self.project / "tp-env.lock").exists())
         self.assertEqual(self.count("rsync"), 0)
-        self.assertFalse(self.lcache.exists() and any(self.lcache.rglob("*.whl")))
+        self.assertEqual(list((self.lcache / "pip").glob("*.whl")), [])     # no package downloaded
 
 
 if __name__ == "__main__":

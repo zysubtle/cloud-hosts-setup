@@ -27,7 +27,8 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 這台要準備：
 
 - 和容器同一版的 Ubuntu（24.04，amd64）和 Python（3.12）。不同時 `tp env` 會停下來說明，不下載。
-- `python3-pip`（pip 22.3 以上；Ubuntu 24.04 的是 24.0）：`sudo apt install python3-pip`。`tp env` 只用它解析 `requirements.txt`，不在這台安裝任何套件，也不讀這台 pip 的鏡像設定。沒有時，用了 `requirements.txt` 的 `tp env` 會停下，請同事轉告你。
+- `python3-pip`（pip 22.3 以上；Ubuntu 24.04 的是 24.0）：`sudo apt install python3-pip`。`tp env` 只用它檢查解析結果和容器原有的套件有沒有衝突（`pip check`），不在這台安裝任何套件，也不讀這台 pip 的鏡像設定。沒有時，用了 `requirements.txt` 的 `tp env` 會停下，請同事轉告你。
+- 解析 `requirements.txt` 用固定版本的 pip 26.2.2，不用另外準備：第一次用時從 PyPI 下載 1.7 MB 的 wheel 到同事自己的 `~/.cache/tp/env/tools`，核對 `tp-env.py` 裡寫的 SHA-256，直接從 wheel 執行，不裝進這台的 Python（要 Python 3.10 以上）。它只讀套件庫在 wheel 旁邊另外提供的套件資訊，不下載整個 wheel，所以 `tp env --check` 不會把套件下載到 `~/.cache/pip`（Ubuntu 24.04 的 pip 24.0 會）。
 - apt 的套件清單要新：系統的 apt-daily 會定期更新，剛裝好的伺服器先執行一次 `sudo apt update`。`tp env` 用這台的 apt 設定解析 `apt.txt`（只模擬，不安裝），只接受來自 Ubuntu 套件庫的套件；鏡像站已經沒有的舊版本改從 Launchpad 下載。
 - 能用 HTTPS 連到 PyPI（`pypi.org`、`files.pythonhosted.org`）、Launchpad（`launchpad.net`、`launchpadlibrarian.net`），以及這台 apt 設定的套件庫。同事在 `requirements.txt` 用 `--index-url` 指定的 https 套件庫（只能一個，例如 PyTorch 的 `https://download.pytorch.org/whl/cu126`）也要連得到。下載時的 User-Agent 是 `tp-env`，不帶帳號資料。
 - 磁碟：每位同事下載的檔案放在自己的 `~/.cache/tp/env`，60 天沒用到的自動刪除；下載後這台的磁碟會剩不到 1 GB 時，`tp env` 會拒絕。
@@ -35,7 +36,7 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 測試（12-18 在實際的容器照下面的步驟跑過）：在已同步、沒有敏感資料的測試專案（`gpu` 模式）請 Claude 依序執行。要確認 `tp-env.lock` 有沒有變，前後各執行一次 `sha256sum tp-env.lock` 比對。
 
 1. 寫三個檔：`requirements.txt` 固定一個和映像不同的 numpy 版本（例如 `numpy==2.3.4`）；`apt.txt` 寫一個映像沒有的 Ubuntu 套件（例如 `qemu-system-arm`）；`tp-env-check.sh` 寫兩行，第一行 `python -c "import numpy, torch; assert numpy.__version__ == '2.3.4', numpy.__version__; assert torch.cuda.is_available()"`（實際用一次 GPU），第二行 `qemu-system-arm --version`。
-2. `tp env --check`：應列出要裝的套件、要下載和傳送多少，最後說「未下載、未傳送、未安裝」。
+2. `tp env --check`：應列出要裝的套件、要下載和傳送多少，最後說「未下載套件、未傳送、未安裝」。第一次會先說下載解析 requirements.txt 用的 pip 26.2.2（1.7 MB）；前後各執行一次 `du -sb ~/.cache/pip`，大小應不變。
 3. `tp env`：應印出 qemu 的版本和「套件環境已就緒」，產生 `tp-env.lock`。`tp run "python -c 'import numpy; print(numpy.__version__)'"` 應印出 2.3.4；`tp sh "find .tp/env -perm /6000"` 應沒有輸出（環境裡沒有 setuid、setgid 的檔案）。
 4. 把 `requirements.txt` 改成 `numpy==2.3.2`，`tp-env-check.sh` 不改：`tp run "true"` 應停下（結束碼 3），說「先執行 tp env，未執行」。`tp env` 應印出 `AssertionError: 2.3.2`、不印 qemu 的版本（第一行失敗就停下），說「新環境沒通過檢查，已刪除（容器裡原有的環境沒動）」，並提示把清單改回上次 `tp env` 成功時的內容，結束碼 1；`tp-env.lock` 不變。
 5. 把 `requirements.txt` 改回 `numpy==2.3.4`：`tp env` 應說「tp-env-check.sh：上次已經通過」「容器裡已經裝好這個環境」，不重裝。

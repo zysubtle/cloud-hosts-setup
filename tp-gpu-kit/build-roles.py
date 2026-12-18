@@ -109,13 +109,15 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 預設模式改為 gpu，取消 auto：沒有設定的專案，專案程式（含編譯、測試，只需要 CPU 的也一樣）一律經 tp 在 GPU 容器執行，原本設成 auto 的專案也當作 gpu。只在這台處理的專案改用 `tp mode local`。gpu 模式的 Claude 在這台除了讀寫檔案和 Git，也可以整理檔案（cd、mkdir、rmdir、touch、rm、mv、cp、ln、chmod）和用 git init、git clone 建立專案，但碰到 ~/.config/tp、tp 程式本身或包含它們的資料夾（例如家目錄）的仍會被擋下。在家目錄開啟 Claude Code 時，SessionStart 會提示先進入專案資料夾。
 
-新增 `tp env`：專案要用的軟體不必再請管理員加進映像。寫在專案根目錄的 requirements.txt（PyPI 套件）和 apt.txt（Ubuntu 套件），由這台下載、核對 SHA-256 後傳到容器，裝成這個專案自己的套件環境；`tp run`、`tp bg`、`tp sh` 自動使用，確切版本記在 tp-env.lock。12-18 起裝好後先在容器裡檢查（動態函式庫、版本、import、pip check、tp env 裝進環境的 gcc 編譯執行，以及專案自己的 tp-env-check.sh，它任何一行或管線裡任何一個指令失敗都不通過），沒通過就刪掉新環境、原有的環境不變；torch 等套件要的 CUDA 比 GPU 驅動新時在下載前停下。這台要能連到 PyPI 和 Ubuntu 套件庫，並有 pip 22.3 以上（Ubuntu 24.04 的 python3-pip 即可）。說明見下方「專案要用的軟體」。GPU 伺服器、VM、映像、Switch 和跳板都不變；已經裝好的同事重新執行個人安裝程式就能使用。
+新增 `tp env`：專案要用的軟體不必再請管理員加進映像。寫在專案根目錄的 requirements.txt（PyPI 套件）和 apt.txt（Ubuntu 套件），由這台下載、核對 SHA-256 後傳到容器，裝成這個專案自己的套件環境；`tp run`、`tp bg`、`tp sh` 自動使用，確切版本記在 tp-env.lock。12-18 起裝好後先在容器裡檢查（動態函式庫、版本、import、pip check、tp env 裝進環境的 gcc 編譯執行，以及專案自己的 tp-env-check.sh，它任何一行或管線裡任何一個指令失敗都不通過），沒通過就刪掉新環境、原有的環境不變；torch 等套件要的 CUDA 主版本比 GPU 驅動支援的新時在下載前停下（只差次版本時只提示）。這台要能連到 PyPI 和 Ubuntu 套件庫，並有 pip 22.3 以上（Ubuntu 24.04 的 python3-pip 即可）。說明見下方「專案要用的軟體」。GPU 伺服器、VM、映像、Switch 和跳板都不變；已經裝好的同事重新執行個人安裝程式就能使用。
 
 gpu 模式的 Bash 檢查放寬：唯讀指令增加 sha256sum、cmp、diff、find、sort、uniq、jq、`sed -n '10,20p'` 等（會寫檔或執行程式的選項，如 sort -o、find -exec、sed -i，仍會被擋下），唯讀指令之間可以用 `|` 接起來，最前面也可以是 tp log、tp ps 或 git log、git diff 這類查閱用的 Git；tp 以外的指令可以加 2>&1、2>/dev/null。tp run、tp bg、tp sh 仍不接 `|`，後面的指令先結束時會連帶停掉容器裡的程式。CLAUDE.md 的規則一併更新，已經裝好的同事重新執行個人安裝程式就會換上。
 
 tp-env-check.sh 改用 `bash -e -o pipefail` 執行：任何一行或管線裡任何一個指令失敗就停下、不通過（12-18 的第一版只看最後一行：前面的 assert 失敗、最後一行成功也算通過）。重新執行個人安裝程式就會換上。換上後，第一版裝好的環境要再執行一次 `tp env`，照新的規則重新安裝和檢查（用容器裡已有的檔案，不重新下載、傳送）；在那之前 `tp run`、`tp bg` 會停下提示。
 
-CLAUDE.md 規則更正 `tp run` 的說明：原本寫 Claude 等到逾時，容器裡的程式也會被停掉；實際上 Bash 工具逾時時，Claude Code 可能不停掉 `tp run`，而是把它轉到背景繼續執行，容器裡的程式也繼續跑。規則改成要停就停掉 Claude Code 的那個背景任務。重新執行個人安裝程式就會換上；`tp` 本身不變。
+CLAUDE.md 規則更正 `tp run` 的說明：原本寫 Claude 等到逾時，容器裡的程式也會被停掉；實際上 Bash 工具逾時時，Claude Code 可能不停掉 `tp run`，而是把它轉到背景繼續執行，容器裡的程式也繼續跑。規則改成要停就停掉 Claude Code 的那個背景任務。重新執行個人安裝程式就會換上。
+
+在這台停掉 `tp env`（Ctrl-C、Claude 停掉背景任務、斷線）時，容器裡的安裝和檢查也會停下：新環境刪掉，原有的環境和 tp-env.lock 都不動，再執行一次 `tp env` 就好（以前要等下一次輸出才發現，沒有輸出的檢查會跑完、清掉舊環境，tp-env.lock 卻沒更新，`tp run` 因此停下）。解析 requirements.txt 改用固定版本的 pip 26.2.2：第一次用時從 PyPI 下載 1.7 MB、核對 SHA-256 後放在 ~/.cache/tp/env/tools，直接從 wheel 執行，不裝進這台的 Python；它只讀套件資訊、不下載整個套件，所以 `tp env --check` 不再把套件下載到 ~/.cache/pip。gpu 模式的唯讀指令加上 pgrep（pkill、pidwait 仍會被擋下）。`tp help` 裡 tp run 的說明不再寫「逾時」。重新執行個人安裝程式就會換上；已經裝好的套件環境照常使用，不用重裝。
 
 個人安裝程式的安裝前檢查沒有通過時（例如以前安裝留下的 `~/.ssh/config.bak-tp-gpu`），會說出是哪個檔案、為什麼和處理方法。檢查本身不變，已經裝好的同事不用重新安裝。
 
