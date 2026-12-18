@@ -109,7 +109,13 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 預設模式改為 gpu，取消 auto：沒有設定的專案，專案程式（含編譯、測試，只需要 CPU 的也一樣）一律經 tp 在 GPU 容器執行，原本設成 auto 的專案也當作 gpu。只在這台處理的專案改用 `tp mode local`。gpu 模式的 Claude 在這台除了讀寫檔案和 Git，也可以整理檔案（cd、mkdir、rmdir、touch、rm、mv、cp、ln、chmod）和用 git init、git clone 建立專案，但碰到 ~/.config/tp、tp 程式本身或包含它們的資料夾（例如家目錄）的仍會被擋下。在家目錄開啟 Claude Code 時，SessionStart 會提示先進入專案資料夾。
 
-新增 `tp env`：專案要用的軟體不必再請管理員加進映像。寫在專案根目錄的 requirements.txt（PyPI 套件）和 apt.txt（Ubuntu 套件），由這台下載、核對 SHA-256 後傳到容器，裝成這個專案自己的套件環境；`tp run`、`tp bg`、`tp sh` 自動使用，確切版本記在 tp-env.lock。12-18 起裝好後先在容器裡檢查（動態函式庫、版本、import、pip check、gcc 編譯執行，以及專案自己的 tp-env-check.sh），沒通過就刪掉新環境、原有的環境不變；torch 等套件要的 CUDA 比 GPU 驅動新時在下載前停下。這台要能連到 PyPI 和 Ubuntu 套件庫，並有 pip 22.3 以上（Ubuntu 24.04 的 python3-pip 即可）。說明見下方「專案要用的軟體」。GPU 伺服器、VM、映像、Switch 和跳板都不變；已經裝好的同事重新執行個人安裝程式就能使用。
+新增 `tp env`：專案要用的軟體不必再請管理員加進映像。寫在專案根目錄的 requirements.txt（PyPI 套件）和 apt.txt（Ubuntu 套件），由這台下載、核對 SHA-256 後傳到容器，裝成這個專案自己的套件環境；`tp run`、`tp bg`、`tp sh` 自動使用，確切版本記在 tp-env.lock。12-18 起裝好後先在容器裡檢查（動態函式庫、版本、import、pip check、tp env 裝進環境的 gcc 編譯執行，以及專案自己的 tp-env-check.sh，它任何一行或管線裡任何一個指令失敗都不通過），沒通過就刪掉新環境、原有的環境不變；torch 等套件要的 CUDA 比 GPU 驅動新時在下載前停下。這台要能連到 PyPI 和 Ubuntu 套件庫，並有 pip 22.3 以上（Ubuntu 24.04 的 python3-pip 即可）。說明見下方「專案要用的軟體」。GPU 伺服器、VM、映像、Switch 和跳板都不變；已經裝好的同事重新執行個人安裝程式就能使用。
+
+gpu 模式的 Bash 檢查放寬：唯讀指令增加 sha256sum、cmp、diff、find、sort、uniq、jq、`sed -n '10,20p'` 等（會寫檔或執行程式的選項，如 sort -o、find -exec、sed -i，仍會被擋下），唯讀指令之間可以用 `|` 接起來，最前面也可以是 tp log、tp ps 或 git log、git diff 這類查閱用的 Git；tp 以外的指令可以加 2>&1、2>/dev/null。tp run、tp bg、tp sh 仍不接 `|`，後面的指令先結束時會連帶停掉容器裡的程式。CLAUDE.md 的規則一併更新，已經裝好的同事重新執行個人安裝程式就會換上。
+
+tp-env-check.sh 改用 `bash -e -o pipefail` 執行：任何一行或管線裡任何一個指令失敗就停下、不通過（12-18 的第一版只看最後一行：前面的 assert 失敗、最後一行成功也算通過）。重新執行個人安裝程式就會換上。換上後，第一版裝好的環境要再執行一次 `tp env`，照新的規則重新安裝和檢查（用容器裡已有的檔案，不重新下載、傳送）；在那之前 `tp run`、`tp bg` 會停下提示。
+
+CLAUDE.md 規則更正 `tp run` 的說明：原本寫 Claude 等到逾時，容器裡的程式也會被停掉；實際上 Bash 工具逾時時，Claude Code 可能不停掉 `tp run`，而是把它轉到背景繼續執行，容器裡的程式也繼續跑。規則改成要停就停掉 Claude Code 的那個背景任務。重新執行個人安裝程式就會換上；`tp` 本身不變。
 
 個人安裝程式的安裝前檢查沒有通過時（例如以前安裝留下的 `~/.ssh/config.bak-tp-gpu`），會說出是哪個檔案、為什麼和處理方法。檢查本身不變，已經裝好的同事不用重新安裝。
 
@@ -125,7 +131,7 @@ local 拒絕 tp 遠端操作。gpu 的專案程式交給 tp 執行，Claude Code
 
 容器不能上網，在容器裡 `pip install`、`apt install` 都會失敗。專案需要的軟體寫在專案根目錄：requirements.txt 寫 PyPI 套件（例如 `numpy==2.3.5`，只用 PyPI 上編好的 wheel，要編譯原始碼的套件不支援），apt.txt 寫 Ubuntu 套件名稱（例如 `gcc`、`fonts-noto-cjk`）。然後在專案資料夾執行 `tp env`；加 `--check` 只列出要裝什麼、要傳多少。這次要下載或傳送超過 500 MB 時會先停下，確認後執行 `tp env --yes`。容器原有的套件（例如映像裡的 torch）照常可用，清單只補上缺的或要換版本的。
 
-裝好後 `tp env` 先在容器裡檢查新環境：apt.txt 解開的程式和函式庫缺不缺動態函式庫、Python 套件的版本和 import、整個環境的 `pip check`，裝了 gcc 時編譯並執行一個小程式。專案根目錄有 `tp-env-check.sh` 時，再用新環境在空的暫存資料夾執行它（例如 `python -c "import torch; assert torch.cuda.is_available()"`），結束碼不是 0 就不通過。全部通過才換成新環境；沒通過時刪掉新環境，原有的環境和 tp-env.lock 都不動，並印出原因和可以怎麼改（例如缺的函式庫由哪個 Ubuntu 套件提供）。torch 或 NVIDIA 的 CUDA 套件要的 CUDA 版本比容器的 GPU 驅動新時，`tp env` 在下載前就停下說明。requirements.txt 可以用一個 https 的 `--index-url`（例如 PyTorch 給特定 CUDA 版本的套件庫，之後所有套件都只從那裡找），不接受 `--extra-index-url`。
+裝好後 `tp env` 先在容器裡檢查新環境：apt.txt 解開的程式和函式庫缺不缺動態函式庫、Python 套件的版本和 import、整個環境的 `pip check`，gcc 是 tp env 裝進環境的（apt.txt 列了 gcc、映像裡沒有）才編譯並執行一個小程式。專案根目錄有 `tp-env-check.sh` 時，再用新環境在空的暫存資料夾以 `bash -e -o pipefail` 執行它（例如 `python -c "import torch; assert torch.cuda.is_available()"`），任何一行或管線裡任何一個指令失敗就停下、不通過。全部通過才換成新環境；沒通過時刪掉新環境，原有的環境和 tp-env.lock 都不動，並印出原因和可以怎麼改（例如缺的函式庫由哪個 Ubuntu 套件提供）。torch 或 NVIDIA 的 CUDA 套件要的 CUDA 版本比容器的 GPU 驅動新時，`tp env` 在下載前就停下說明。requirements.txt 可以用一個 https 的 `--index-url`（例如 PyTorch 給特定 CUDA 版本的套件庫，之後所有套件都只從那裡找），不接受 `--extra-index-url`。
 
 下載的檔案留在這台的 ~/.cache/tp/env 和容器的 /workspace/.tp-cache/env，下次只傳沒有的，60 天沒用到的自動刪除。Ubuntu 套件只解開檔案，不執行安裝腳本、沒有 root 權限，C 函式庫沿用容器的；要背景服務、裝置或安裝後設定的軟體（例如資料庫伺服器、驅動程式）請管理員加進映像。清單或 tp-env-check.sh 改過還沒執行 `tp env` 時，`tp run`、`tp bg` 會停下提示。管理員更新映像或加裝套件後也會提示重新執行 `tp env`：它照容器現有的套件重新比對，需要時在容器裡重裝，並重新檢查，已經傳過的檔案不再傳。
 

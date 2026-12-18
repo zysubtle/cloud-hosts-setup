@@ -499,6 +499,21 @@ class Audit(unittest.TestCase):
         # Missing packages are installed with tp env, not by asking the administrator first.
         for text in ("requirements.txt", "apt.txt", "tp env --check", "tp env --yes", "tp-env.lock"):
             self.assertIn(text, self.u.CLAUDE_BLOCK)
+        # What the checks cover: tp-env-check.sh fails on any line or pipeline command; only a gcc tp env installed
+        # is compiled with.
+        for text in ("`bash -e -o pipefail`", "任何一行或管線裡任何一個指令失敗都算沒通過", "gcc 是 `tp env` 裝進環境的才編譯",
+                     "`apt.txt` 列了 gcc 但映像已經有時不做這項"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        # gpu mode: read-only commands may be joined with |, which tp run, tp bg and tp sh may not use.
+        for text in ("`|` 接起來", "`tp log`、`tp ps`", "`2>&1`、`2>/dev/null`", "`tp run`、`tp bg`、`tp sh` 不接 `|`",
+                     "`sort -o`、`find -exec`、`sed -i`"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        # tp run: stopping tp here stops the program in the container, but a Bash tool timeout may only move tp to
+        # the background, which leaves the program running.
+        for text in ("在這裡中斷時，容器裡的程式也會被停掉", "Claude Code 可能把指令轉到背景繼續執行，這時容器裡的程式不會停",
+                     "要停就停掉 Claude Code 的那個背景任務"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        self.assertNotIn("（逾時、中斷）", self.u.CLAUDE_BLOCK)
         env = self.kits["claude"]/"claude-side/tp-env.py"
         self.assertEqual(env.read_bytes(), (ROOT/"claude-side/tp-env.py").read_bytes())
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):

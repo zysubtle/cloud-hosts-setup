@@ -37,9 +37,30 @@ RULES = {
            "連線失敗就停止並報告，禁止改在本機執行。",
 }
 REMOTE = frozenset("up down info data import-script sync run bg log wait ps kill pull push prune sh env".split())
-READ = frozenset("pwd ls cat head tail wc rg grep stat file du df which".split())
+TP_HELP = (["mode", "show"], ["help"], ["--help"], ["-h"])
+# Read-only commands read and print. They never write a file or start another program: read_only()
+# turns down the options that would. The mode store guard trusts them, so keep it that way.
+READ = frozenset("pwd ls cat head tail wc rg grep stat file du df which "
+                 "sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff realpath readlink basename dirname "
+                 "date id whoami uname hostname nproc free uptime ps cut tr nl tac jq find sort uniq sed".split())
+# Options that make a read-only command write a file or start a program: (short option letters, long
+# options, short options whose value is the rest of the word). GNU tools also take any unambiguous
+# beginning of a long option (--out for --output) and bundle short ones (-ro FILE), so those count too.
+RISKY = {
+    "sort": ("oT", ("--output", "--compress-program", "--temporary-directory"), "kSotT"),
+    "diff": ("l", ("--paginate",), "CUFIxXSWDL"),                  # -l runs pr
+    "file": ("C", ("--compile",), "efFmP"),
+    "rg": ("", ("--pre", "--pre-glob", "--hostname-bin"), ""),      # ripgrep takes no abbreviations
+}
+FIND_ACTIONS = ("-exec", "-ok", "-delete", "-fprint", "-fls")      # -execdir, -okdir, -fprint0, -fprintf too
+SED_LINES = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p(?:;(?:\d+|\$)(?:,(?:\d+|\$))?p)*")   # 10,20p  $p  1p;5,$p
+# Only 2>&1 and 2>/dev/null (also 2> /dev/null) pass in gpu mode: they keep or drop error messages
+# and write no file. A whole word only: 2>/dev/null.txt, 2>&10 and a2>&1 are not these.
+REDIRECT = re.compile(r"2>(?:&1|[ \t]*/dev/null)(?=[ \t|]|\Z)")
 GIT = frozenset("status log show diff ls-files rev-parse branch add commit restore switch checkout "
                 "stash pull fetch push merge rebase tag remote blame mv rm init clone".split())
+# Git commands that only look, so they may feed a pipe: git log | head.
+PIPE_GIT = frozenset("status log show diff ls-files rev-parse blame".split())
 # Moving around and arranging files start no other program, so gpu mode allows them too.
 # They still may not touch the mode store or the installed tp programs (see touches_tp).
 FILE_OPS = frozenset("cd mkdir rmdir touch rm mv cp ln chmod".split())
@@ -76,14 +97,27 @@ REPAIR = "請修正內容，或把檔案改名保存後用 tp mode 重新設定�
 FOR_USER = "修正前 tp 不會連線，Claude 也只能執行唯讀指令、整理檔案和 Git（不會改用預設的 gpu）。"
 FOR_CLAUDE = ("修正前一律從嚴：只能執行唯讀指令、整理檔案和 Git，不能用 tp（不會改用預設的 gpu）。"
               "請告知使用者在終端處理，Claude 不得自行修改。")
-QUOTING = "交給容器的指令含 $ 或反引號時，整段用單引號包起來（例如 tp run 'echo $HOME'）。引號外不要串接或轉向。"
+QUOTING = ("交給容器的指令含 $ 或反引號時，整段用單引號包起來（例如 tp run 'echo $HOME'）。"
+           "引號外只能用 | 連接唯讀指令（最前面可以是 tp log、tp ps），唯讀指令、整理檔案和 Git 可以加 2>&1、2>/dev/null，"
+           "其他串接和轉向都不行。")
 EXPANSION = ("GPU 模式下，引號外和雙引號裡的 $、反引號會先在本機展開執行。交給容器的指令請整段放在單引號裡，"
              "例如 tp run 'echo $HOME'。")
 NEWLINE = "GPU 模式下一次只能執行一個指令，引號外不能換行。"
-OPERATOR = ("GPU 模式下 Bash 只能是單一指令，引號外不能有 ; & | < > ( ) 這些串接或轉向。"
-            "要在容器裡串接，整段放進 tp run 的引號裡；輸出不用另外轉向。")
+OPERATOR = ("GPU 模式下 Bash 一次只能執行一個指令：引號外不能用 ;、&&、||、&、<、( ) 串接，"
+            "轉向只接受 2>&1 和 2>/dev/null（不能寫到檔案），| 只能連接唯讀指令。"
+            "要在容器裡串接或轉向，整段放進 tp run 的單引號裡。")
+PIPE = ("GPU 模式下 | 只能連接唯讀指令（cat、grep、head、tail、sort、uniq、wc、jq 等），最前面也可以是 tp log、tp ps，"
+        "或 git log、git diff 這類查閱用的 Git；整理檔案、其他 Git 和程式都不能接 |。"
+        "要在容器裡處理輸出，整段放進 tp run 的單引號裡。")
+PIPE_TP = ("tp 指令不加轉向，也不接 |（只有 tp log、tp ps 可以放在 | 的最前面）：tp 的錯誤和狀態訊息要直接看到，"
+           "而 tp run、tp bg、tp sh 接 | 時，後面的指令先結束會連帶停掉容器裡的程式。"
+           "要在容器裡轉向或過濾輸出，整段放進單引號，例如 tp run 'python a.py 2>&1 | tail -20'。")
+READ_OPTION = ("GPU 模式下，查閱指令不能用會寫入檔案或執行其他程式的選項（例如 sort -o、find -exec、find -delete、diff -l，"
+               "或 uniq 後面有兩個檔案：第二個會被覆寫，*.txt、{a,b} 也算）；sed 只接受 sed -n '10,20p' 檔案 這種印出幾行的寫法。"
+               "改檔案請用編輯工具，跑程式請用 tp run。")
 UNCLEAR = "無法辨識 Bash 指令（引號或跳脫字元不完整）。"
-LOCAL_ONLY = ("GPU 模式下本機只能執行 tp、唯讀指令（ls、cat、grep 等）、整理檔案（cd、mkdir、mv、cp、rm 等）和 Git。"
+LOCAL_ONLY = ("GPU 模式下本機只能執行 tp、唯讀指令（ls、cat、grep、diff、sha256sum、find 等，可以用 | 連接）、"
+              "整理檔案（cd、mkdir、mv、cp、rm 等）和 Git。"
               "專案程式（含編譯、測試，只需要 CPU 的也一樣）請用 tp run 或 tp bg 在容器執行，讀寫檔案內容請用編輯工具。")
 NO_AUTO = ("tp: R2.2.4 起取消了 auto 模式，沒有設定的專案就是 gpu（專案程式在 GPU 容器執行）。"
            "要改回 GPU 用 tp mode gpu，只在這台處理用 tp mode local。未修改。")
@@ -267,10 +301,16 @@ def cli(root, key, source, args, current):
     print("請從專案目錄重新啟動 Claude Code。切換不會同步檔案或停止既有任務。")
 
 
-def shell_problem(command):
-    """Return why the local shell would expand, chain or redirect. Quoted payloads stay literal."""
-    quote = None
-    i = 0
+def pipeline(command):
+    """Split a Bash command at unquoted | into the words of each command, or say why the local shell would do more.
+
+    Returns (problem, commands, redirected). Quoted payloads stay literal. Outside quotes a single |
+    between two commands passes, and so do 2>&1 and 2>/dev/null as whole words (redirected tells which
+    commands have one). $, backticks, newlines, the other operators and redirects, and a | with no
+    command on one side are a problem.
+    """
+    quote, word, i = None, True, 0      # word: at the start of a word, where bash reads 2>&1 as a redirect
+    cuts, blanks = [], []
     while i < len(command):
         c = command[i]
         if quote == "'":
@@ -282,28 +322,54 @@ def shell_problem(command):
             elif c == '"':
                 quote = None
             elif c in "$`":
-                return EXPANSION
+                return EXPANSION, [], []
         elif c == "\\":
             if command[i + 1:i + 2] in ("\n", "\r"):
-                return NEWLINE
+                return NEWLINE, [], []
             i += 1
         elif c in "'\"":
             quote = c
         elif c in "$`":
-            return EXPANSION
+            return EXPANSION, [], []
         elif c in "\r\n":
-            return NEWLINE
+            return NEWLINE, [], []
+        elif word and REDIRECT.match(command, i):
+            end = REDIRECT.match(command, i).end()
+            blanks.append((i, end))
+            i = end                         # a space, a | or the end comes next
+            continue
+        elif c == "|" and command[i + 1:i + 2] not in ("|", "&"):
+            cuts.append(i)
         elif c in ";&|<>()":
-            return OPERATOR
+            return OPERATOR, [], []
+        word = quote is None and c in " \t|"
         i += 1
-    return UNCLEAR if quote else None
+    if quote:
+        return UNCLEAR, [], []
+    text = list(command)
+    for a, b in blanks:
+        text[a:b] = " " * (b - a)
+    text = "".join(text)
+    bounds = [-1, *cuts, len(command)]
+    commands, redirected = [], []
+    for a, b in zip(bounds, bounds[1:]):
+        try:
+            words = shlex.split(text[a + 1:b])
+        except ValueError:
+            return UNCLEAR, [], []
+        if not words:                       # ls |, | ls, ls | | wc, or a redirect alone
+            return OPERATOR, [], []
+        commands.append(words)
+        redirected.append(any(a < x < b for x, _ in blanks))
+    return None, commands, redirected
 
 
 def git_ok(args):
+    """The Git command when gpu mode runs it on this server (git -C x log gives log), else None."""
     while args and args[0] in ("-C", "--no-pager"):
         args = args[2:] if args[0] == "-C" else args[1:]
     if not args or args[0] not in GIT:
-        return False
+        return None
     # These options run a local program, e.g. git rebase --exec "make test" or git clone -u <program>,
     # or set one up for later git commands: --template copies hooks, -c/--config can set core.sshCommand.
     for a in args[1:]:
@@ -312,8 +378,67 @@ def git_ok(args):
                 or (args[0] == "rebase" and short and "x" in a)
                 or (args[0] in ("clone", "init") and (a.startswith(("--template", "--config"))
                                                       or (short and ("u" in a or "c" in a))))):
-            return False
+            return None
+    return args[0]
+
+
+def read_only(words):
+    """True when words is one read-only command (READ) without an option that writes a file or starts a program."""
+    name, args = words[0], words[1:]
+    if name not in READ:
+        return False
+    if name == "sed":       # only sed -n '10,20p' [file...]; GNU sed also takes options after the script
+        return (len(args) >= 2 and args[0] == "-n" and SED_LINES.fullmatch(args[1]) is not None
+                and not any(a.startswith("-") for a in args[2:]))
+    if name == "find":
+        return not any(a.startswith(FIND_ACTIONS) for a in args)
+    if name == "uniq":      # uniq IN OUT writes OUT. Counted generously: a value after --skip-fields counts too,
+        files, value, ended = 0, False, False       # and so does a second file that *.txt or {a,b} may become.
+        for a in args:
+            if value:
+                value = False
+            elif ended or a == "-" or not a.startswith("-"):
+                files += 2 if any(ch in a for ch in "*?[{") else 1
+            elif a == "--":
+                ended = True
+            elif a in ("-f", "-s", "-w"):
+                value = True
+        return files <= 1
+    letters, names, values = RISKY.get(name, ("", (), ""))
+    for a in args:
+        if a.startswith("--"):
+            given = a.split("=", 1)[0]
+            if given != "--" and any(n.startswith(given) for n in names):
+                return False
+        elif a.startswith("-"):
+            for c in a[1:]:
+                if c in letters:
+                    return False
+                if c in values:             # the rest of the word is this option's value
+                    break
     return True
+
+
+def gpu_reason(commands, redirected):
+    """None when gpu mode lets these piped commands run on this server, else why not."""
+    first, rest = commands[0], commands[1:]
+    if any(os.path.basename(c[0]) == "tp" for c in rest) or (first[0] in TP_NAMES and (
+            redirected[0] or (rest and first[1:2] not in (["log"], ["ps"])))):
+        return PIPE_TP
+    if not rest:
+        if first[0] in TP_NAMES:
+            return None if (len(first) > 1 and first[1] in REMOTE) or first[1:] in TP_HELP else LOCAL_ONLY
+        if read_only(first) or first[0] in FILE_OPS or (first[0] == "git" and git_ok(first[1:])):
+            return None
+        return READ_OPTION if first[0] in READ else LOCAL_ONLY
+    if not (first[0] in TP_NAMES or read_only(first) or (first[0] == "git" and git_ok(first[1:]) in PIPE_GIT)):
+        if first[0] in READ:
+            return READ_OPTION
+        return PIPE if first[0] in FILE_OPS or first[0] == "git" else LOCAL_ONLY
+    for c in rest:
+        if not read_only(c):
+            return READ_OPTION if c[0] in READ else PIPE
+    return None
 
 
 LIST = re.compile(r"\{([^{}]*,[^{}]*)\}")             # innermost first: a{b,c{d,e}} -> a{b,cd}, a{b,ce}
@@ -440,42 +565,32 @@ def bash_reason(mode, command, cwd=None):
     """A guard against mistakes, not a shell sandbox. Never auto-approve a tool."""
     if not isinstance(command, str) or not command.strip():
         return "無法辨識 Bash 指令。"
-    problem = shell_problem(command)
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = []
-        problem = problem or UNCLEAR
-    tp = bool(tokens) and os.path.basename(tokens[0]) == "tp"
-    if tp and tokens[1:2] == ["mode"] and tokens[2:] != ["show"]:
+    problem, commands, redirected = pipeline(command)
+    seen = commands
+    if problem:
+        try:
+            seen = [shlex.split(command)]   # the plain words, so that tp is still recognized
+        except ValueError:
+            seen = []
+    tps = [c for c in seen if c and os.path.basename(c[0]) == "tp"]
+    if any(c[1:2] == ["mode"] and c[2:] != ["show"] for c in tps):
         return MANUAL
     if MODE_CHANGE.search(command):
         return MANUAL + "（只是要搜尋這段文字時，請改用 Grep 工具。）"
-    reader = (not problem and bool(tokens) and tokens[0] in READ
-              and not any(t.startswith("--pre") for t in tokens[1:]))
-    files = not problem and bool(tokens) and tokens[0] in FILE_OPS
-    # A single tp, read-only, file or Git command starts no other local program.
-    simple = not problem and bool(tokens) and (
-        reader or files or tokens[0] in TP_NAMES or (tokens[0] == "git" and git_ok(tokens[1:])))
-    if not simple and fakes_terminal(command):
+    # None for tp, read-only, file and Git commands, alone or piped as gpu mode allows: they start no
+    # other local program.
+    reason = problem or gpu_reason(commands, redirected)
+    if reason and fakes_terminal(command):
         return FAKE_TTY
-    if STORE.search(command) and not reader:
+    if STORE.search(command) and not (commands and all(read_only(c) for c in commands)):
         return GUARDED
-    if files and tokens[0] != "cd" and touches_tp(tokens[1:], cwd):
+    if any(c[0] in FILE_OPS and c[0] != "cd" and touches_tp(c[1:], cwd) for c in commands):
         return GUARDED_FILES
-    if mode == "local" and tp and tokens[1:] not in (["mode", "show"], ["help"], ["--help"], ["-h"]):
+    if mode == "local" and any(c[1:] not in TP_HELP for c in tps):
         return RULES["local"]
     if mode != "gpu":
         return None
-    if problem:
-        return problem
-    if tokens and tokens[0] in TP_NAMES and (
-            (len(tokens) > 1 and tokens[1] in REMOTE)
-            or tokens[1:] in (["mode", "show"], ["help"], ["--help"], ["-h"])):
-        return None
-    if reader or files or (tokens and tokens[0] == "git" and git_ok(tokens[1:])):
-        return None
-    return LOCAL_ONLY
+    return reason
 
 
 def guarded(path, cwd):

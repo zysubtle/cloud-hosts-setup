@@ -207,6 +207,10 @@ def test(previous=None):
             # R2.2.4 before tp env: the first release and the one with the clearer preflight messages
             'e6fe0a7650b0a724aa6aed1b350b2ae8a1e9601c670e96096599feaadd2a77ab': 'R2.2.4',
             'f25fd79466cc518d2af7aaaefac3e80ca53755175d7fb1e65002c85718f98a3d': 'R2.2.4',
+            # R2.2.4 with tp env (12-18), before the gpu-mode Bash check allowed pipes
+            'a59cad617360c657270550809062095d03b7ec449315f22aec7297ccd179b79a': 'R2.2.4',
+            # The R2.2.4 tested in a real container (12-18), before the tp run timeout rule was corrected
+            '9319a239a8e1e22043006de08c7d81d6d2ae62260da323eb0d593dfbac86f27f': 'R2.2.4',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
@@ -278,8 +282,11 @@ def test(previous=None):
         invoke(client,lambda:client.main(['claude-side.py','claude']),[c.code_encode('SITE',site),'q'])
     u.HERE=str(W/'claude-machine/opt/tp-gpu')
     files = ['install-tp.py','site.code','tp','tp-env.py','tp-mode.py']
-    # Before this version there was no tp-env.py; R2.1.2 had no tp-mode.py either.
-    first = (files[:3] if version == 'R2.1.2' else files[:3] + ['tp-mode.py']) if previous else files
+    first = files
+    if previous:
+        # R2.1.2 had no tp-mode.py; tp-env.py came with the 12-18 R2.2.4.
+        first = [x for x in files if not (x == 'tp-mode.py' and version == 'R2.1.2')
+                 and not (x == 'tp-env.py' and not (old/'claude-side/tp-env.py').is_file())]
     verify('installed files match role', sorted(x.name for x in Path(u.HERE).iterdir()) == first)
     Path(u.CLAUDE_MD).parent.mkdir(exist_ok=True)
     Path(u.CLAUDE_MD).write_text('UNRELATED_USER_TEXT\n')
@@ -312,6 +319,10 @@ def test(previous=None):
         upgrade_text = invoke(u,lambda:u.main(['install-tp.py']),[])
         verify('installer says auto is gone', '取消了 auto' in upgrade_text)
         verify('tp env helper installed', (Path(u.BIN_DIR)/'tp-env.py').is_file())
+        # An upgrade from an older R2.2.4 must replace the Hook and the CLAUDE.md rules, not just keep the files.
+        verify('installed tools and rules are this release',
+               all((Path(u.BIN_DIR)/x).read_bytes() == (Path(u.HERE)/x).read_bytes() for x in ('tp', 'tp-mode.py', 'tp-env.py'))
+               and u.CLAUDE_BLOCK in Path(u.CLAUDE_MD).read_text())
         if previous:
             if version != 'R2.1.2':
                 verify('user project mode retained', '目前模式：local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
