@@ -469,7 +469,8 @@ def test(previous=None):
         verify('tp env over SSH needs no download', lock['apt'] == lock['pip'] == [] and '套件環境已就緒' in made.stdout
                and not files(W/'client/.cache/tp') and not files(remote.parent/'.tp-cache'), made)
         used = run([tp,'run','echo "$TP_ENV"'],env=envenv,cwd=local).stdout.strip()
-        verify('tp run uses the environment', used == f"{remote}/.tp/env/{lock['id']}", used)
+        eid = load('installed_tp_env', Path(u.BIN_DIR)/'tp-env.py').env_id(lock)
+        verify('tp run uses the environment', used == f"{remote}/.tp/env/{eid}", used)
         (local/'apt.txt').write_text(f'# changed\nbase-files={installed.stdout}\n')
         stale = run([tp,'run','true'],env=envenv,cwd=local,check=False)
         verify('changed apt.txt stops tp run', stale.returncode == 3 and '先執行 tp env' in stale.stderr, stale)

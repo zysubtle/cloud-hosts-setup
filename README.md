@@ -16,7 +16,7 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 项目要用的软件
 
-容器不能上网，`pip install`、`apt install` 在容器里都会失败。12-18 更新的 Claude 角色包起，不必再请管理员把软件加进镜像：把 PyPI 套件写在项目根目录的 `requirements.txt`（只接受 wheel）、Ubuntu 套件写在 `apt.txt`，执行 `tp env`。Claude 服务器照容器现有的版本解析、下载并核对 SHA-256，传到容器，以普通用户装成这个项目自己的环境，`tp run`、`tp bg`、`tp sh` 自动使用，确切版本记在 `tp-env.lock`（和清单一起提交到 Git）。`tp env --check` 只列出要装什么、要传多少；合计超过 500 MB 时要加 `--yes`。清单改了还没执行 `tp env` 时，`tp run`、`tp bg` 会停下提示；管理员重建镜像或加装套件后也会提示重新执行。需要 root、系统服务或驱动的软件仍请管理员处理。Claude 服务器要能连到 PyPI 和 Ubuntu 套件库，并装好 `python3-pip`，见 [Claude 服务器手册](tp-gpu-kit/手冊-Claude伺服器.md)「套件環境（tp env）」。
+容器不能上网，`pip install`、`apt install` 在容器里都会失败。12-18 更新的 Claude 角色包起，不必再请管理员把软件加进镜像：把 PyPI 套件写在项目根目录的 `requirements.txt`（只接受 wheel）、Ubuntu 套件写在 `apt.txt`，执行 `tp env`。Claude 服务器照容器现有的版本解析、下载并核对 SHA-256，传到容器，以普通用户装成这个项目自己的环境，`tp run`、`tp bg`、`tp sh` 自动使用，确切版本记在 `tp-env.lock`（和清单一起提交到 Git）。`tp env --check` 只列出要装什么、要传多少；合计超过 500 MB 时要加 `--yes`。装好后先在容器里检查（动态函式库、套件版本和 import、`pip check`，装了 gcc 时编译执行小程序，项目有 `tp-env-check.sh` 时也执行它），都通过才使用新环境；没通过时删掉新环境、原有的环境不动，并说明原因。会和容器原有的套件冲突，或要装的 torch、NVIDIA 执行库比容器的 GPU 驱动支持的 CUDA 新时，不下载、先说明。清单改了还没执行 `tp env` 时，`tp run`、`tp bg` 会停下提示；管理员重建镜像或加装套件后也会提示重新执行。需要 root、系统服务或驱动的软件仍请管理员处理。Claude 服务器要能连到 PyPI 和 Ubuntu 套件库，并装好 `python3-pip`，见 [Claude 服务器手册](tp-gpu-kit/手冊-Claude伺服器.md)「套件環境（tp env）」。
 
 ### GPU 端需要数据时
 
@@ -41,7 +41,7 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 源码与验证
 
-`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `53b9bf6f7f6b3d2697011bcd8f4222ea0b8abe662fb6078d5eff1e26f3cfb241`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `6c520fb5daeb29417d1a8d83ac4f84f3d224af9dc8a6351c314b9f7271145088`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 

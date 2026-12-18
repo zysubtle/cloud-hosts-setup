@@ -271,8 +271,10 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
 - 背景任務的輸出存在容器的 <專案>/.tp/logs/<名稱>.log
 - 容器不能上網。缺的 Python 套件寫進 requirements.txt（名稱==版本，只用 PyPI 的 wheel），Ubuntu 套件寫進 apt.txt
   （一行一個），再執行 tp env。它寫出 tp-env.lock（確切版本和校驗值），請和這兩個檔一起提交到 Git。
-  這兩個檔改過之後 tp run、tp bg 會拒絕，先執行 tp env。環境裝在容器的 <專案>/.tp/env，下載的檔案留在這台的
-  ~/.cache/tp/env 和容器的 /workspace/.tp-cache/env（60 天沒用就刪除）。
+  這兩個檔或 tp-env-check.sh 改過之後 tp run、tp bg 會拒絕，先執行 tp env。環境裝在容器的 <專案>/.tp/env，
+  下載的檔案留在這台的 ~/.cache/tp/env 和容器的 /workspace/.tp-cache/env（60 天沒用就刪除）。
+  tp env 裝好後先檢查（動態函式庫、版本、import、pip check、gcc，和專案根目錄的 tp-env-check.sh），
+  沒通過就刪掉新環境，原有的環境和 tp-env.lock 不變。requirements.txt 只接受一個 https 的 --index-url。
 EOF
 }
 

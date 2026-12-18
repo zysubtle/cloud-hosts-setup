@@ -29,10 +29,10 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 - 和容器同一版的 Ubuntu（24.04，amd64）和 Python（3.12）。不同時 `tp env` 會停下來說明，不下載。
 - `python3-pip`（pip 22.3 以上；Ubuntu 24.04 的是 24.0）：`sudo apt install python3-pip`。`tp env` 只用它解析 `requirements.txt`，不在這台安裝任何套件，也不讀這台 pip 的鏡像設定。沒有時，用了 `requirements.txt` 的 `tp env` 會停下，請同事轉告你。
 - apt 的套件清單要新：系統的 apt-daily 會定期更新，剛裝好的伺服器先執行一次 `sudo apt update`。`tp env` 用這台的 apt 設定解析 `apt.txt`（只模擬，不安裝），只接受來自 Ubuntu 套件庫的套件；鏡像站已經沒有的舊版本改從 Launchpad 下載。
-- 能用 HTTPS 連到 PyPI（`pypi.org`、`files.pythonhosted.org`）、Launchpad（`launchpad.net`、`launchpadlibrarian.net`），以及這台 apt 設定的套件庫。同事在 `requirements.txt` 另外指定的 https 套件庫（例如 PyTorch 的 `https://download.pytorch.org/whl/cu126`）也要連得到。下載時的 User-Agent 是 `tp-env`，不帶帳號資料。
+- 能用 HTTPS 連到 PyPI（`pypi.org`、`files.pythonhosted.org`）、Launchpad（`launchpad.net`、`launchpadlibrarian.net`），以及這台 apt 設定的套件庫。同事在 `requirements.txt` 用 `--index-url` 指定的 https 套件庫（只能一個，例如 PyTorch 的 `https://download.pytorch.org/whl/cu126`）也要連得到。下載時的 User-Agent 是 `tp-env`，不帶帳號資料。
 - 磁碟：每位同事下載的檔案放在自己的 `~/.cache/tp/env`，60 天沒用到的自動刪除；下載後這台的磁碟會剩不到 1 GB 時，`tp env` 會拒絕。
 
-測試：在已同步的測試專案（`gpu` 模式）寫 `apt.txt`（內容 `gcc`）和 `requirements.txt`（內容 `numpy==2.3.5`），請 Claude 執行 `tp env --check`，應列出要裝的套件和大小，不下載、不傳送；再執行 `tp env`，應印出「套件環境已就緒」並產生 `tp-env.lock`。接著 `tp run "gcc --version"` 應印出 gcc 13，`tp run "python3 -c 'import numpy; print(numpy.__version__)'"` 應印出 2.3.5。在 `requirements.txt` 加一行註解後執行 `tp run "true"`，應被拒絕並提示先執行 `tp env`。
+測試：在已同步的測試專案（`gpu` 模式）寫 `apt.txt`（兩行：`gcc`、`libc6-dev`）、`requirements.txt`（內容 `numpy==2.3.5`）和 `tp-env-check.sh`（內容 `python -c "import torch; assert torch.cuda.is_available()"`），請 Claude 執行 `tp env --check`，應列出要裝的套件和大小，不下載、不傳送；再執行 `tp env`，應印出「檢查環境：…用 gcc 編譯並執行小程式」「執行專案的 tp-env-check.sh」「套件環境已就緒」並產生 `tp-env.lock`；GPU 驅動讀不到時會多一行注意。接著 `tp run "gcc --version"` 應印出 gcc 13，`tp run "python3 -c 'import numpy; print(numpy.__version__)'"` 應印出 2.3.5。在 `requirements.txt` 加一行註解後執行 `tp run "true"`，應被拒絕並提示先執行 `tp env`。再把 `apt.txt` 的 `libc6-dev` 刪掉、執行 `tp env`，應印出「gcc 編譯一個小程式失敗」和「apt.txt 要再加 libc6-dev」、結束碼 1，`tp-env.lock` 不變；把 `libc6-dev` 和 `requirements.txt` 改回後再執行 `tp env`，應印出「容器裡已經裝好這個環境」。
 
 ## 初次部署
 

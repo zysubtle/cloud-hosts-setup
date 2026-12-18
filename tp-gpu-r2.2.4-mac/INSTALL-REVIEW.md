@@ -25,8 +25,10 @@ R2.2.4 更新 Claude 服务器角色、跳板角色、镜像构建机角色和 M
    - 这些代码只在构建机包里，Switch 和 GPU 包没有变。
 7. **个人安装程序说清楚是哪个文件**：安装前检查的条件不变，有疑问就不开通。不通过时说出是哪个文件（旧路线、Include 和主机金钥档另说第几行）、原因和处理方法；只印路径和行号，不印文件内容。以前安装留下的备份（例如 `~/.ssh/config.bak-tp-gpu`）确认不用保留后移走或删掉即可。已经装好的同事不用重新安装。
 8. **项目要用的软件由同事自己装（`tp env`，12-18）**：
-   - 项目根目录的 `requirements.txt`（PyPI 套件，只接受 wheel）和 `apt.txt`（Ubuntu 套件）由 Claude 服务器照容器现有的版本解析、下载，核对 SHA-256（wheel 用 PyPI 给的值，.deb 用已验证签名的套件库索引里的值），只传容器还没有的文件，在容器里以普通用户再核对一次后装成这个项目自己的环境（`.tp/env/<id>`）：.deb 只解开文件，不跑维护脚本，去掉 setuid、setgid，拒绝写到环境外面；Python 套件装进不带 pip 的 venv，容器原有的套件照样能用。确切版本和校验值记在 `tp-env.lock`。
-   - `tp env --check` 只列出要装什么、要传多少；合计超过 500 MB 时不下载、不传送，要加 `--yes`。`tp run`、`tp bg`、`tp sh` 自动使用这个环境；清单改了还没执行 `tp env`，或管理员重建镜像、加装套件后，`tp run`、`tp bg` 停下提示重新执行 `tp env`；`tp sh` 提示后照常执行（清单改了时先用上次装好的环境，镜像变了时这次不用环境）。
+   - 项目根目录的 `requirements.txt`（PyPI 套件，只接受 wheel）和 `apt.txt`（Ubuntu 套件）由 Claude 服务器照容器现有的版本解析、下载，核对 SHA-256（wheel 用 PyPI 给的值，.deb 用已验证签名的套件库索引里的值），只传容器还没有的文件，在容器里以普通用户再核对一次后装成这个项目自己的环境（`.tp/env/<id>`）：.deb 只解开文件，不跑维护脚本，去掉 setuid、setgid，拒绝写到环境外面；Python 套件装进不带 pip 的 venv，容器原有的套件照样能用；镜像里用容器 Python 执行的命令（`torchrun`、`jupyter` 等）在环境里生成同名的包装，改用环境的 Python 执行。确切版本和校验值记在 `tp-env.lock`。
+   - 装好后先在容器里检查：`ldd` 查环境里的程序、函式库和 Python 扩充模块有没有缺动态函式库；每个 Python 套件的版本和所在位置；逐一 import；整个环境的 `pip check`；装了 gcc 时编译、链接并执行一个小程序；项目根目录有 `tp-env-check.sh` 时，用新环境在空的暂存目录执行它（最长 10 分钟）。全部通过才启用新环境、更新 `tp-env.lock`；没通过、出错或被中断时删掉新环境，原有的环境和 `tp-env.lock` 不动，印出原因和可以怎么改（例如缺的函式库属于哪个 Ubuntu 套件），结束码 1。
+   - 解析后先比对：装了会和容器原有的套件冲突（`pip check`），或要装的 torch（`+cuXXX`）、NVIDIA 执行库是给比容器 GPU 驱动更新的 CUDA 主版本用的，就停下、不下载，说明可以怎么改。`requirements.txt` 只接受一个 https 的 `--index-url`（例如 PyTorch 给特定 CUDA 版本的套件库），不接受 `--extra-index-url`。
+   - `tp env --check` 只列出要装什么、要传多少；合计超过 500 MB 时不下载、不传送，要加 `--yes`。`tp run`、`tp bg`、`tp sh` 自动使用这个环境；清单或 `tp-env-check.sh` 改了还没执行 `tp env`，或管理员重建镜像、加装套件后，`tp run`、`tp bg` 停下提示重新执行 `tp env`；`tp sh` 提示后照常执行（清单改了时先用上次装好的环境，镜像变了时这次不用环境）。
    - 不改镜像、VM、Switch、跳板和防火墙，不需要任何权限，容器仍不能上网。环境放在同事自己的 `/workspace`，占共用的磁盘；之后执行 `tp env` 安装或更新时，会清掉 60 天没用的下载文件和不再使用的旧环境。
    - Claude 服务器要和容器同为 Ubuntu 24.04 amd64、Python 3.12，装好 `python3-pip`（pip 22.3 以上），并能连到 PyPI 和 Ubuntu 套件库（下载失败时改连 Launchpad）。Claude 服务器管理员换上新包后选 2 更新，要用的同事重新执行个人安装。需要 root、系统服务或驱动的软件仍由 GPU 管理员处理。
    - 只在 Claude 服务器上用假的 ssh 和回环 SSH 测过（含从 PyPI 和 Ubuntu 套件库实际下载一个实际项目要用的 7 个 Python 套件和 79 个 Ubuntu 套件），没有在真实的容器镜像里安装过。第一次请用无敏感资料的测试项目验收。
@@ -52,10 +54,10 @@ R2.2.4 更新 Claude 服务器角色、跳板角色、镜像构建机角色和 M
 在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.4.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.4-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
 
 ```text
-bb3cd532c84fb0e3c253d0c40435617d8746aa1bf3c7d2dcc1763976957ffe19  distribute.py
-7c75cacbbe35f08312025e09bea33479030c169400bec2f9ee265674dc22b98e  tp-gpu-kit-r2.2.4.zip
+a4be52e0bfce4e5b5d8f1e847b6575dd93c2058825476fa993d95a1123456ea8  distribute.py
+b914087d7c682157288421427c39b05aaa00f7c1a0684c15dbdd5d5081b4180c  tp-gpu-kit-r2.2.4.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
-33276ac50279d671a931a95ce1434b4c022519452796215d808aa3a2e2dcc99c  tp-claude.zip
+a59cad617360c657270550809062095d03b7ec449315f22aec7297ccd179b79a  tp-claude.zip
 4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846  tp-gpu.zip
 b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7  tp-jump.zip
 a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
@@ -63,7 +65,7 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 
 ## 已执行的复核
 
-在 Linux 临时测试目录使用 Python 3.12.3、OpenSSH 9.6p1、rsync 3.2.8、curl 8.5.0、GNU tar 1.35，`tp env` 另用 apt 2.8.4、dpkg 1.22.6 和 pip 24.0。提权、Docker、系统服务、GPU 设备以及部分主机条件由测试替身模拟。实际通过回环 SSH、受限转发、SFTP 和 rsync 测试连接与传输。不同套件有重叠，结果分别记录。
+在 Linux 临时测试目录使用 Python 3.12.3、OpenSSH 9.6p1、rsync 3.2.8、curl 8.5.0、GNU tar 1.35，`tp env` 另用 apt 2.8.4、dpkg 1.22.6、pip 24.0 和 gcc 13.3.0。提权、Docker、系统服务、GPU 设备以及部分主机条件由测试替身模拟。实际通过回环 SSH、受限转发、SFTP 和 rsync 测试连接与传输。不同套件有重叠，结果分别记录。
 
 | 检查 | 结果 |
 | --- | --- |
@@ -71,7 +73,7 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 | `tests/modes.py` | 30 项通过。含两种模式和默认的 `gpu`、拒绝 `tp mode auto`、旧版存的 `auto` 读作 `gpu`、交互选择、终端限制（非终端或有 `CLAUDECODE` 时不能切换）、离线切换、并发保存、账号与路径隔离、嵌套项目、损坏配置的具体提示（不会改用默认的 `gpu`）、按引号判断、`gpu` 放行整理文件和 `git init`、`git clone` 但拒绝会运行程序的选项、整理文件碰到 tp 的设置和程序或包含它们的文件夹时拒绝（含 `~`、通配符、`{a,b}`、`{1..3}` 和相对路径）、家目录提示、拒绝为 `tp` 制造终端且不误拒普通命令、编辑工具保护、Hooks、升级补 Hook、符号链接、安装和移除；`tp env`（含 `--check`、`--yes`）在 `gpu` 放行，改动、删除或直接执行 `tp-env.py` 被拒绝，安装后它的权限是 0600、移除时一并删除。 |
 | `tests/uploads.py` | 17 项通过。验证真实 rsync 增量、`--check` 的合计大小、排除项、链接和查询，以及不用 `--mkpath` 建立多层目的目录。上传不限大小：0、1 GiB、100 GiB 的待传量在 sync、run、bg、push、prune 下都只传一次，不试算、不询问、不显示进度（有无 `CLAUDECODE` 相同）；只在终端执行 sync、push、prune 时显示进度；传输失败时提示原因、不启动任务，连不上时结束码为 255。`tp pull` 不限大小（3 GiB 稀疏文件），本机空间不足或读不到时拒绝。`tp data` 的文件数、大小和清单行数比对；`tp data --verify` 相符、摘要值不同、内容不同、缺少和多出文件、没有清单、读不到数据集时的结果和结束码，参数错误时不联网。`tp import-script` 的参数检查。 |
 | `tests/imports.py` | 10 项通过。用本机 HTTPS 服务（自签证书）和 SSH、sudo 替身执行生成的脚本：下载、续传、SHA-256 不符时停止且不连 VM、转址到 http 被拒、解开 tar 和 zip 时不写到暂存目录外面（含前一个 tar 留下的符号链接）、没有官方校验值时打印实际值、使用 VM 已设置的数据目录、拒绝不正确的数据目录、回答不是 `y` 时不导入、空间不足时停止、导入后的权限；先传到只有 root 能进的暂存目录再改名，同名已存在时停止且不下载，中断后接着传且容器看不到未完成的数据，导入期间名称被占用时停止并保留两边内容；生成的文件清单和手册命令的结果相同，和下载记录一起发布在 `.tp-manifest`（目录 0755、文件 0644）；上次中断留下大小、时间都相同的旧文件时，VM 上的核对不符，不发布；要导入的内容里没有文件时停止。 |
-| `tests/env.py` | 离线 5 项通过，联网 1 项默认跳过、另外实际跑过一次。用 Claude 服务器当作容器（假的 ssh、只读的 venv 代替 `/opt/venv`、另做的 dpkg 状态），用手工做的 wheel 和 .deb 测：清单写错时逐行列出、不下载；清单改过、锁文件被手改、只剩锁文件或还没装时，`tp run`、`tp bg` 在连线前停下，`tp sh` 提示后照常执行；`--check` 和 500 MB 的限制；安装时去掉 setuid、拒绝写到环境外面、修正链接、ld 脚本、`.pc`、alternatives 和字体；`tp run`、`tp bg`、`tp sh` 和交互式 `tp sh` 里的环境；镜像变了时停下提示；环境被删掉时不重传就重装；同时执行两个 `tp env`；这台和容器里的文件被改坏；清理旧环境和旧文件（正在用的不删）。逐一故意改坏 8 处检查，每一处都有测试失败。联网部分用一个实际项目的 numpy 2.3.5、matplotlib 3.11.2 和 gcc、中文字体、ARM 交叉编译器、qemu 等 7 个 Ubuntu 套件：解析出 7 个 Python 套件和 79 个 Ubuntu 套件，从 PyPI 和 Ubuntu 镜像实际下载 274.5 MB，`tp env --yes` 共 52 秒，环境 1.5 GB；C 程序编译执行、ARM 程序在 qemu 里执行、matplotlib 用中文字体画图都通过，再执行一次不下载、不传送、不重装。 |
+| `tests/env.py` | 离线 11 项通过，联网 2 项默认跳过、另外实际跑过一次。用 Claude 服务器当作容器（假的 ssh、只读的 venv 代替 `/opt/venv`、另做的 dpkg 状态），用手工做的 wheel 和 .deb 测：清单写错时逐行列出、不下载；清单改过、锁文件被手改、只剩锁文件或还没装时，`tp run`、`tp bg` 在连线前停下，`tp sh` 提示后照常执行；`--check` 和 500 MB 的限制；安装时去掉 setuid、拒绝写到环境外面、修正链接、ld 脚本、`.pc`、alternatives 和字体；`tp run`、`tp bg`、`tp sh` 和交互式 `tp sh` 里的环境；镜像变了时停下提示；环境被删掉时不重传就重装；同时执行两个 `tp env`；这台和容器里的文件被改坏；清理旧环境和旧文件（正在用的不删）。装好后的检查：先装好一个可用的环境，再逐一做出 import 时缺函式库、`pip check` 不通过、wheel 装不上、有 gcc 没有 libc6-dev、`PYTHONPATH` 让 Python 读到别的版本、项目的 `tp-env-check.sh` 失败、程序缺动态函式库、检查中途被停止的新环境，每一种都结束码 1、说明原因和可以怎么改，新环境删掉，原有的环境和 `tp-env.lock` 不变；镜像里的命令改用环境的 Python；CUDA 比驱动新时在下载前停下；解析时找出和容器套件的冲突。逐一故意改坏 25 处检查（12-18 新增 17 处），每一处都有测试失败。联网部分用一个实际项目的 numpy 2.3.5、matplotlib 3.11.2 和 gcc、中文字体、ARM 交叉编译器、qemu 等 7 个 Ubuntu 套件：解析出 7 个 Python 套件和 79 个 Ubuntu 套件，从 PyPI 和 Ubuntu 镜像实际下载 274.5 MB，`tp env --yes` 共 21 秒（含装好后的检查），环境 1.5 GB；C 程序编译执行、ARM 程序在 qemu 里执行、matplotlib 用中文字体画图都通过，再执行一次不下载、不传送、不重装。另一项联网测试：容器的套件要求 `numpy<2` 时，`requirements.txt` 写 `numpy==2.3.5` 会在下载前停下并列出冲突。 |
 | `tests/loopback.py` | 57 项通过，未跳过。经真实 SSH 用安装好的 `tp-env.py` 执行 `tp env`（不需下载的清单）：建好环境后 `tp run` 使用它，清单改了 `tp run` 停下，删掉清单再执行 `tp env` 会删除 `tp-env.lock`。本次环境允许 Unix 套接字，专用 SSH 配置按原样启用连接复用。可达时验证默认的 `gpu`、`local` 的拒绝、非终端不能切换、`gpu` 远端执行和拒绝 `tp mode auto`。经真实 SSH 执行 `tp data`（文件数和大小）和 `tp data --verify`（读不到时结束码 2）。经真实 SSH 由 Claude Code 环境（有 `CLAUDECODE`、无终端）直接上传 1 GiB，不询问、不显示进度；传完后 `--check` 显示待传 0 bytes；在终端执行时显示进度。 |
 | `tests/loopback.py --upgrade-from` | 核对旧版 Claude ZIP 后从 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3 和加入 `tp env` 以前的两个 R2.2.4（12-14、12-17）演练升级，含共用流程分别通过 63、66、66、66、66、65、65 项，未跳过。均保留原密钥、连接状态、个人权限和其他 Hooks，个人安装程序提示已取消 `auto` 并装上 `tp-env.py`。从 R2.2 起的版本升级还核对已保存的项目模式，R2.2 到 R2.2.3 另核对旧版存成 `auto` 的项目读作 `gpu`；从 R2.2、R2.2.1 升级只补上编辑工具的 Hook，从 R2.2.2、R2.2.3、R2.2.4 升级 `settings.json` 不变。 |
 | 管理包 | 总包内容与源码一致。五个角色包重建两次逐字节相同，Switch 和 GPU 包与 R2.2.2 相同。12-18 只有 Claude 包是新的（多了 `tp-env.py`），构建机、跳板、Switch、GPU 包与上一版 Mac 管理包里的逐字节相同；总包多了 `claude-side/tp-env.py` 和 `tests/env.py`，分发工具只改了校验值。以下是 12-15 构建机包改版时的记录：Claude 包和跳板包与上一版 Mac 管理包里的相同，只有构建机包是新的。这次改版后重新验证了提取、离线预览，总包或构建机包被改动时停止。分发工具只改了校验值、构建机包的版本标签，以及预检发现构建机缺 Docker 时的提示。12-15 用本机替身代替 SSH 演练过接收端（只读预检、首次分发、重复分发跳过、已有文件被改时停止、旧目录有其他角色包时拒绝，含 `~/tp-r2.2.3`），这次没有重做。 |
@@ -92,4 +94,4 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
    - 从 Claude 服务器用其他账号 SSH 登录跳板机，应被拒绝。
    - 同事的 `tp` 照常可用。
 9. 在全新的 Ubuntu 22.04 或 24.04 构建机上：先用普通账号执行 `python3 -I gpu-side.py build`，应说明缺 Docker、请改用 sudo；用 sudo 执行，核对列出的项目后回答 y，应提示重新登录；重新登录后不用 sudo 执行，选 1 构建，核对镜像 SHA-256。构建机补齐 Docker 的流程只用模拟测试过，这是第一次真正执行。
-10. 换上 12-18 的 Claude 包后，先在 Claude 服务器装好 `python3-pip`，再用无敏感资料的测试项目照 `手冊-Claude伺服器.md`「套件環境（tp env）」验收 `tp env`：`apt.txt` 写 `gcc`、`requirements.txt` 写 `numpy==2.3.5`，`tp env --check` 只列出、不下载；`tp env` 装好后 `tp run "gcc --version"` 和 numpy 的版本正确；清单改了以后 `tp run` 停下。在容器里 `find .tp/env -perm /6000` 应没有结果。这是第一次在真实容器里安装。
+10. 换上 12-18 的 Claude 包后，先在 Claude 服务器装好 `python3-pip`，再用无敏感资料的测试项目照 `手冊-Claude伺服器.md`「套件環境（tp env）」验收 `tp env`：`apt.txt` 写 `gcc`、`libc6-dev`，`requirements.txt` 写 `numpy==2.3.5`，`tp-env-check.sh` 实际用一次 GPU；`tp env --check` 只列出、不下载；`tp env` 装好后内建检查和 `tp-env-check.sh` 都通过，`tp run` 里 gcc 和 numpy 的版本正确；清单改了以后 `tp run` 停下；拿掉 `libc6-dev` 再执行 `tp env` 应没通过并说明要加它（结束码 1，原有环境和 `tp-env.lock` 不变）。在容器里 `find .tp/env -perm /6000` 应没有结果。这是第一次在真实容器里安装。

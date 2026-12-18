@@ -2,7 +2,7 @@
 
 R2.2.4 改了 Claude 角色、跳板角色和构建机角色。Claude 角色：`gpu` 成为默认模式，取消 `auto`。没有设置或原来设为 `auto` 的项目，Claude 不再在 Claude 服务器运行项目程序（只需 CPU、几秒钟就跑完的也一样），一律经 `tp` 在 GPU 容器执行；极少数只在本机处理的项目由同事本人执行 `tp mode local`。`gpu` 模式下 Claude 仍可在本机读写和整理文件（`cd`、`mkdir`、`mv`、`cp`、`rm` 等）和使用 Git（含 `git init`、`git clone`），但不能用这些命令改动 tp 的设置和程序。
 
-Claude 角色 12-18 另加 `tp env`：项目要用的软件写在项目根目录的 `requirements.txt`（PyPI 套件，只接受 wheel）和 `apt.txt`（Ubuntu 套件），执行 `tp env`。Claude 服务器照容器现有的版本解析、下载并核对 SHA-256，传到容器，以普通用户装成这个项目自己的环境（不跑套件的维护脚本、去掉 setuid 和 setgid），`tp run`、`tp bg`、`tp sh` 自动使用。不改镜像、VM 和防火墙，容器仍不能上网，也不用再请管理员加装。Claude 服务器需要 `python3-pip` 并能连到 PyPI 和 Ubuntu 套件库。
+Claude 角色 12-18 另加 `tp env`：项目要用的软件写在项目根目录的 `requirements.txt`（PyPI 套件，只接受 wheel）和 `apt.txt`（Ubuntu 套件），执行 `tp env`。Claude 服务器照容器现有的版本解析、下载并核对 SHA-256，传到容器，以普通用户装成这个项目自己的环境（不跑套件的维护脚本、去掉 setuid 和 setgid），装好后先检查（动态函式库、套件版本和 import、`pip check`、gcc 编译执行小程序、项目的 `tp-env-check.sh`），都通过才使用，`tp run`、`tp bg`、`tp sh` 自动使用；没通过时删掉新环境，原有的环境不动。会和容器原有的套件冲突，或要的 CUDA 比容器的 GPU 驱动新时，不下载、先说明。不改镜像、VM 和防火墙，容器仍不能上网，也不用再请管理员加装。Claude 服务器需要 `python3-pip` 并能连到 PyPI 和 Ubuntu 套件库。
 
 跳板角色：从 Claude 服务器的来源 IP 只能登录转送账号 `tp-relay`，跳板机的其他账号（包括 root）都不接受从那里登录。设置写在 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`，写入后用 `sshd -t` 和实际生效的 `AllowUsers` 检查，不通过就还原；检查通过后重新载入 sshd，确认成功才算完成，失败时明确报错，再执行一次会再试。`00-tp-relay.conf` 不变。
 
@@ -26,7 +26,7 @@ R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claud
 
 ## 项目要用的软件
 
-容器不能上网，在容器里 `pip install`、`apt install` 都会失败。把 PyPI 套件写在项目根目录的 `requirements.txt`、Ubuntu 套件写在 `apt.txt`，执行 `tp env`；`tp env --check` 只列出要装什么、要传多少，合计超过 500 MB 时要加 `--yes`。确切版本和校验值记在 `tp-env.lock`，和清单一起提交到 Git。清单改了还没执行 `tp env`，或管理员重建镜像、加装套件后，`tp run`、`tp bg` 会停下提示重新执行。需要 root、系统服务或驱动的软件仍请管理员处理。详见[用户手册](手冊-用戶.md)「專案要用的軟體（tp env）」。
+容器不能上网，在容器里 `pip install`、`apt install` 都会失败。把 PyPI 套件写在项目根目录的 `requirements.txt`、Ubuntu 套件写在 `apt.txt`，执行 `tp env`；`tp env --check` 只列出要装什么、要传多少，合计超过 500 MB 时要加 `--yes`。装好后先在容器里检查，没通过时说明原因和可以怎么改，原有的环境不动。确切版本和校验值记在 `tp-env.lock`，和清单一起提交到 Git。清单或 `tp-env-check.sh` 改了还没执行 `tp env`，或管理员重建镜像、加装套件后，`tp run`、`tp bg` 会停下提示重新执行。需要 root、系统服务或驱动的软件仍请管理员处理。详见[用户手册](手冊-用戶.md)「專案要用的軟體（tp env）」。
 
 ## GPU 端需要数据时
 

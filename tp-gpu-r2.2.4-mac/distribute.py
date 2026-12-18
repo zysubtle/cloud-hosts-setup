@@ -20,14 +20,14 @@ from zipfile import BadZipFile, ZipFile
 
 HERE = Path(__file__).resolve().parent
 MASTER = "tp-gpu-kit-r2.2.4.zip"
-MASTER_SHA = "7c75cacbbe35f08312025e09bea33479030c169400bec2f9ee265674dc22b98e"
+MASTER_SHA = "b914087d7c682157288421427c39b05aaa00f7c1a0684c15dbdd5d5081b4180c"
 # 固定为此次发布的五个 ZIP。不会根据源目录中可被替换的清单自动信任新包。
 PACKAGES = {
     "jump":   ("跳板机", "b8d2db3ccd22ea6a233a105fe7da19b16c3f8ec9e5e173621a3926c2da96d8a7", "sudo python3 -I claude-side.py jump"),
     "switch": ("Switch 服务器", "a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb", "sudo python3 -I gpu-side.py switch"),
     "build":  ("镜像构建机", "f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1", "python3 -I gpu-side.py build"),
     "gpu":    ("GPU 宿主机", "4bd7a3c714227b3b5402dd558cf5696f8096d2a8f96f8604b8394b78ae508846", "sudo python3 -I gpu-side.py gpu"),
-    "claude": ("Claude 服务器", "33276ac50279d671a931a95ce1434b4c022519452796215d808aa3a2e2dcc99c", "sudo python3 -I claude-side.py claude"),
+    "claude": ("Claude 服务器", "a59cad617360c657270550809062095d03b7ec449315f22aec7297ccd179b79a", "sudo python3 -I claude-side.py claude"),
 }
 SSH = ["/usr/bin/ssh", "-T", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
        "-oForwardAgent=no", "-oForwardX11=no", "-oClearAllForwardings=yes",
