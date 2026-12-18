@@ -239,6 +239,10 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
   tp push [--check] <路徑>  手動上傳（例如 data）。--check 只比對這次要傳多少，不上傳
   tp prune [--yes]        列出容器裡多出來的檔案（這裡刪掉或改名後留下的舊檔）；加 --yes 才刪除
   tp sh   [指令]          不同步，直接在容器的專案目錄開 shell 或執行指令
+  tp env [--check] [--yes]
+                          照專案根目錄的 requirements.txt（Python 套件）、apt.txt（Ubuntu 套件）在這台下載、核對校驗值，
+                          傳到容器，裝成這個專案自己的套件環境（不用找管理員）；tp run、tp bg、tp sh 自動使用。
+                          --check 只列出要裝什麼、要傳多少，不下載也不傳；下載或傳送超過 500 MB 時要加 --yes
   tp import-script [--extract] <資料集名稱> <網址> <SHA-256> [<網址> <SHA-256> …]
                           產生公開資料集的下載匯入腳本，交給 GPU 伺服器的管理員執行（不連線、不下載）。
                           沒有官方 SHA-256 時填 -；--extract 解開 .zip、.tar.gz 等壓縮檔，只匯入解開的內容
@@ -265,6 +269,12 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
 - tp pull 只拉不會同步的路徑（outputs runs checkpoints wandb data，或 .tpignore 裡寫了的第一層名稱），
   否則拉回的檔案下次同步時會蓋掉容器裡較新的。pull、push 的路徑以專案根目錄為準。
 - 背景任務的輸出存在容器的 <專案>/.tp/logs/<名稱>.log
+- 容器不能上網。缺的 Python 套件寫進 requirements.txt（名稱==版本，只用 PyPI 的 wheel），Ubuntu 套件寫進 apt.txt
+  （一行一個），再執行 tp env。它寫出 tp-env.lock（確切版本和校驗值），請和這兩個檔一起提交到 Git。
+  這兩個檔或 tp-env-check.sh 改過之後 tp run、tp bg 會拒絕，先執行 tp env。環境裝在容器的 <專案>/.tp/env，
+  下載的檔案留在這台的 ~/.cache/tp/env 和容器的 /workspace/.tp-cache/env（60 天沒用就刪除）。
+  tp env 裝好後先檢查（動態函式庫、版本、import、pip check、gcc，和專案根目錄的 tp-env-check.sh），
+  沒通過就刪掉新環境，原有的環境和 tp-env.lock 不變。requirements.txt 只接受一個 https 的 --index-url。
 EOF
 }
 
@@ -284,7 +294,7 @@ resolve() {
   fi
   [ -n "$NAME" ] || NAME=$(basename "$ROOT")
   case $NAME in
-    ''|.|..|*/*|-*) ok= ;;
+    ''|.|..|.tp-cache|*/*|-*) ok= ;;     # .tp-cache：tp env 在容器裡放下載檔案的目錄
     *) if plain "$NAME"; then ok=1; else ok=; fi ;;
   esac
   [ -n "$ok" ] || die "容器裡的專案名稱「${NAME}」不能用（只能用英數字、中日文和 . _ - + @ = , :）。請在專案根目錄建立 .tp-project，第一行寫要用的名稱，例如：echo myproj > $(q "$ROOT/.tp-project")"
@@ -953,8 +963,10 @@ cmd_sync() {
 cmd_run() {
   [ $# -gt 0 ] || die "用法：tp run <指令>"
   resolve
+  env_select run
   do_sync check
-  run_remote "$RDIR/$REL" "$*"
+  pre=$(env_prefix strict)
+  run_remote "$RDIR/$REL" "${pre:+$pre$NL}$*"
   exit $?
 }
 
@@ -964,13 +976,23 @@ cmd_bg() {
   shift
   check_job "$job"
   resolve
+  env_select bg
   do_sync check
-  remote "bash -s -- $(q "$RDIR") $(q "$job") $(q "$*") $(q "${REL:-.}")" <<'EOF'
+  remote "bash -s -- $(q "$RDIR") $(q "$job") $(q "$*") $(q "${REL:-.}") $(q "$ENV_DIR")" <<'EOF'
 cd "$1" || exit 1
 job=$2
 cmd=$3
 wd=$4
+envd=$5
 [ -d "$wd" ] || { echo "tp: 容器裡沒有 $1/$wd（目前的子資料夾沒有同步過去？）" >&2; exit 1; }
+# 專案有套件環境（tp env）時，先確認它能用，不能用就不開始
+if [ -n "$envd" ]; then
+  if [ ! -f "$envd/ready" ]; then
+    echo "tp: 這個專案的套件環境（tp env）還沒裝進容器：先執行 tp env，未開始。" >&2
+    exit 3
+  fi
+  ( . "$envd/activate.sh" ) >/dev/null || { echo "tp: 未開始。" >&2; exit 3; }
+fi
 mkdir -p .tp/logs .tp/jobs
 lock=.tp/jobs/$job.lock
 if ! mkdir "$lock" 2>/dev/null; then
@@ -996,8 +1018,8 @@ rm -f "$pidf" "$exitf"
 printf '# %s 開始：%s\n' "$(date '+%F %T %Z')" "$cmd" > "$logf"
 # 任務自己寫下 PID（也是它的程序群組 ID，tp kill 用）和啟動時間，結束時寫下結束碼。
 # 進度條（tqdm）寫進記錄檔時每 5 秒更新一次就好
-runner='echo "$$ $(sed "s/.*) //" /proc/$$/stat | cut -d" " -f20)" > "$1"; export PYTHONUNBUFFERED=1 TQDM_MININTERVAL=${TQDM_MININTERVAL:-5}; ( eval "$3" ); echo $? > "$2"'
-nohup setsid bash -lc "cd $(printf '%q' "$PWD/$wd") || exit 1; $runner" tp "$pidf" "$exitf" "$cmd" >> "$logf" 2>&1 < /dev/null &
+runner='echo "$$ $(sed "s/.*) //" /proc/$$/stat | cut -d" " -f20)" > "$1"; export PYTHONUNBUFFERED=1 TQDM_MININTERVAL=${TQDM_MININTERVAL:-5}; ( if [ -n "$4" ]; then . "$4/activate.sh" || exit $?; fi; eval "$3" ); echo $? > "$2"'
+nohup setsid bash -lc "cd $(printf '%q' "$PWD/$wd") || exit 1; $runner" tp "$pidf" "$exitf" "$cmd" "$envd" >> "$logf" 2>&1 < /dev/null &
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   [ -s "$pidf" ] && break
   sleep 0.1
@@ -1446,8 +1468,16 @@ cmd_prune() {
 # its own terminal. SSH still handles authentication, encryption and forwarding policy.
 interactive_shell() (
   cd_cmd=$1
+  shell_cmd='exec /bin/bash -il'
+  pipe_cmd='exec bash -l'
+  if [ -n "${2:-}" ]; then
+    # 有套件環境（tp env）時，登入 shell 讀完設定（會把 /opt/venv/bin 放到 PATH 最前面）之後才載入它
+    act="if [ -f $(q "$2/ready") ]; then . $(q "$2/activate.sh") && echo 'tp: 已載入這個專案的套件環境（tp env）' >&2; else echo 'tp: 這個專案的套件環境（tp env）還沒裝進容器，這次不使用（要使用請先執行 tp env）。' >&2; fi"
+    shell_cmd="exec /bin/bash -lc $(q "$act; exec /bin/bash -i")"
+    pipe_cmd="exec bash -lc $(q "$act; exec bash")"
+  fi
   if ! [ -t 0 ] || ! [ -t 1 ]; then
-    exec $TP_SSH -T "$TP_HOST" "$cd_cmd; exec bash -l"
+    exec $TP_SSH -T "$TP_HOST" "$cd_cmd; $pipe_cmd"
   fi
   saved=$(stty -g) || exit 1
   size=$(stty size) || size="24 80"
@@ -1461,11 +1491,11 @@ def read_input(fd):
     return b
 rows, cols = map(int, sys.argv[1].split())
 os.environ["TERM"] = sys.argv[2]
-shell = "stty rows %d cols %d; exec /bin/bash -il" % (rows or 24, cols or 80)
+shell = "stty rows %d cols %d; %s" % (rows or 24, cols or 80, sys.argv[3])
 status = pty.spawn(["/bin/sh", "-c", shell], stdin_read=read_input)
 rc = os.waitstatus_to_exitcode(status)
 sys.exit(rc if rc >= 0 else 128-rc)'
-  cmd="$cd_cmd; exec /usr/bin/python3 -I -S -c $(q "$shell_py") $(q "$size") $(q "$term")"
+  cmd="$cd_cmd; exec /usr/bin/python3 -I -S -c $(q "$shell_py") $(q "$size") $(q "$term") $(q "$shell_cmd")"
   trap 'stty "$saved" 2>/dev/null || :' EXIT
   trap 'exit 1' HUP TERM INT
   stty raw -echo || exit 1
@@ -1480,17 +1510,35 @@ cmd_sh() {
     other:*) need_origin check ;;
     *) [ $# -eq 0 ] || need_origin check ;;
   esac
+  ENV_DIR=
   if [ $# -eq 0 ]; then
     if [ "$st" = same ]; then
       d=$RDIR/$REL
+      env_select sh
     else
       d=$TP_BASE
       echo "tp: 這個資料夾還沒有同步過，先開在 $TP_BASE" >&2
     fi
-    interactive_shell "cd $(q "$d") 2>/dev/null || cd $(q "$RDIR") 2>/dev/null || cd $(q "$TP_BASE") || exit 1"
+    interactive_shell "cd $(q "$d") 2>/dev/null || cd $(q "$RDIR") 2>/dev/null || cd $(q "$TP_BASE") || exit 1" "$ENV_DIR"
   else
-    run_remote "$RDIR/$REL" "$*"
+    env_select sh
+    pre=$(env_prefix soft)
+    run_remote "$RDIR/$REL" "${pre:+$pre$NL}$*"
   fi
+  exit $?
+}
+
+# tp env：照 requirements.txt、apt.txt 在這台下載、核對後傳到容器，裝成這個專案自己的套件環境（tp-env.py）
+cmd_env() {
+  for a in "$@"; do
+    case $a in
+      --check|--yes) ;;
+      *) die "用法：tp env [--check] [--yes]" ;;
+    esac
+  done
+  resolve
+  need_origin check
+  env_helper env "$ROOT" "$RDIR" "$TP_BASE" "$TP_HOST" "$TP_SSH" "$@"
   exit $?
 }
 
@@ -1530,6 +1578,37 @@ mode_helper() {
 
 cmd_mode() { mode_helper mode "$@"; }
 
+env_helper() {
+  self=$(readlink -f -- "$0") || die "找不到 tp 所在目錄。"
+  helper=${self%/*}/tp-env.py
+  [ -f "$helper" ] || die "缺少 tp-env.py，請重新執行個人安裝。未連線。"
+  /usr/bin/python3 -IB "$helper" "$@"
+}
+
+# 專案根目錄有 requirements.txt、apt.txt 或 tp-env.lock 時，找出容器裡要用的套件環境（ENV_DIR，要先 resolve）。
+# env_select run|bg：環境不是最新的就停止（tp-env.py 說明原因，結束碼 3），還沒連線；env_select sh：提醒後照常執行
+env_select() {
+  ENV_DIR=
+  [ -e "$ROOT/requirements.txt" ] || [ -e "$ROOT/apt.txt" ] || [ -e "$ROOT/tp-env.lock" ] || return 0
+  id=$(env_helper check-local "$ROOT" "$1") || exit $?
+  [ -z "$id" ] || ENV_DIR=$RDIR/.tp/env/$id
+}
+
+# 容器裡執行指令前載入套件環境的指令（沒有套件環境時是空的）。
+# env_prefix strict（tp run）：還沒裝好就不執行（結束碼 3）；env_prefix soft（tp sh）：提醒後照常執行
+env_prefix() {
+  [ -n "$ENV_DIR" ] || return 0
+  if [ "$1" = strict ]; then
+    bad='exit $?'
+    missing='echo "tp: 這個專案的套件環境（tp env）還沒裝進容器：先執行 tp env，未執行。" >&2; exit 3'
+  else
+    bad='echo "tp: 這次不使用套件環境。" >&2'
+    missing='echo "tp: 這個專案的套件環境（tp env）還沒裝進容器，這次不使用（要使用請先執行 tp env）。" >&2'
+  fi
+  printf '_tp_env=%s; if [ -f "$_tp_env/ready" ]; then . "$_tp_env/activate.sh" || { %s; }; else %s; fi; unset _tp_env' \
+    "$(q "$ENV_DIR")" "$bad" "$missing"
+}
+
 [ $# -gt 0 ] || { usage; exit 0; }
 shift
 case $CMD in
@@ -1554,5 +1633,6 @@ case $CMD in
   push)  cmd_push ${1+"$@"} ;;
   prune) cmd_prune ${1+"$@"} ;;
   sh)    cmd_sh ${1+"$@"} ;;
+  env)   cmd_env ${1+"$@"} ;;
   *) printf 'tp: 不認得的子指令：%s\n\n' "$CMD" >&2; usage >&2; exit 2 ;;
 esac

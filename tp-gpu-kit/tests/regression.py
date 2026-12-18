@@ -109,7 +109,7 @@ class Audit(unittest.TestCase):
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
                                  {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",
-                                  "release.json","START.md"})
+                                  "claude-side/tp-env.py","release.json","START.md"})
                 self.assertFalse(hasattr(mod,"jp_relay"))
                 self.assertFalse(hasattr(mod,"jump_role"))
                 self.assertFalse(hasattr(mod,"tunnel_start"))
@@ -493,9 +493,14 @@ class Audit(unittest.TestCase):
         tp = self.kits["claude"]/"claude-side/tp"
         self.assertEqual(tp.read_bytes(), (ROOT/"claude-side/tp").read_bytes())
         self.assertEqual(set(re.findall(r"(?m)^  ([a-z]+)\)\s+cmd_",tp.read_text())),
-                         set("mode up down info data sync run bg log wait ps kill pull push prune sh".split()))
+                         set("mode up down info data sync run bg log wait ps kill pull push prune sh env".split()))
         self.assertIn("tp run",self.u.CLAUDE_BLOCK)
         self.assertIn("tp sync",self.u.CLAUDE_BLOCK)
+        # Missing packages are installed with tp env, not by asking the administrator first.
+        for text in ("requirements.txt", "apt.txt", "tp env --check", "tp env --yes", "tp-env.lock"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        env = self.kits["claude"]/"claude-side/tp-env.py"
+        self.assertEqual(env.read_bytes(), (ROOT/"claude-side/tp-env.py").read_bytes())
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):
             with self.assertRaises(self.u.Fail):
                 self.u.check_tools()
