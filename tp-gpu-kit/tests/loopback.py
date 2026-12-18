@@ -211,6 +211,8 @@ def test(previous=None):
             'a59cad617360c657270550809062095d03b7ec449315f22aec7297ccd179b79a': 'R2.2.4',
             # The R2.2.4 tested in a real container (12-18), before the tp run timeout rule was corrected
             '9319a239a8e1e22043006de08c7d81d6d2ae62260da323eb0d593dfbac86f27f': 'R2.2.4',
+            # The R2.2.4 with the corrected rule (12-18), before stopping tp env here stopped the container
+            '603c195a6d009dcb41d70e96e527f5b4d9590e25e5dee08c01a5442caf144754': 'R2.2.4',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
@@ -482,6 +484,34 @@ def test(previous=None):
         used = run([tp,'run','echo "$TP_ENV"'],env=envenv,cwd=local).stdout.strip()
         eid = load('installed_tp_env', Path(u.BIN_DIR)/'tp-env.py').env_id(lock)
         verify('tp run uses the environment', used == f"{remote}/.tp/env/{eid}", used)
+        # tp env stopped here (Ctrl-C, a stopped task) while the project's check runs and prints nothing: sshd closes
+        # the endpoint side's output and it stops too. The check ends; the environment and tp-env.lock stay as they were.
+        def alive(pid):
+            try: return Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[0] != 'Z'
+            except OSError: return False
+        mark, before = W/'client/check.pid', (local/'tp-env.lock').read_bytes()
+        (local/'tp-env-check.sh').write_text(f'echo $$ > {mark}\nexec sleep 300\n')
+        p = sp.Popen([str(tp),'env'],env=envenv,cwd=local,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,
+                     start_new_session=True)
+        try:
+            deadline = time.monotonic()+120     # not end: that is the endpoint's sshd, stopped further down
+            while not (mark.exists() and mark.read_text().strip()) and p.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            check = int(mark.read_text()) if mark.exists() and mark.read_text().strip() else 0
+            os.killpg(p.pid, signal.SIGTERM)
+            shown = p.communicate(timeout=60)[0]
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL); p.wait()
+        deadline = time.monotonic()+15
+        while check and alive(check) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        envs = sorted(x.name for x in (remote/'.tp/env').iterdir() if re.fullmatch('[0-9a-f]{16}', x.name))
+        verify('stopping tp env here ends the check behind sshd', check and not alive(check) and envs == [eid]
+               and (local/'tp-env.lock').read_bytes() == before and not (remote/'.tp/env'/eid/'.check').exists(), shown)
+        (local/'tp-env-check.sh').unlink()
+        used = run([tp,'run','echo "$TP_ENV"'],env=envenv,cwd=local).stdout.strip()
+        verify('tp run still uses the environment', used == f"{remote}/.tp/env/{eid}", used)
         (local/'apt.txt').write_text(f'# changed\nbase-files={installed.stdout}\n')
         stale = run([tp,'run','true'],env=envenv,cwd=local,check=False)
         verify('changed apt.txt stops tp run', stale.returncode == 3 and '先執行 tp env' in stale.stderr, stale)

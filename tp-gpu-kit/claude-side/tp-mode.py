@@ -42,7 +42,9 @@ TP_HELP = (["mode", "show"], ["help"], ["--help"], ["-h"])
 # turns down the options that would. The mode store guard trusts them, so keep it that way.
 READ = frozenset("pwd ls cat head tail wc rg grep stat file du df which "
                  "sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff realpath readlink basename dirname "
-                 "date id whoami uname hostname nproc free uptime ps cut tr nl tac jq find sort uniq sed".split())
+                 "date id whoami uname hostname nproc free uptime ps pgrep cut tr nl tac jq find sort uniq sed".split())
+# pgrep: pkill and pidwait are the same program, but only their own names make it send signals or wait (it goes by
+# the name it was started under), so pgrep with pkill's options (--signal) still only prints.
 # Options that make a read-only command write a file or start a program: (short option letters, long
 # options, short options whose value is the rest of the word). GNU tools also take any unambiguous
 # beginning of a long option (--out for --output) and bundle short ones (-ro FILE), so those count too.

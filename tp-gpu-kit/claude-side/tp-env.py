@@ -3,7 +3,8 @@
 
 A project lists what it needs at its root: requirements.txt (Python packages, PyPI wheels only)
 and apt.txt (Ubuntu packages). tp env resolves them on this server against what the container
-already has, downloads every file here (~/.cache/tp/env) and checks its SHA-256, sends the files
+already has (Python packages with a pip of a fixed version, RESOLVER, which reads only their
+metadata), downloads every file here (~/.cache/tp/env) and checks its SHA-256, sends the files
 to the container (<TP_BASE>/.tp-cache/env) and builds the project's own environment there
 (<project>/.tp/env/<id>): wheels go into a venv that still sees the container's packages, and
 Ubuntu packages are unpacked into root/ without running their maintainer scripts and without
@@ -11,8 +12,10 @@ root rights. Nothing else in the container changes and the GPU server is not tou
 A new environment is checked before anything uses it (libraries, versions, imports, pip check,
 a gcc that tp env installed, and the project's own tp-env-check.sh if it has one, where any line
 or command of a pipeline that fails fails the check); if it fails it is removed again and
-the environment in use stays as it was. Wheels built for a newer CUDA than the container's GPU
-driver supports stop tp env before anything is downloaded.
+the environment in use stays as it was. So it does when tp env stops on this server (Ctrl-C, the
+task is stopped, the connection drops): the container stops installing and checking as well.
+Wheels built for a newer CUDA major version than the container's GPU driver supports stop tp env
+before anything is downloaded (a newer minor version only gets a note).
 tp-env.lock records the exact versions and checksums; it belongs in Git.
 
   tp-env.py check-local <root> run|bg|sh     offline: print the environment id tp should use
@@ -52,6 +55,14 @@ BASE_PY = os.environ.get("TP_ENV_PYTHON") or "/opt/venv/bin/python3"
 DPKG = os.environ.get("TP_ENV_DPKG") or "/var/lib/dpkg/status"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tp" / "env"
 LAUNCHPAD = "https://launchpad.net/ubuntu/+archive/primary/+files/"
+# The pip that resolves requirements.txt (not this server's pip): from 25.3 on, pip install --dry-run reads the
+# metadata file a package index publishes next to each wheel (PEP 658, PyPI and the PyTorch index do) instead of
+# downloading the wheel, and one fixed version gives the same report everywhere. Downloaded once into CACHE/tools
+# from PyPI and checked against this SHA-256 (PyPI's) before every use. It needs Python 3.10 or later.
+RESOLVER = {"version": "26.2.2", "file": "pip-26.2.2-py3-none-any.whl", "size": 1819850,
+            "sha256": "fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70",
+            "url": "https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/"
+                   "pip-26.2.2-py3-none-any.whl"}
 SKIP = ("libc6", "libc-bin")  # the container's C library stays: its ld.so must match it
 AGENT = {"User-Agent": "tp-env"}
 
@@ -365,7 +376,7 @@ print("TP-ENV-JSON:" + json.dumps(out))
 '''
 
 BUILD = r'''
-import errno, fcntl, hashlib, shlex, shutil, signal, site, stat, sysconfig, tarfile, time
+import errno, fcntl, hashlib, select, shlex, shutil, signal, site, stat, sysconfig, tarfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from importlib import machinery
 
@@ -957,8 +968,47 @@ def report(problems):
     for p in problems:
         say("  " + p.replace("\n", "\n    "))
 
+GONE = threading.Event()    # tp env on the other server has stopped: see watch()
+FINISHING = False           # the environment passed: a signal no longer stops anything, see finish()
+STOPPING = False            # a signal stopped the build: later ones let its clean-up finish
+
 def on_signal(signum, frame):
+    global STOPPING
+    if FINISHING or STOPPING:
+        return
+    STOPPING = True
     raise SystemExit(128 + signum)
+
+def watch():
+    """tp env on the other server reads this program's output through ssh. When it stops (Ctrl-C, Claude Code stops
+    the task, the connection drops), sshd closes those pipes even if nothing is written to them: stop here as SIGHUP
+    would, so the install and the checks do not go on in the container. The same way as tp run (RUN_PY in tp)."""
+    p = select.poll()
+    for fd in (1, 2):
+        p.register(fd, 0)       # only POLLERR, POLLHUP and POLLNVAL; a file or /dev/null never reports them
+    while True:
+        for fd, ev in p.poll():
+            if ev & select.POLLNVAL:
+                p.unregister(fd)
+            elif ev & (select.POLLERR | select.POLLHUP):
+                GONE.set()
+                # To the main thread: it handles signals, and this wakes it from waiting for a check
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGHUP)
+                return
+
+def finish(message):
+    """The environment passed every check: delete the project's environments not in use and report success. But when
+    tp env on the other server has stopped, it did not record this environment in tp-env.lock, and tp run still uses
+    the one recorded there: then delete nothing. The next tp env uses this environment without installing again."""
+    global FINISHING
+    FINISHING = True            # deleting must not stop halfway: an environment tp run uses would be left broken
+    if GONE.is_set():
+        say("tp env 已經停了：這個環境留在容器裡（再執行 tp env 會直接使用），其他環境都沒動。")
+        sys.exit(129)
+    clean_up()
+    say(message)
+    result(True)
+    sys.exit(0)
 
 def stopped(e, kept):
     """Exit after something went wrong while building or checking, saying what was left as it was."""
@@ -1014,6 +1064,7 @@ def put_file(name, data):
 
 signal.signal(signal.SIGTERM, on_signal)
 signal.signal(signal.SIGHUP, on_signal)
+threading.Thread(target=watch, daemon=True).start()
 
 paths = probe_paths()
 probe = probe_text(paths)
@@ -1056,11 +1107,8 @@ if ready:
             sys.exit(1)
     else:
         write_activate(paths, probe)
-    clean_up()
-    say("容器裡已經有這個套件環境，" + ("容器的基礎環境變了，重新檢查都通過，更新了檢查記錄。" if base_changed else
-                                     "tp-env-check.sh 也通過了。" if A["check"] is not None else "更新了檢查記錄。"))
-    result(True)
-    sys.exit(0)
+    finish("容器裡已經有這個套件環境，" + ("容器的基礎環境變了，重新檢查都通過，更新了檢查記錄。" if base_changed else
+                                        "tp-env-check.sh 也通過了。" if A["check"] is not None else "更新了檢查記錄。"))
 
 bad = []
 for kind in ("pip", "apt"):
@@ -1145,6 +1193,7 @@ try:
     wrap_commands()
     problems, missing = checks()
     if not problems:
+        FINISHING = True        # a stop from here on keeps the new environment (see finish)
         with open(os.path.join(ENV, "ready"), "w", encoding="utf-8") as f:
             f.write(EID + "\n")
 except BaseException as e:
@@ -1156,9 +1205,7 @@ if problems:
     report(problems)
     result(False, problems=problems, missing=missing)
     sys.exit(1)
-clean_up()
-say("容器裡的安裝和檢查都完成（%d 秒）。" % round(time.monotonic() - started))
-result(True)
+finish("容器裡的安裝和檢查都完成（%d 秒）。" % round(time.monotonic() - started))
 '''
 
 # Runs inside a new environment, the way tp run would run a program (login shell, activate.sh, an empty folder),
@@ -1375,6 +1422,10 @@ def pip_environment():
 
 def check_tools(need_pip, need_apt):
     if need_pip:
+        if sys.version_info < (3, 10):
+            raise Stop(f"這台的 Python 是 {sys.version_info[0]}.{sys.version_info[1]}，解析 {REQ} 用的 "
+                       f"pip {RESOLVER['version']} 要 3.10 以上。請使用者轉告這台的管理員。")
+        # This server's own pip runs pip check (resolving uses RESOLVER)
         r = subprocess.run([sys.executable, "-I", "-m", "pip", "--version"], stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, text=True, env=pip_environment())
         m = re.match(r"pip (\d+)\.(\d+)", r.stdout)
@@ -1427,6 +1478,37 @@ def head_size(url):
     raise Stop(f"讀不到 {url} 的大小（{last}）。")
 
 
+def resolver():
+    """RESOLVER's wheel, downloaded once (also by --check) and checked before every use."""
+    p = CACHE / "tools" / RESOLVER["file"]
+    try:
+        if sha256_file(p) == RESOLVER["sha256"]:
+            os.utime(p)                 # tidy_cache keeps it
+            return p
+        p.unlink()                      # changed or cut short: download it again
+    except FileNotFoundError:
+        pass
+    p.parent.mkdir(parents=True, exist_ok=True)
+    say(f"下載解析 {REQ} 用的 pip {RESOLVER['version']}（{human(RESOLVER['size'])}，只在第一次）到 {p.parent}…")
+    fetch("tools", RESOLVER)
+    return p
+
+
+def whole_files(d):
+    """Bytes of the package files (zip files: wheels) pip downloaded into its cache d while resolving. Only an index
+    that does not publish the metadata files on their own makes it download them."""
+    n = 0
+    for p in d.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                with open(p, "rb") as f:
+                    if f.read(4) == b"PK\x03\x04":
+                        n += p.stat().st_size
+        except OSError:
+            pass
+    return n
+
+
 def resolve_pip(reqs, opts, info, old, tmp):
     shadow = tmp / "shadow"
     r = subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", str(shadow)], stdin=subprocess.DEVNULL,
@@ -1442,9 +1524,11 @@ def resolve_pip(reqs, opts, info, old, tmp):
     reqfile.write_text("".join(f"{o} {u}\n" for o, u in opts) + "".join(r + "\n" for r in reqs), encoding="utf-8")
     report = tmp / "report.json"
     env = pip_environment()
-    cmd = [sys.executable, "-I", "-m", "pip", "--python", str(shadow_py), "install", "--dry-run",
+    # pip runs from its wheel. Its cache is a temporary folder: it keeps nothing in this server's pip cache.
+    cache = tmp / "pip-cache"
+    cmd = [sys.executable, "-I", str(resolver() / "pip"), "--python", str(shadow_py), "install", "--dry-run",
            "--only-binary=:all:", "--disable-pip-version-check", "--no-input", "--progress-bar", "off", "-q",
-           "--report", str(report), "-r", str(reqfile)]
+           "--cache-dir", str(cache), "--report", str(report), "-r", str(reqfile)]
     attempts = [cmd]
     if old and old["pip"]:
         cons = tmp / "constraints.txt"
@@ -1457,7 +1541,10 @@ def resolve_pip(reqs, opts, info, old, tmp):
             if n:
                 say("tp-env.lock 原本的 Python 套件版本和新的要求不合，改用重新解出的版本。")
             break
-    else:
+    got = whole_files(cache)
+    if got:
+        say(f"解析時 pip 下載了 {human(got)} 的套件檔案來讀套件資訊（套件庫沒有另外提供），用完就刪除。")
+    if r.returncode:
         tail = [l for l in r.stdout.strip().splitlines() if l.strip()][-20:]
         raise Stop("pip 解析 requirements.txt 失敗（tp env 只用 PyPI 上適合容器的 wheel，"
                    "需要編譯原始碼的套件不支援）：\n" + "\n".join("    " + l for l in tail))
@@ -1834,9 +1921,9 @@ def save_lock(root, lock):
 
 
 def tidy_cache(lock):
-    keep = {(k, e["file"]) for k, e in entries(lock)}
+    keep = {(k, e["file"]) for k, e in entries(lock)} | {("tools", RESOLVER["file"])}
     old = time.time() - KEEP_DAYS * 86400
-    for kind in ("pip", "apt"):
+    for kind in ("pip", "apt", "tools"):
         d = CACHE / kind
         if not d.is_dir():
             continue
@@ -1934,7 +2021,7 @@ def cmd_env(args):
     if cuda_stop:
         raise Stop(cuda_stop)
     if check:
-        say("--check：只列出要裝什麼、要傳多少，未下載、未傳送、未安裝。", err=False)
+        say("--check：只列出要裝什麼、要傳多少，未下載套件、未傳送、未安裝。", err=False)
         return 0
     if max(down_bytes, send_bytes) > GUARD and not yes:
         raise Stop(f"這次要下載 {human(down_bytes)}、傳到容器 {human(send_bytes)}，超過 {human(GUARD)}，"
@@ -2015,7 +2102,8 @@ def main(argv):
             say(str(e))
         return e.code
     except KeyboardInterrupt:
-        say("已中斷。再執行一次 tp env 會接著做（下載完、傳完的檔案不會重來）。")
+        say("已中斷。容器裡正在進行的安裝和檢查也會停下，原有的環境不動。"
+            "再執行一次 tp env 會接著做（下載完、傳完的檔案不會重來）。")
         return 130
     except Exception as e:      # a bug or something unforeseen: one line instead of a traceback
         if os.environ.get("TP_ENV_DEBUG"):

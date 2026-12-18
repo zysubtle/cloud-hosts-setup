@@ -520,7 +520,8 @@ class Modes(unittest.TestCase):
             "sha256sum tp-env.lock", "sha1sum a", "sha512sum a", "md5sum a b", "b2sum a", "cksum a", "cmp a b",
             "diff -u a b", "diff -ru old new", "diff -Lold -Lnew a b", "realpath ../x", "readlink -f x",
             "basename a/b.py", "dirname a/b.py", "date -Iseconds", "id", "whoami", "uname -a", "hostname",
-            "nproc", "free -h", "uptime", "ps aux", "cut -d, -f1 a.csv", "tr a-z A-Z", "nl a.py", "tac log",
+            "nproc", "free -h", "uptime", "ps aux", "pgrep -af python", "pgrep -f train | head",
+            "pgrep --signal KILL -f x", "cut -d, -f1 a.csv", "tr a-z A-Z", "nl a.py", "tac log",
             "jq .version package.json", "find . -name '*.py' -newer x", "sort -k2,2n -t, a.csv", "sort -to a",
             "uniq -c a", "uniq -f 2 a", "sed -n '10,20p' a.py", "sed -n 5p a.py", "sed -n '$p' a.py",
             "sed -n '1,3p;10,$p' a b", "file a.bin", "rg --pretty x", "rg --no-pre x",
@@ -535,6 +536,18 @@ class Modes(unittest.TestCase):
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd), {})
+        # pgrep goes by the name it was started under: with pkill's --signal it still only prints.
+        sleeper = sp.Popen(["sleep", "300.25"])
+        try:
+            r = sp.run(["pgrep", "--signal", "KILL", "-f", "^sleep 300.25$"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.split()), (0, [str(sleeper.pid)]))
+            with self.assertRaises(sp.TimeoutExpired):
+                sleeper.wait(timeout=0.5)               # still running
+        except FileNotFoundError:
+            pass                                        # no pgrep on this server
+        finally:
+            sleeper.kill()
+            sleeper.wait()
         option, pipe, tp, operator = "會寫入檔案或執行其他程式", "只能連接唯讀指令", "tp 指令不加轉向", "轉向只接受"
         denied = (
             ("sort -o out a", option), ("sort -ro out a", option), ("sort -oout a", option),
@@ -556,6 +569,7 @@ class Modes(unittest.TestCase):
             ("ls | tee out", pipe), ("git push | cat", pipe), ("git branch | cat", pipe), ("git commit | cat", pipe),
             ("mkdir x | cat", pipe), ("cd src | ls", pipe), ("cat a | rm b", pipe),
             ("python a.py | head", "專案程式"), ("echo x | cat", "專案程式"), ("./run | grep x", "專案程式"),
+            ("pkill -f train", "專案程式"), ("pidwait train", "專案程式"), ("pgrep x | pkill -f x", pipe),
             ("tp run 'x' | tail", tp), ("tp sh 'ls' | head", tp), ("tp bg a 'x' | cat", tp),
             ("tp wait learn | tail", tp), ("tp sync | tail", tp), ("cat x | tp run 'python -'", tp),
             ("tp ps | tp ps", tp), ("tp run 'x' 2>&1", tp), ("tp run 'x' 2>/dev/null", tp),

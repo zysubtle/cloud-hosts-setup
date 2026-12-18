@@ -514,6 +514,14 @@ class Audit(unittest.TestCase):
                      "要停就停掉 Claude Code 的那個背景任務"):
             self.assertIn(text, self.u.CLAUDE_BLOCK)
         self.assertNotIn("（逾時、中斷）", self.u.CLAUDE_BLOCK)
+        # tp env: stopping it here stops the container side too; --check downloads no package; only a newer CUDA
+        # major version stops it, a newer minor version is a note.
+        for text in ("在這裡停掉 `tp env`（中斷、停掉背景任務、斷線）時，容器裡的安裝和檢查也會停下",
+                     "原有的環境和 `tp-env.lock` 都不動，再執行一次 `tp env` 就好", "不下載套件也不傳",
+                     "第一次用時下載解析用的 pip", "套件要的 CUDA 主版本比容器的 GPU 驅動支援的新時 `tp env` 會停下、不下載",
+                     "只有次版本較新時只提示"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        self.assertNotIn("套件要的 CUDA 比容器的 GPU 驅動新時", self.u.CLAUDE_BLOCK)
         env = self.kits["claude"]/"claude-side/tp-env.py"
         self.assertEqual(env.read_bytes(), (ROOT/"claude-side/tp-env.py").read_bytes())
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):
