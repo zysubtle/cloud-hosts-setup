@@ -35,13 +35,13 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 3. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04（OpenSSH 8.9p1）时，旧版打印的 VM 维护连接命令会挡下 archive.ubuntu.com。之后开维护连接时，改用 [README-IT.md](tp-gpu-kit/README-IT.md)「VM 的維護連線」中第一个网站写两次的命令。
 4. 从 R2.2.2 或更早版本升级时，已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 [GPU 服务器手册](tp-gpu-kit/手冊-GPU伺服器.md)「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
 5. 跳板机：核对新版 `tp-jump.zip`，在独立新目录解压，执行一次 `sudo python3 -I claude-side.py jump`。脚本会补上 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`：从 Claude 服务器的 IP 只能登录 `tp-relay`，跳板机的其他账号（包括 root）都不接受从那里登录，已经连着的会话不受影响。不用重贴代码，同事不用重新开通。12-16 以前已经按 R2.2.4 部署好的，做这一步；要用 `tp env` 时再做第 6 步。
-6. 12-18 起 Claude 角色包加了 `tp env`（见上文“项目要用的软件”），稍后又放宽了 `gpu` 模式的 Bash 检查（见上文），并改成 `tp-env-check.sh` 任何一行失败都不通过（先发那版只看最后一行，用它装好的环境换包后要再执行一次 `tp env`）。已经按 R2.2.4 部署好的，照第 1、2 步换上新的 `tp-claude.zip`，同事重新执行个人安装；12-18 已经换上先发那版（SHA-256 `a59cad61…`，只有 `tp env`）的也要再换一次。要用 `tp env` 时 Claude 服务器先装好 `python3-pip`。其他角色包不变。
+6. 12-18 起 Claude 角色包加了 `tp env`（见上文“项目要用的软件”），稍后又放宽了 `gpu` 模式的 Bash 检查（见上文），并改成 `tp-env-check.sh` 任何一行失败都不通过（先发那版只看最后一行，用它装好的环境换包后要再执行一次 `tp env`），CLAUDE.md 规则也更正了 `tp run` 超时的说明（Claude Code 可能把超时的 `tp run` 转到后台继续执行，容器里的程序不会停）。已经按 R2.2.4 部署好的，照第 1、2 步换上新的 `tp-claude.zip`，同事重新执行个人安装；12-18 已经换上先发那版（SHA-256 `a59cad61…`，只有 `tp env`）的也要再换一次。要用 `tp env` 时 Claude 服务器先装好 `python3-pip`。其他角色包不变。
 
 首次部署请使用管理用 Mac 上的 [R2.2.4 分发目录](tp-gpu-r2.2.4-mac/)，保留同目录下的脚本和总包，每台机器只接收自己的角色包。负责分发的人照[分发人手册](tp-gpu-r2.2.4-mac/README.md)安排各角色的顺序、转交代码。
 
 ### 源码与验证
 
-`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `29db083e8737b0278c0ac90b3cb6c3e8b2c2ae82df8e5bb60d76c058ca985bc8`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `5c92e0ce417b1787ab62468e235797a9c5ad0f06abdc43f5cd94958889619458`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 

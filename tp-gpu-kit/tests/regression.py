@@ -508,6 +508,12 @@ class Audit(unittest.TestCase):
         for text in ("`|` 接起來", "`tp log`、`tp ps`", "`2>&1`、`2>/dev/null`", "`tp run`、`tp bg`、`tp sh` 不接 `|`",
                      "`sort -o`、`find -exec`、`sed -i`"):
             self.assertIn(text, self.u.CLAUDE_BLOCK)
+        # tp run: stopping tp here stops the program in the container, but a Bash tool timeout may only move tp to
+        # the background, which leaves the program running.
+        for text in ("在這裡中斷時，容器裡的程式也會被停掉", "Claude Code 可能把指令轉到背景繼續執行，這時容器裡的程式不會停",
+                     "要停就停掉 Claude Code 的那個背景任務"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        self.assertNotIn("（逾時、中斷）", self.u.CLAUDE_BLOCK)
         env = self.kits["claude"]/"claude-side/tp-env.py"
         self.assertEqual(env.read_bytes(), (ROOT/"claude-side/tp-env.py").read_bytes())
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):

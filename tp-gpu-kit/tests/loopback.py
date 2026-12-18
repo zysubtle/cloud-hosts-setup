@@ -209,6 +209,8 @@ def test(previous=None):
             'f25fd79466cc518d2af7aaaefac3e80ca53755175d7fb1e65002c85718f98a3d': 'R2.2.4',
             # R2.2.4 with tp env (12-18), before the gpu-mode Bash check allowed pipes
             'a59cad617360c657270550809062095d03b7ec449315f22aec7297ccd179b79a': 'R2.2.4',
+            # The R2.2.4 tested in a real container (12-18), before the tp run timeout rule was corrected
+            '9319a239a8e1e22043006de08c7d81d6d2ae62260da323eb0d593dfbac86f27f': 'R2.2.4',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
