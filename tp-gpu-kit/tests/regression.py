@@ -499,6 +499,10 @@ class Audit(unittest.TestCase):
         # Missing packages are installed with tp env, not by asking the administrator first.
         for text in ("requirements.txt", "apt.txt", "tp env --check", "tp env --yes", "tp-env.lock"):
             self.assertIn(text, self.u.CLAUDE_BLOCK)
+        # gpu mode: read-only commands may be joined with |, which tp run, tp bg and tp sh may not use.
+        for text in ("`|` 接起來", "`tp log`、`tp ps`", "`2>&1`、`2>/dev/null`", "`tp run`、`tp bg`、`tp sh` 不接 `|`",
+                     "`sort -o`、`find -exec`、`sed -i`"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
         env = self.kits["claude"]/"claude-side/tp-env.py"
         self.assertEqual(env.read_bytes(), (ROOT/"claude-side/tp-env.py").read_bytes())
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):

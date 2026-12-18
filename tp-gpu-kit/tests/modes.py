@@ -497,7 +497,7 @@ class Modes(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.event(cmd), {})
         for cmd, why in (('tp run "echo $HOME"', "單引號"), ("echo `id`", "單引號"), ("ls $HOME", "單引號"),
-                         ("tp ps | sh", "; & |"), ("tp run 'x' 2>&1", "; & |"), ("(tp ps)", "; & |"),
+                         ("tp ps | sh", "只能連接唯讀指令"), ("tp run 'x' 2>&1", "不加轉向"), ("(tp ps)", "( ) 串接"),
                          ("tp ps\npytest", "換行"), ("tp run \\\n x", "換行"), ("tp run 'open", "引號"),
                          ("./tp run x", "tp run"), ("FOO=1 tp ps", "tp run"),
                          ("git rebase -x make HEAD~1", "tp run"), ("git rebase --exec=make HEAD~1", "tp run"),
@@ -506,6 +506,100 @@ class Modes(unittest.TestCase):
                 result = self.event(cmd)
                 self.assertEqual(result["permissionDecision"], "deny")
                 self.assertIn(why, result["permissionDecisionReason"])
+
+    def test_gpu_reads_pipes_and_redirects(self):
+        """Read-only commands, | between them, and 2>&1 or 2>/dev/null pass in gpu mode.
+
+        Options that write a file or start a program do not, nor tp in a pipe or with a redirect.
+        """
+        self.mode("gpu")
+        ctx = self.event()["additionalContext"]
+        for text in ("| 連接唯讀指令", "tp log、tp ps", "2>&1、2>/dev/null"):
+            self.assertIn(text, ctx)
+        allowed = (
+            "sha256sum tp-env.lock", "sha1sum a", "sha512sum a", "md5sum a b", "b2sum a", "cksum a", "cmp a b",
+            "diff -u a b", "diff -ru old new", "diff -Lold -Lnew a b", "realpath ../x", "readlink -f x",
+            "basename a/b.py", "dirname a/b.py", "date -Iseconds", "id", "whoami", "uname -a", "hostname",
+            "nproc", "free -h", "uptime", "ps aux", "cut -d, -f1 a.csv", "tr a-z A-Z", "nl a.py", "tac log",
+            "jq .version package.json", "find . -name '*.py' -newer x", "sort -k2,2n -t, a.csv", "sort -to a",
+            "uniq -c a", "uniq -f 2 a", "sed -n '10,20p' a.py", "sed -n 5p a.py", "sed -n '$p' a.py",
+            "sed -n '1,3p;10,$p' a b", "file a.bin", "rg --pretty x", "rg --no-pre x",
+            "grep -rn x src 2>/dev/null", "ls 2> /dev/null", "rm -rf build 2>/dev/null", "git status 2>&1",
+            "cat a.py | grep -n def | head -20", "grep x a|wc -l", "find . -name '*.py' | sort | uniq -c",
+            "sha256sum a | cut -c1-16", "ps aux | grep python", "jq -r .x a.json | sort -u",
+            "ls 2>/dev/null | head", "grep x a 2>&1 | head", "grep '2>&1' a", "grep -n 'a|b' x | head",
+            "git log --oneline | head -20", "git -C . --no-pager diff | head", "git show HEAD:a.py | sed -n '1,5p'",
+            "git ls-files | wc -l", "git blame a.py | head", "git rev-parse HEAD | cut -c1-7",
+            "tp log learn 200 | grep -i error", "tp ps | head -5", "tp ps|grep GPU",
+            "tp run 'python a.py 2>&1 | tail -20'")
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        option, pipe, tp, operator = "會寫入檔案或執行其他程式", "只能連接唯讀指令", "tp 指令不加轉向", "轉向只接受"
+        denied = (
+            ("sort -o out a", option), ("sort -ro out a", option), ("sort -oout a", option),
+            ("sort --out=x a", option), ("sort --output x a", option), ("sort --compress-prog=sh a", option),
+            ("sort --co=sh a", option), ("sort -T /tmp a", option), ("diff -l a b", option), ("diff -rl a b", option),
+            ("diff --pag a b", option), ("diff --paginate a b", option), ("file -C -m magic", option),
+            ("file --comp -m magic", option), ("find . -delete", option), ("find . -name x -exec rm {} +", option),
+            ("find . -execdir sh \\;", option), ("find . -ok rm {} \\;", option), ("find . -okdir rm {} \\;", option),
+            ("find . -fprint x", option), ("find . -fprint0 x", option), ("find . -fprintf x %p", option),
+            ("find . -fls x", option), ("sed -i s/a/b/ a.py", option), ("sed -n 1p -i a.py", option),
+            ("sed -i -n 1p a.py", option), ("sed -n '1e sh' a", option), ("sed -n '1w out' a", option),
+            ("sed -n -e 1p a", option), ("sed 's/a/b/' a", option), ("sed -n 1p -- a", option),
+            ("uniq a b", option), ("uniq -c a b", option), ("uniq -f2 a b", option), ("uniq - out", option),
+            ("uniq -- -a -b", option), ("uniq *.txt", option), ("uniq -c log{1,2}", option), ("uniq a?", option),
+            ("rg --pre=cat x", option), ("rg --pre cat x", option),
+            ("rg --pre-glob '*' x", option), ("rg --hostname-bin=sh x", option),
+            ("cat a | sort -o x", option), ("cat a | sed -i 1d", option), ("cat a | find . -delete", option),
+            ("tp ps | sh", pipe), ("cat a | python3 x.py", pipe), ("cat a | bash", pipe), ("cat a | xargs rm", pipe),
+            ("ls | tee out", pipe), ("git push | cat", pipe), ("git branch | cat", pipe), ("git commit | cat", pipe),
+            ("mkdir x | cat", pipe), ("cd src | ls", pipe), ("cat a | rm b", pipe),
+            ("python a.py | head", "專案程式"), ("echo x | cat", "專案程式"), ("./run | grep x", "專案程式"),
+            ("tp run 'x' | tail", tp), ("tp sh 'ls' | head", tp), ("tp bg a 'x' | cat", tp),
+            ("tp wait learn | tail", tp), ("tp sync | tail", tp), ("cat x | tp run 'python -'", tp),
+            ("tp ps | tp ps", tp), ("tp run 'x' 2>&1", tp), ("tp run 'x' 2>/dev/null", tp),
+            ("tp log x 2>&1 | grep e", tp), ("tp ps 2>/dev/null", tp),
+            ("ls 2>/dev/null.txt", operator), ("ls 2>&3", operator), ("ls 2>&10", operator),
+            ("ls 2>&1x", operator), ("ls >/dev/null", operator), ("ls 1>/dev/null", operator),
+            ("ls &>/dev/null", operator), ("ls > out", operator), ("ls 2> out", operator), ("ls 2>>/dev/null", operator),
+            ("a2>&1", operator), ("ls \\ 2>&1", operator), ("cat <(ls)", operator), ("ls || true", operator),
+            ("ls |& head", operator), ("ls & head", operator), ("ls |", operator), ("| ls", operator),
+            ("ls | | wc", operator), ("2>&1", operator))
+        for cmd, why in denied:
+            with self.subTest(cmd=cmd):
+                result = self.event(cmd)
+                self.assertEqual(result["permissionDecision"], "deny")
+                self.assertIn(why, result["permissionDecisionReason"])
+        # Read-only commands may read the mode store, also through a pipe; nothing else may touch it.
+        for cmd in ("cat ~/.config/tp/modes.json | jq .", "ls -la ~/.config/tp 2>/dev/null",
+                    "grep -c gpu ~/.config/tp/modes.json | head", "find ~/.config/tp -type f"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        for value in ("gpu", "local"):
+            self.mode(value)
+            for cmd in ("cat a | python3 ~/.local/bin/tp-env.py env", "sort -o ~/.config/tp/modes.json x",
+                        "find ~/.config/tp -delete", "uniq x ~/.config/tp/modes.json",
+                        "cat x | sed -i s/gpu/local/ ~/.config/tp/modes.json"):
+                with self.subTest(mode=value, cmd=cmd):
+                    self.assertIn("tp mode", self.event(cmd)["permissionDecisionReason"])
+            with self.subTest(mode=value):
+                self.assertIn("tp 程式", self.event("cat x | rm ~/.local/bin/tp")["permissionDecisionReason"])
+        # local: tp stays off in a pipe too; everything else runs here as before.
+        for cmd in ("tp ps | head", "tp log learn | tail", "cat x | tp sync"):
+            with self.subTest(mode="local", cmd=cmd):
+                self.assertIn("禁止連線", self.event(cmd)["permissionDecisionReason"])
+        for cmd in ("python3 a.py | head", "sort -o out a", "cat a | sed -i 1d", "make 2>&1 | tail"):
+            with self.subTest(mode="local", cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        # Broken mode store: only what both local and gpu allow.
+        self.db.write_text("{")
+        for cmd in ("cat a.py | grep -n def | head", "git log --oneline | head", "sha256sum a", "ls 2>/dev/null"):
+            with self.subTest(mode="broken", cmd=cmd):
+                self.assertEqual(self.event(cmd), {})
+        for cmd in ("tp ps | head", "sort -o out a", "cat a | python3 x.py", "tp run 'x' 2>&1", "make 2>&1 | tail"):
+            with self.subTest(mode="broken", cmd=cmd):
+                self.assertIn("modes.json", self.event(cmd)["permissionDecisionReason"])
 
     def test_mode_change_text_is_manual_in_every_mode(self):
         commands = ("cd . && tp mode auto", "sh -c 'tp mode gpu'", "script -qc \"tp mode local\" /dev/null",

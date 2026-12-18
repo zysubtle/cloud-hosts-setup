@@ -4,6 +4,8 @@ R2.2.4 改了 Claude 角色、跳板角色和构建机角色。Claude 角色：`
 
 Claude 角色 12-18 另加 `tp env`：项目要用的软件写在项目根目录的 `requirements.txt`（PyPI 套件，只接受 wheel）和 `apt.txt`（Ubuntu 套件），执行 `tp env`。Claude 服务器照容器现有的版本解析、下载并核对 SHA-256，传到容器，以普通用户装成这个项目自己的环境（不跑套件的维护脚本、去掉 setuid 和 setgid），装好后先检查（动态函式库、套件版本和 import、`pip check`、gcc 编译执行小程序、项目的 `tp-env-check.sh`），都通过才使用，`tp run`、`tp bg`、`tp sh` 自动使用；没通过时删掉新环境，原有的环境不动。会和容器原有的套件冲突，或要的 CUDA 比容器的 GPU 驱动新时，不下载、先说明。不改镜像、VM 和防火墙，容器仍不能上网，也不用再请管理员加装。Claude 服务器需要 `python3-pip` 并能连到 PyPI 和 Ubuntu 套件库。
 
+Claude 角色 12-18 稍后又放宽了 `gpu` 模式的 Bash 检查：只读命令增加 `sha256sum`、`cmp`、`diff`、`find`、`sort`、`uniq`、`jq`、`sed -n '10,20p'` 等，会写文件或执行程序的选项（如 `sort -o`、`find -exec`、`sed -i`）仍会被拒绝；只读命令之间可以用 `|` 连接，最前面也可以是 `tp log`、`tp ps` 或 `git log`、`git diff` 这类查阅用的 Git；`tp` 以外的命令可以加 `2>&1`、`2>/dev/null`。`tp run`、`tp bg`、`tp sh` 仍不接 `|`：后面的命令先结束时，会连带停掉容器里的程序。CLAUDE.md 规则一并更新。
+
 跳板角色：从 Claude 服务器的来源 IP 只能登录转送账号 `tp-relay`，跳板机的其他账号（包括 root）都不接受从那里登录。设置写在 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf`，写入后用 `sshd -t` 和实际生效的 `AllowUsers` 检查，不通过就还原；检查通过后重新载入 sshd，确认成功才算完成，失败时明确报错，再执行一次会再试。`00-tp-relay.conf` 不变。
 
 构建机角色：缺 Docker 或账号还不能用 Docker 时，`python3 -I gpu-side.py build` 说明缺什么后停下；在 Ubuntu 22.04、24.04 改用 `sudo` 执行一次，脚本列出要做的事，问过才从 Docker 官方软件源安装 Docker 和 Buildx、启动服务、把账号加进 docker 群组，做完请重新登录，再不用 sudo 构建。完整构建前先确认磁盘至少 12 GiB 可用、连得到 Docker Hub、PyPI 和 download.pytorch.org。构建出的镜像与 R2.2.2 相同。
@@ -22,7 +24,7 @@ R2.2.3 调整了数据的放置和传输规则：数据集放在 GPU 端，Claud
 4. 从 R2.2.1 或更早版本升级、GPU 宿主机是 Ubuntu 22.04 时，之后开 VM 维护连接请改用 `README-IT.md`「VM 的維護連線」中的命令（第一个网站写两次）。旧命令会让 VM 里的 `apt update` 连不上 archive.ubuntu.com。
 5. 从 R2.2.2 或更早版本升级时，已经导入共用 `/data` 的数据集没有文件清单，`tp data --verify` 无法逐一核对：请 GPU 管理员先确认内容是正确的版本，再照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步补上，并把摘要值告诉在用的同事。GPU 角色包不用更新。
 6. 跳板管理员在新 `tp-jump.zip` 解压后的 `tp-gpu-kit` 目录执行一次 `sudo python3 -I claude-side.py jump`。设置都做完的跳板机会补上 `/etc/ssh/sshd_config.d/00-tp-claude-source.conf` 并检查，不用重贴代码，同事不用重新开通。之后从 Claude 服务器的 IP 不能再登录跳板机的其他账号，已经连着的会话不受影响。
-7. 已经部署 R2.2.4、要用 12-18 加入的 `tp env` 时，照第 1、2 步换上新的 `tp-claude.zip`（在独立新目录解压），要用的同事重新执行个人安装；Claude 服务器先装好 `python3-pip`（`手冊-Claude伺服器.md`「套件環境（tp env）」）。其他角色包不变。
+7. 已经部署 R2.2.4 的，照第 1、2 步换上新的 `tp-claude.zip`（在独立新目录解压），同事重新执行个人安装，就能用 12-18 加入的 `tp env` 和放宽后的 `gpu` 模式 Bash 检查；12-18 已经换上先发那版（SHA-256 `a59cad61…`，只有 `tp env`）的也要再换一次。要用 `tp env` 时 Claude 服务器先装好 `python3-pip`（`手冊-Claude伺服器.md`「套件環境（tp env）」）。其他角色包不变。
 
 ## 项目要用的软件
 

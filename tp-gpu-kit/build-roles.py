@@ -111,6 +111,8 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 新增 `tp env`：專案要用的軟體不必再請管理員加進映像。寫在專案根目錄的 requirements.txt（PyPI 套件）和 apt.txt（Ubuntu 套件），由這台下載、核對 SHA-256 後傳到容器，裝成這個專案自己的套件環境；`tp run`、`tp bg`、`tp sh` 自動使用，確切版本記在 tp-env.lock。12-18 起裝好後先在容器裡檢查（動態函式庫、版本、import、pip check、gcc 編譯執行，以及專案自己的 tp-env-check.sh），沒通過就刪掉新環境、原有的環境不變；torch 等套件要的 CUDA 比 GPU 驅動新時在下載前停下。這台要能連到 PyPI 和 Ubuntu 套件庫，並有 pip 22.3 以上（Ubuntu 24.04 的 python3-pip 即可）。說明見下方「專案要用的軟體」。GPU 伺服器、VM、映像、Switch 和跳板都不變；已經裝好的同事重新執行個人安裝程式就能使用。
 
+gpu 模式的 Bash 檢查放寬：唯讀指令增加 sha256sum、cmp、diff、find、sort、uniq、jq、`sed -n '10,20p'` 等（會寫檔或執行程式的選項，如 sort -o、find -exec、sed -i，仍會被擋下），唯讀指令之間可以用 `|` 接起來，最前面也可以是 tp log、tp ps 或 git log、git diff 這類查閱用的 Git；tp 以外的指令可以加 2>&1、2>/dev/null。tp run、tp bg、tp sh 仍不接 `|`，後面的指令先結束時會連帶停掉容器裡的程式。CLAUDE.md 的規則一併更新，已經裝好的同事重新執行個人安裝程式就會換上。
+
 個人安裝程式的安裝前檢查沒有通過時（例如以前安裝留下的 `~/.ssh/config.bak-tp-gpu`），會說出是哪個檔案、為什麼和處理方法。檢查本身不變，已經裝好的同事不用重新安裝。
 
 從 R2.2.2 以前升級的，另見 R2.2.3 的變動：上傳和 `tp pull` 取消大小上限，新增 `tp import-script` 和 `tp data --verify`（說明見下方「要用資料集時」）。
