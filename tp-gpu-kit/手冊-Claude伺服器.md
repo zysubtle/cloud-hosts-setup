@@ -32,7 +32,16 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 - 能用 HTTPS 連到 PyPI（`pypi.org`、`files.pythonhosted.org`）、Launchpad（`launchpad.net`、`launchpadlibrarian.net`），以及這台 apt 設定的套件庫。同事在 `requirements.txt` 用 `--index-url` 指定的 https 套件庫（只能一個，例如 PyTorch 的 `https://download.pytorch.org/whl/cu126`）也要連得到。下載時的 User-Agent 是 `tp-env`，不帶帳號資料。
 - 磁碟：每位同事下載的檔案放在自己的 `~/.cache/tp/env`，60 天沒用到的自動刪除；下載後這台的磁碟會剩不到 1 GB 時，`tp env` 會拒絕。
 
-測試：在已同步的測試專案（`gpu` 模式）寫 `apt.txt`（兩行：`gcc`、`libc6-dev`）、`requirements.txt`（內容 `numpy==2.3.5`）和 `tp-env-check.sh`（內容 `python -c "import torch; assert torch.cuda.is_available()"`），請 Claude 執行 `tp env --check`，應列出要裝的套件和大小，不下載、不傳送；再執行 `tp env`，應印出「檢查環境：…用 gcc 編譯並執行小程式」「執行專案的 tp-env-check.sh」「套件環境已就緒」並產生 `tp-env.lock`；GPU 驅動讀不到時會多一行注意。接著 `tp run "gcc --version"` 應印出 gcc 13，`tp run "python3 -c 'import numpy; print(numpy.__version__)'"` 應印出 2.3.5。在 `requirements.txt` 加一行註解後執行 `tp run "true"`，應被拒絕並提示先執行 `tp env`。再把 `apt.txt` 的 `libc6-dev` 刪掉、執行 `tp env`，應印出「gcc 編譯一個小程式失敗」和「apt.txt 要再加 libc6-dev」、結束碼 1，`tp-env.lock` 不變；把 `libc6-dev` 和 `requirements.txt` 改回後再執行 `tp env`，應印出「容器裡已經裝好這個環境」。
+測試（12-18 在實際的容器照下面的步驟跑過）：在已同步、沒有敏感資料的測試專案（`gpu` 模式）請 Claude 依序執行。要確認 `tp-env.lock` 有沒有變，前後各執行一次 `sha256sum tp-env.lock` 比對。
+
+1. 寫三個檔：`requirements.txt` 固定一個和映像不同的 numpy 版本（例如 `numpy==2.3.4`）；`apt.txt` 寫一個映像沒有的 Ubuntu 套件（例如 `qemu-system-arm`）；`tp-env-check.sh` 寫兩行，第一行 `python -c "import numpy, torch; assert numpy.__version__ == '2.3.4', numpy.__version__; assert torch.cuda.is_available()"`（實際用一次 GPU），第二行 `qemu-system-arm --version`。
+2. `tp env --check`：應列出要裝的套件、要下載和傳送多少，最後說「未下載、未傳送、未安裝」。
+3. `tp env`：應印出 qemu 的版本和「套件環境已就緒」，產生 `tp-env.lock`。`tp run "python -c 'import numpy; print(numpy.__version__)'"` 應印出 2.3.4；`tp sh "find .tp/env -perm /6000"` 應沒有輸出（環境裡沒有 setuid、setgid 的檔案）。
+4. 把 `requirements.txt` 改成 `numpy==2.3.2`，`tp-env-check.sh` 不改：`tp run "true"` 應停下（結束碼 3），說「先執行 tp env，未執行」。`tp env` 應印出 `AssertionError: 2.3.2`、不印 qemu 的版本（第一行失敗就停下），說「新環境沒通過檢查，已刪除（容器裡原有的環境沒動）」，並提示把清單改回上次 `tp env` 成功時的內容，結束碼 1；`tp-env.lock` 不變。
+5. 把 `requirements.txt` 改回 `numpy==2.3.4`：`tp env` 應說「tp-env-check.sh：上次已經通過」「容器裡已經裝好這個環境」，不重裝。
+6. 在 `tp-env-check.sh` 的兩行中間加一行 `python -c "import sys; sys.exit(3)" | cat`（管線前面的指令失敗、最後一個成功）：`tp env` 應說「容器裡的這個環境沒通過檢查（環境和它的檢查記錄都沒改）」，結束碼 1，`tp-env.lock` 不變。刪掉這一行後 `tp env` 應說「上次已經通過」。
+
+`tp env` 內建的 gcc 檢查（編譯並執行一個小程式，缺 `libc6-dev` 時提示加進 `apt.txt`）只在 `tp env` 把 gcc 裝進環境時才做，也就是 `apt.txt` 列了 `gcc`、映像沒有 gcc。映像已經有 gcc 時（12-18 測試的映像就是這樣），`tp env --check` 把 gcc 列在「容器原有，不用裝」，不做這項。這項目前只在這台的自動測試裡跑過。
 
 ## 初次部署
 

@@ -58,7 +58,22 @@ diff -r packages ../review-r224
 | 交互和传输 | 终端输入、初始尺寸、退出后本地终端恢复、自定义 Python 命令、返回码、前后台执行、等待、日志、8192 字节 SFTP 往返、rsync 同步与排除、上传和拉回、`tp data` 的文件数和大小、`tp data --verify` 读不到数据集时结束码 2 均通过。经真实 SSH 由 Claude Code 环境（有 `CLAUDECODE`、没有终端）直接上传 1 GiB，不询问、不显示进度；传完后 `--check` 显示待传 0 bytes；在终端执行时显示进度。模拟后端停机和跳板通道中断时也检查了错误输出。 |
 | 跳过 | 无。本次环境允许 AF_UNIX 套接字，已实测 SSH 连接复用。`tests/env.py` 的联网部分默认跳过，本次另外设 `TP_ENV_NETWORK=1` 实际跑过一次（见上）。 |
 
-回环测试使用临时账号目录、测试密钥和回环地址。临时 SSH 服务启用 `StrictModes yes`，测试文件放在测试账号家目录下的临时子目录，执行完自动清理。额外用普通 Python 验证了包含嵌套引号的 `tp run` 命令。测试没有部署 GPU、虚拟机、VPN、Docker 或实际防火墙。`tp env` 的容器端在这台执行（经假的 ssh 或回环 SSH），没有在真实的容器镜像里跑过。使用模拟事件调用安装后的 Hook，未启动真实 Claude Code。
+回环测试使用临时账号目录、测试密钥和回环地址。临时 SSH 服务启用 `StrictModes yes`，测试文件放在测试账号家目录下的临时子目录，执行完自动清理。额外用普通 Python 验证了包含嵌套引号的 `tp run` 命令。测试没有部署 GPU、虚拟机、VPN、Docker 或实际防火墙。`tp env` 的容器端在这台执行（经假的 ssh 或回环 SSH）。使用模拟事件调用安装后的 Hook，未启动真实 Claude Code。这些自动测试以外，12-18 另在真实的容器和 Claude Code 会话里手动测过一次，见下一节。
+
+## 12-18 真实容器测试
+
+测法：Claude 服务器装 12-18 第二版 Claude 包（上面 `SHA256SUMS` 里的 `tp-claude.zip`；装好的 `tp`、`tp-mode.py`、`tp-env.py` 与包里的逐字节相同），在一个真实的 Claude Code 会话里由 Claude 执行 `tp`，经正式的跳板机和 Switch 连到 GPU 服务器 VM 里的一个容器。容器镜像是 Ubuntu 24.04、Python 3.12，自带 numpy 2.3.5、gcc 13 和 libc6-dev，GPU 可用。测试项目没有敏感资料、不是 Git 项目，用 `gpu` 模式：`requirements.txt` 固定一个和镜像不同的 numpy 版本；`apt.txt` 写 `qemu-system-arm`（连同依赖要装 34 个 Ubuntu 套件）；`tp-env-check.sh` 两行，先断言 numpy 是 2.3.4 而且 `torch.cuda.is_available()`，再执行 `qemu-system-arm --version`。容器里原有一个先发那版（`BUILDER` 2）装好的环境。结果都和预期相同：
+
+1. 安装步骤改版：换包后 `tp run` 停下（结束码 3），说要先执行 `tp env`。当时 `requirements.txt` 是 2.3.3，`tp-env-check.sh` 却断言 2.3.4。`tp env` 沿用 `tp-env.lock`，用容器里已有的文件在新目录重装（下载、传送都是 0），`tp-env-check.sh` 第一行印出 `AssertionError: 2.3.3`，第二行没有执行，新环境删掉。先发那版的环境不能沿用，所以只说在 `tp env` 成功之前 `tp run`、`tp bg` 不会执行，不提示改回清单。结束码 1，`tp-env.lock` 不变，旧环境还在，`tp run` 仍停下。
+2. 改成 2.3.4：执行 `tp env` 之前 `tp run` 停下。`tp env` 装好、检查通过（印出 qemu 的版本），更新 `tp-env.lock`，先发那版的旧环境被清掉。`tp run` 读到 numpy 2.3.4、CUDA 可用，`tp bg` 也用这个环境。
+3. 改成 2.3.2：`tp env --check` 列出要下载、传送 15.9 MB（1 个文件）。`tp env` 从 PyPI 下载、核对校验值、传进容器，`tp-env-check.sh` 第一行失败、第二行没有执行，新环境删掉。这次容器里有原来的环境可以退回，所以提示把清单改回上次成功时的内容（`git checkout`）。结束码 1，`tp-env.lock` 不变，原来的环境仍是唯一的环境；`tp run` 停下，`tp sh` 提示后用原来的环境。改回 2.3.4 后 `tp env` 说上次已经通过、已经装好，不重装，`tp run` 照旧。
+4. 在已经装好的环境上，在 `tp-env-check.sh` 两行中间加一行 `python -c "…sys.exit(3)" | cat`（管道前面的命令失败、最后一个成功）：`tp env` 重跑检查，没通过，说环境和检查记录都没改，结束码 1，`tp-env.lock` 不变，`tp run` 停下。删掉这一行后 `tp env` 说上次已经通过。
+5. 在 `apt.txt` 加 `gcc`、`libc6-dev` 后执行 `tp env --check`：两个都列为容器原有、不用装。这个镜像已经有 gcc，所以内建的 gcc 编译检查不会做。没有安装，`apt.txt` 随即改回。
+6. 在容器里 `find .tp/env -perm /6000` 没有结果。
+7. 日常命令：`tp run` 传回程序的结束码（7），程序的 255 回报成 254 并说明原因；停掉执行中的 `tp run`，容器里的程序也停了。`tp bg` 加 `tp wait`：成功时结束码 0，出错时结束码 4，1 分钟没有输出时说可能卡住了（结束码 124）。`tp kill` 后 `tp wait` 说已停止（结束码 3），再 `tp kill` 说已经没有在执行，容器里没有留下程序。`tp pull` 拉回 `outputs/` 的文件，拉同步的文件被拒绝（结束码 2）。`tp push` 上传 `data/` 里 2282 字节的文件，容器里的 SHA-256 相同，`tp data` 列出 1 个文件、2282 字节。本机删掉一个已同步的文件后，`tp prune` 只列出它；`tp prune --yes` 删掉以后，再 `tp prune` 没有多出来的文件，套件环境没动。
+8. Hook：`gpu` 模式下 `sha256sum 文件`、`cat 文件 | grep x`、`tp log <名称> | grep x`、`tp ps | head`、`grep … 2>&1` 放行；`cat 文件 | python3 -c …`、`sort -o 输出 文件`、`tp run '…' | tail`、`ls > 文件`、`ls; pwd` 拒绝并说明原因，没有产生文件。`local` 模式的项目里 `tp import-script … | head` 拒绝，`cat 文件 | grep x` 放行。`gpu` 模式的 SessionStart 提示是新版的文字。
+
+没测到的：`tp env` 把 gcc 装进环境时的编译检查和缺 `libc6-dev` 的提示；环境里的程序缺函式库时的提示；CUDA 比驱动新时停下；超过 500 MB 要 `--yes`；`--index-url`；镜像重建或加装套件以后；还没有 `tp-env.lock` 时第一次就失败；检查中途被停止；同时执行两个 `tp env`；连不上（结束码 255、`tp up`）；交互式 `tp sh`；大文件上传。只用了一个账号、一个容器。GPU 服务器、VM、Switch、跳板机的安装脚本和 `distribute.py` 这次都没有执行。
 
 ## 执行位置的现场验收
 
@@ -83,11 +98,11 @@ diff -r packages ../review-r224
 - 已经导入 `/data` 的数据集没有文件清单，`tp data --verify` 无法核对，请 GPU 管理员照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步补上。`--verify` 要读完整个数据集，数据很大时要很久，期间占用 VM 的磁盘读取。它确认容器里的文件和管理员导入、回复的是同一份，版本是否正确仍靠官方来源和校验值。
 - `tp import-script` 生成的脚本未在真实的 GPU 服务器和 VM 上执行。测试环境是 curl 8.5.0 和 GNU tar 1.35，Ubuntu 22.04 宿主机是 curl 7.81 和 GNU tar 1.34，用到的选项在两边都有。首次使用请用小型公开文件演练。
 - GPU 宿主机为 Ubuntu 22.04 时，可先执行 `ssh -G -o PermitRemoteOpen='a.example:1 b.example:2' localhost | grep -i permitremoteopen`，只列出 `b.example:2` 就是会漏掉第一项的版本。R2.2.2 的维护命令把第一个网站写两次，对新旧版本都正确。VM 里 `apt update` 是否成功以现场结果为准。
-- Hooks 只用模拟事件测试过。请在真实的 Claude Code 会话里确认上面“执行位置”各项的拒绝和放行。Hooks 和终端检查用来减少误操作，不是安全边界：`local` 模式下 Claude 仍能在本机执行任意程序，刻意改写或绕道仍可能改动模式设置。12-18 第二版放宽的查阅命令，选项检查按 Ubuntu 24.04 的 GNU coreutils、findutils、sed、diff 和 ripgrep 14 写成；Claude 服务器的这些工具换成别的实现时，请先在真实会话里确认。
+- Hooks 的自动测试用模拟事件。12-18 在一个真实的 Claude Code 会话里确认过一部分（见「12-18 真实容器测试」第 8 项）；其他各项（例如让 Claude 执行 `tp mode`、编辑 `~/.config/tp`、在家目录打开）仍请在真实会话里照上面“执行位置”确认。Hooks 和终端检查用来减少误操作，不是安全边界：`local` 模式下 Claude 仍能在本机执行任意程序，刻意改写或绕道仍可能改动模式设置。12-18 第二版放宽的查阅命令，选项检查按 Ubuntu 24.04 的 GNU coreutils、findutils、sed、diff 和 ripgrep 14 写成；Claude 服务器的这些工具换成别的实现时，请先在真实会话里确认。
 - 安装前先在管理电脑运行外层分发工具的只读预检。主机名与角色由管理员核对，程序无法识别全部别名、NAT 及自定义代理关系。
 - 构建机使用 Linux amd64 的 Docker 引擎。记录导出的共用镜像 SHA-256。镜像单独交接，不要放进 GPU 角色的程序目录。
 - 构建机用 sudo 补齐 Docker 的流程只用模拟测试过，没有在真实机器上安装过 Docker。第一次请在全新的 Ubuntu 22.04 或 24.04 上执行，确认列出的项目、`docker version` 和重新登录后的提示。网络检查只测得到 `https_proxy` 这类环境变量里的 proxy，proxy 只设在 Docker 里时会显示连不到，这时可以回答 y 继续。
-- `tp env` 只在这台（Ubuntu 24.04、Python 3.12）用假的 ssh 和回环 SSH 测过，容器端的安装没有在真实的镜像和 VM 里执行过。Claude 服务器要和容器同为 Ubuntu 24.04 amd64、Python 3.12，装好 `python3-pip`（pip 22.3 以上），新服务器先 `sudo apt update`，并能连到 PyPI、files.pythonhosted.org、这台设定的 Ubuntu 套件库、launchpad.net 和 launchpadlibrarian.net。第一次请用无敏感资料的测试项目，照 `手冊-Claude伺服器.md`「套件環境（tp env）」的步骤验收。环境放在共用的 `/workspace`，装了编译器和中文字体的环境约 1.5 GB，请 GPU 管理员照样留意剩余空间。管理员重建镜像或加装套件后，用到 `tp env` 的项目要重新执行一次（`tp run`、`tp bg` 会停下提示）。需要 root、系统服务或驱动的软件 `tp env` 装不了，仍由管理员处理。装好后的内建检查只证明函式库找得到、套件能 import、gcc 能编译执行小程序；程序实际用 GPU 等要靠项目自己的 `tp-env-check.sh`。CUDA 版本只按套件名称和版本号比对（torch 的 `+cuXXX`、`nvidia-*-cu12`、`cupy-cuda12x` 等），名称里看不出 CUDA 版本的套件不查。
+- `tp env` 的自动测试只在这台（Ubuntu 24.04、Python 3.12）用假的 ssh 和回环 SSH 跑；12-18 另在一个真实容器手动测过，没测到的几项列在「12-18 真实容器测试」。Claude 服务器要和容器同为 Ubuntu 24.04 amd64、Python 3.12，装好 `python3-pip`（pip 22.3 以上），新服务器先 `sudo apt update`，并能连到 PyPI、files.pythonhosted.org、这台设定的 Ubuntu 套件库、launchpad.net 和 launchpadlibrarian.net。第一次请用无敏感资料的测试项目，照 `手冊-Claude伺服器.md`「套件環境（tp env）」的步骤验收。环境放在共用的 `/workspace`，装了编译器和中文字体的环境约 1.5 GB，请 GPU 管理员照样留意剩余空间。管理员重建镜像或加装套件后，用到 `tp env` 的项目要重新执行一次（`tp run`、`tp bg` 会停下提示）。需要 root、系统服务或驱动的软件 `tp env` 装不了，仍由管理员处理。装好后的内建检查只证明函式库找得到、套件能 import，以及 `tp env` 装了 gcc 时 gcc 能编译执行小程序（镜像已经有 gcc 时不做这项）；程序实际用 GPU 等要靠项目自己的 `tp-env-check.sh`。CUDA 版本只按套件名称和版本号比对（torch 的 `+cuXXX`、`nvidia-*-cu12`、`cupy-cuda12x` 等），名称里看不出 CUDA 版本的套件不查。
 - VM 首次检查会在本机镜像上运行 GPU 枚举和一个小型 PyTorch CUDA 计算。这里验证的是控制流程，实际硬件通过与否以现场结果为准。安装器仅在两项均成功时记录本次镜像步骤完成。
 - 新用户建容器失败后，先排除 Docker、磁盘或驱动故障，关闭维护连接，再用同一申请码重试。已运行的容器不会仅因重试被重建。若配置清单不符，先核实 VM 版本和部署进度。不要删工作目录、授权文件或进度文件。
 - 旧部署的步骤已记录为完成时，复跑安装脚本不会自动重跑全部步骤。此次测试重点为全新安装，未在已投产系统上执行原地升级。
@@ -97,7 +112,7 @@ diff -r packages ../review-r224
 
 1. 用虚构的可识别标记代替后端地址和资产名称。检查 Claude 端分发包、SITE、ACCESS、用户目录、安装和故障输出。确认没有透传 SWITCH、GRANT 或后端管理凭据。另查旧配置、备份、日志和管理权限。
 2. 确认跳板管理员独立管理。从 Claude 服务器用 `tp-relay` 以外的账号 SSH 登录跳板机，应被拒绝。核对入口、解析、NAT、密钥和转发目标。由管理员检查实际容器的挂载、环境、网络出口、DNS、云元数据访问、维护代理及重启后的防火墙状态。
-3. 用无敏感资料的小型 GPU 项目，完成真实的 `tp sync`、`tp push`、`tp pull`、交互会话、任务、日志和连接复用测试。核对传输结果与排除文件，验证维护期间工作负载停止。
-4. 在测试项目里照 `手冊-Claude伺服器.md`「套件環境（tp env）」验收 `tp env`：`tp env --check` 只列出、不下载；`tp env` 装好后印出内建检查（含 gcc 编译并执行小程序）和项目的 `tp-env-check.sh`（实际用一次 GPU）都通过，`tp run` 里 gcc 和 numpy 的版本正确；清单改了以后 `tp run` 停下；从 `apt.txt` 拿掉 `libc6-dev` 再执行 `tp env` 应没通过并说明要加 `libc6-dev`（结束码 1，`tp-env.lock` 和原有环境不变），放回后直接沿用原有环境。在容器里确认 `find .tp/env -perm /6000` 没有结果，容器的 `/opt`、防火墙没有变化，容器仍不能上网。
+3. 用无敏感资料的小型 GPU 项目，完成真实的 `tp sync`、`tp push`、`tp pull`、交互会话、任务、日志和连接复用测试。核对传输结果与排除文件，验证维护期间工作负载停止。12-18 已用小文件测过 `tp run` 前的同步、`tp push`、`tp pull`、任务和日志（见「12-18 真实容器测试」第 7 项），交互会话、连接复用和维护期间的部分还没测。
+4. 在测试项目里照 `手冊-Claude伺服器.md`「套件環境（tp env）」验收 `tp env`（12-18 已在一个真实容器照这些步骤跑通）：`tp env --check` 只列出、不下载；`tp env` 装好后项目的 `tp-env-check.sh`（实际用一次 GPU）通过，`tp run` 里 numpy 的版本正确；清单改了以后 `tp run` 停下；`tp-env-check.sh` 第一行失败时 `tp env` 没通过（结束码 1，`tp-env.lock` 和原有环境不变）并提示改回清单，改回后直接沿用原有环境；在已经装好的环境上，`tp-env-check.sh` 里管道前面的命令失败也不通过。镜像没有 gcc 时，另在 `apt.txt` 加 `gcc`、`libc6-dev`，确认内建的 gcc 编译检查通过，拿掉 `libc6-dev` 时没通过并说明要加它。在容器里确认 `find .tp/env -perm /6000` 没有结果，容器的 `/opt`、防火墙没有变化，容器仍不能上网。
 5. 单独审查项目、镜像、数据、日志中已有的地点、地址、主机名和资产标签。交互命令可以返回用户有权读取的内容，链路时延也可能提供间接线索。回环测试不能证明在实际环境中完全无法推断位置。
 

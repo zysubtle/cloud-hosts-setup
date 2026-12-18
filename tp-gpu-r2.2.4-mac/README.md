@@ -522,6 +522,6 @@ grep -Fx '4.0' outputs/verify.txt
 
 ## 10. 测试状态
 
-整套只在模拟环境测过：没有连过正式的服务器，也没有用真的 GPU、VM 和正式网络跑过。`distribute.py` 只在 Linux 上演练过，没在真的 macOS 上跑过，也没经过真实的 SSH 连到其他主机。所以第一次一定先做只读预检，先只开通一位用户，验收通过再开通其他人。测试的细节在 `INSTALL-REVIEW.md`。
+测试套件只在模拟环境跑：没有连正式的服务器，也没有用真的 GPU、VM 和正式网络。12-18 另在 Claude 服务器上，经正式的跳板机和 Switch 连到一个真实的容器，手动测过 Claude 端的 `tp`、`tp env` 和一部分 Hook 规则（见 `INSTALL-REVIEW.md`）；GPU 服务器、VM、Switch 和跳板机的安装脚本没有在这次执行。`distribute.py` 只在 Linux 上演练过，没在真的 macOS 上跑过，也没经过真实的 SSH 连到其他主机。所以第一次一定先做只读预检，先只开通一位用户，验收通过再开通其他人。测试的细节在 `INSTALL-REVIEW.md`。
 
 不同版本的总包、分发工具和解压目录不要混用。
