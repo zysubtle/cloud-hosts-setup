@@ -436,9 +436,9 @@ class Env(unittest.TestCase):
                         TP_PROJECT="proj", SSH_TRACE=str(self.trace), TP_ENV_PYTHON=self.base_py,
                         TP_ENV_DPKG=str(self.status))
 
-    def tp(self, *args, code=0, stdin="", timeout=120):
+    def tp(self, *args, code=0, stdin="", timeout=120, tp=TP):
         self.trace.unlink(missing_ok=True)
-        r = sp.run(["/bin/sh", str(TP), *args], cwd=self.project, env=self.env, input=stdin, capture_output=True,
+        r = sp.run(["/bin/sh", str(tp), *args], cwd=self.project, env=self.env, input=stdin, capture_output=True,
                    encoding="utf-8", errors="replace", timeout=timeout)
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, code, f"tp {' '.join(args)}:\n{out}")
@@ -774,7 +774,11 @@ class Offline(Env):
         # A damaged file in the container is deleted, then sent again.
         shutil.rmtree(env)
         damage(self.ccache / "pip" / self.wheel.name)
-        self.assertIn("校驗值不符（已刪除不符的）", self.tp("env", code=1))
+        out = self.tp("env", code=1)
+        self.assertIn("校驗值不符（已刪除不符的）", out)
+        # The lists did not change: nothing to change back, and no environment to fall back on.
+        self.assertIn("套件環境沒有裝好，tp-env.lock 沒改。容器裡也沒有 tp-env.lock 記下的環境可以沿用", out)
+        self.assertNotIn("git checkout", out)
         self.assertFalse((self.ccache / "pip" / self.wheel.name).exists())
         self.assertFalse((env / "ready").exists())
         self.tp("env")
@@ -823,7 +827,7 @@ class Checks(Env):
                  "tp-demo-tool": self.debs[0], "tp-demo-data": self.debs[1], "tp-fake-gcc": self.fakegcc,
                  "tp-needs-lib": self.needs}
 
-        def attempt(label, texts, req=base_req, apt=base_apt, check=None, profile=None):
+        def attempt(label, texts, req=base_req, apt=base_apt, check=None, profile=None, absent=()):
             with self.subTest(label):
                 self.specs(req=req, apt=apt)
                 if check is not None:
@@ -841,6 +845,8 @@ class Checks(Env):
                     print(f"\n--- {label}\n{out}", file=sys.stderr)
                 for text in texts:
                     self.assertIn(text, out, label)
+                for text in (*absent, "git checkout"):
+                    self.assertNotIn(text, out, label)
                 self.assertNotIn("Traceback", out)
                 self.assertNotIn("套件環境已就緒", out)
                 self.assertEqual(self.envs_now(), [good], out)          # the new one is gone, the old one is there
@@ -853,11 +859,13 @@ class Checks(Env):
                 return out
 
         kept = "新環境已刪除，容器裡原有的環境沒動"
-        unchanged = "套件環境沒有更新，tp-env.lock 也沒改；這次沒有動到容器裡原有的環境"
+        # Each new lock is written here first, as if the lists had come with it (from Git): changing the lists back
+        # would not help, as the container has no environment for that lock to go back to.
+        unchanged = "套件環境沒有裝好，tp-env.lock 沒改。容器裡也沒有 tp-env.lock 記下的環境可以沿用"
         attempt("an import fails", [
             "新環境沒通過檢查，已刪除（容器裡原有的環境沒動）", "import tpbroken 失敗", "libtpgone.so.3: cannot open shared object file",
-            "沒猜到哪個 Ubuntu 套件提供這些函式庫（可以在 packages.ubuntu.com 用檔名搜尋）：libtpgone.so.3", unchanged,
-            "git checkout -- requirements.txt apt.txt"], req=base_req + "tpbroken==1.0\n")
+            "沒猜到哪個 Ubuntu 套件提供這些函式庫（可以在 packages.ubuntu.com 用檔名搜尋）：libtpgone.so.3", unchanged],
+            req=base_req + "tpbroken==1.0\n")
         attempt("pip check", ["pip check：tpneedy 1.0 requires tpmissing, which is not installed", unchanged],
                 req=base_req + "tpneedy==1.0\n")
         attempt("pip cannot install a wheel", ["pip 安裝失敗", kept, unchanged], req=base_req + "tpbad==1.0\n")
@@ -871,9 +879,19 @@ class Checks(Env):
         (shadow / "tpdemo-0.5.dist-info/METADATA").write_text("Metadata-Version: 2.1\nName: tpdemo\nVersion: 0.5\n")
         attempt("PYTHONPATH shadows a package", [f"Python 讀到的 tpdemo 是 0.5 版（{shadow}），應該是 1.0", unchanged],
                 apt="tp-demo-tool\n", profile=f"export PYTHONPATH={shadow}\n")
-        attempt("the project's check fails", ["CHECK-FAILS", "tp-env-check.sh 失敗（結束碼 7，輸出在上面）", unchanged,
-                                              "git checkout -- requirements.txt apt.txt tp-env-check.sh"],
+        attempt("the project's check fails", ["CHECK-FAILS", "tp-env-check.sh 失敗（結束碼 7，輸出在上面）", unchanged],
                 apt="tp-demo-tool\n", check="echo CHECK-FAILS\nexit 7\n")
+        # Every line counts, not only the last one: a version check that fails, then a command that works.
+        attempt("a line before the last one fails", [
+            "CHECK-VALUE 42", "tp-env-check.sh 失敗（結束碼 1，輸出在上面）", unchanged],
+            apt="tp-demo-tool\n", absent=["CHECK-AFTER"],
+            check="python -c 'import sys, tpdemo; sys.exit(tpdemo.VALUE != 9 and \"CHECK-VALUE %d\" % tpdemo.VALUE)'\n"
+                  "echo CHECK-AFTER\n")
+        # And every command of a pipeline, not only the last one.
+        attempt("a command in a pipeline fails", [
+            "CHECK-PIPE", "tp-env-check.sh 失敗（結束碼 1，輸出在上面）", unchanged],
+            apt="tp-demo-tool\n", absent=["CHECK-AFTER-PIPE"],
+            check="python -c 'import sys; sys.exit(\"CHECK-PIPE\")' | cat\necho CHECK-AFTER-PIPE\n")
         if self.needs:
             found, unknown = te.lib_packages(["libportaudio.so.2"])
             out = attempt("libraries ldd cannot find", [
@@ -927,6 +945,24 @@ class Checks(Env):
         out = self.tp("env")
         self.assertIn("容器裡已經裝好這個環境", out)
         self.assertEqual(self.python_runs(), 1)
+
+        # The lists change here and tp env resolves them (the container's tpdemo 0.9 meets them, so nothing to
+        # download); the new environment fails its check. The one of the lock is still there: tp env says how to go
+        # back to it, and tp run uses it again once the lists are changed back.
+        (self.project / "apt.txt").unlink()
+        self.specs(req="tpdemo==0.9\n", apt=None)
+        (self.project / "tp-env-check.sh").write_text("echo CHECK-BACK\nexit 5\n")
+        out = self.tp("env", code=1)
+        for text in ("CHECK-BACK", "tp-env-check.sh 失敗（結束碼 5，輸出在上面）", "新環境沒通過檢查，已刪除",
+                     "套件環境沒有更新，tp-env.lock 也沒改；這次沒有動到容器裡原有的環境",
+                     "git checkout -- requirements.txt tp-env-check.sh", "tp run、tp bg 就照舊使用原有的環境"):
+            self.assertIn(text, out)
+        self.assertEqual(self.envs_now(), [good])
+        self.assertEqual((self.project / "tp-env.lock").read_bytes(), saved["tp-env.lock"])
+        (self.project / "tp-env-check.sh").unlink()
+        for n, data in saved.items():
+            (self.project / n).write_bytes(data)
+        self.expect_env(self.tp("run", "python check_env.py"), self.envs / good)
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc to make the programs")
     def test_a_library_in_a_directory_of_its_own(self):
@@ -995,6 +1031,61 @@ class Checks(Env):
         self.assertIn("容器裡已經有這個套件環境，容器的基礎環境變了，重新檢查都通過，更新了檢查記錄", out)
         self.assertIn("CHECK-V2", out)
         self.assertIn("ok", self.tp("run", "echo ok"))
+
+        # Every line counts: a line that fails stops the check, also when the last line works.
+        lock_before = (self.project / "tp-env.lock").read_bytes()
+        activate = (env / "activate.sh").read_bytes()
+        (self.project / "tp-env-check.sh").write_text("echo CHECK-V4\nfalse\necho CHECK-V4-END\n")
+        out = self.tp("env", code=1)
+        for text in ("tp-env-check.sh：容器裡的環境會再執行一次（任何一行失敗都算沒通過）", "CHECK-V4",
+                     "tp-env-check.sh 失敗（結束碼 1，輸出在上面）", "容器裡的這個環境沒通過檢查（環境和它的檢查記錄都沒改）"):
+            self.assertIn(text, out)
+        self.assertNotIn("CHECK-V4-END", out)
+        self.assertEqual((self.project / "tp-env.lock").read_bytes(), lock_before)
+        self.assertEqual((env / "activate.sh").read_bytes(), activate)
+        self.assertIn("在上次 tp env 之後改過", self.tp("run", "true", code=3))
+        (self.project / "tp-env-check.sh").write_text("echo CHECK-V2\n")
+        self.assertIn("ok", self.tp("run", "echo ok"))
+
+        # tp env is updated with new build steps (BUILDER): the environment the lock had is not used any more, and
+        # tp env builds and checks it again from what the container has. A check that fails then does not say to
+        # change the lists back: they did not change, and there is no environment to fall back on.
+        marker = self.home / "check-fails"
+        (self.project / "tp-env-check.sh").write_text(f'test ! -e "{marker}"\necho CHECK-V5\n')
+        self.tp("env")
+        lock_before = (self.project / "tp-env.lock").read_bytes()
+        newer = self.home / "newer"
+        newer.mkdir()
+        for n in ("tp", "tp-mode.py"):
+            shutil.copy(TP.parent / n, newer / n)
+        bumped = f'BUILDER = "{int(te.BUILDER) + 1}"'
+        (newer / "tp-env.py").write_text(HELPER.read_text(encoding="utf-8").replace(f'BUILDER = "{te.BUILDER}"', bumped, 1),
+                                         encoding="utf-8")
+        self.assertIn(bumped, (newer / "tp-env.py").read_text(encoding="utf-8"))
+        newer_tp = newer / "tp"
+        self.assertIn("還沒裝進容器：先執行 tp env，未執行", self.tp("run", "true", code=3, tp=newer_tp))
+        marker.touch()
+        out = self.tp("env", code=1, tp=newer_tp)
+        for text in ("沿用 tp-env.lock 記下的版本", "tp-env-check.sh：新環境裝好、內建檢查通過後執行（任何一行失敗都算沒通過）",
+                     "tp-env-check.sh 失敗（結束碼 1，輸出在上面）", "新環境沒通過檢查，已刪除（容器裡原有的環境沒動）",
+                     "套件環境沒有裝好，tp-env.lock 沒改。容器裡也沒有 tp-env.lock 記下的環境可以沿用",
+                     "在 tp env 成功之前，tp run、tp bg 不會執行"):
+            self.assertIn(text, out)
+        for text in ("CHECK-V5", "git checkout", "照舊使用原有的環境"):
+            self.assertNotIn(text, out)
+        self.assertEqual((self.project / "tp-env.lock").read_bytes(), lock_before)
+        self.assertEqual(self.envs_now(), [env.name])                # only the new one was removed
+        self.assertIn("還沒裝進容器：先執行 tp env，未執行", self.tp("run", "true", code=3, tp=newer_tp))
+        marker.unlink()
+        out = self.tp("env", tp=newer_tp)
+        for text in ("沿用 tp-env.lock 記下的版本", "CHECK-V5", "套件環境已就緒"):
+            self.assertIn(text, out)
+        self.assertNotIn("已更新 tp-env.lock", out)
+        self.assertEqual((self.project / "tp-env.lock").read_bytes(), lock_before)
+        lock_id = json.loads(lock_before)["id"]
+        rebuilt = hashlib.sha256(f"{int(te.BUILDER) + 1}:{lock_id}".encode()).hexdigest()[:16]
+        self.assertEqual(self.envs_now(), [rebuilt])                 # the old one is cleaned up once nothing uses it
+        self.assertIn("ok", self.tp("run", "echo ok", tp=newer_tp))
 
         # Without spec files the check is not used.
         (self.project / "requirements.txt").unlink()
@@ -1069,6 +1160,16 @@ class Checks(Env):
             self.assertNotEqual(te.env_id(lock), first)         # new build steps: new directories, rebuilt and checked
         finally:
             te.BUILDER = builder
+        # A failed build: changing the lists back is suggested only when the lock's environment is there to go back to.
+        names = ["requirements.txt", "tp-env-check.sh"]
+        back = te.build_failed(None, 1, lock, names, True)
+        self.assertIn("git checkout -- requirements.txt tp-env-check.sh", back)
+        self.assertIn("tp run、tp bg 就照舊使用原有的環境", back)
+        stuck = te.build_failed(None, 1, lock, names, False)
+        self.assertIn("容器裡也沒有 tp-env.lock 記下的環境可以沿用", stuck)
+        self.assertIn("在 tp env 成功之前，tp run、tp bg 不會執行", stuck)
+        self.assertNotIn("git checkout", stuck)
+        self.assertIn("沒有建立 tp-env.lock", te.build_failed(None, 1, None, names, False))
         need = te.cuda_needed([{"name": n, "version": v} for n, v in (
             ("torch", "2.7.1+cu126"), ("nvidia-cuda-runtime-cu12", "12.8.90"), ("nvidia-cuda-runtime", "13.0.96"),
             ("cupy-cuda12x", "13.6.0"), ("jax-cuda12-plugin", "0.7.2"), ("nvidia-cublas-cu12", "12.8.4.1"),

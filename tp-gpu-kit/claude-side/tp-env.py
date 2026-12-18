@@ -9,7 +9,8 @@ to the container (<TP_BASE>/.tp-cache/env) and builds the project's own environm
 Ubuntu packages are unpacked into root/ without running their maintainer scripts and without
 root rights. Nothing else in the container changes and the GPU server is not touched.
 A new environment is checked before anything uses it (libraries, versions, imports, pip check,
-gcc, and the project's own tp-env-check.sh if it has one); if it fails it is removed again and
+a gcc that tp env installed, and the project's own tp-env-check.sh if it has one, where any line
+or command of a pipeline that fails fails the check); if it fails it is removed again and
 the environment in use stays as it was. Wheels built for a newer CUDA than the container's GPU
 driver supports stop tp env before anything is downloaded.
 tp-env.lock records the exact versions and checksums; it belongs in Git.
@@ -35,11 +36,11 @@ import urllib.request
 import zlib
 
 FORMAT = 1
-BUILDER = "2"               # bump when the container-side build or its checks change: environments are rebuilt
+BUILDER = "3"               # bump when the container-side build or its checks change: environments are rebuilt
 LOCK = "tp-env.lock"
 REQ = "requirements.txt"
 APT = "apt.txt"
-CHECK = "tp-env-check.sh"   # optional: the project's own check, run in every new environment before it is used
+CHECK = "tp-env-check.sh"   # optional: the project's own check, run with bash -e -o pipefail in every new environment
 SPECS = (REQ, APT)
 MB = 1024 * 1024
 CHECK_MAX = 64 * 1024
@@ -941,7 +942,9 @@ def run_check():
         f.write(A["check"])
     say("執行專案的 tp-env-check.sh（用這個環境，在空的暫存資料夾）…")
     try:
-        rc, _ = in_env(["bash", path], 600, False)
+        # -e: a line that fails stops the script and fails the check; pipefail: so does any command of a pipeline.
+        # Plain bash would report only the last line, so a failed assert followed by a command that works would pass.
+        rc, _ = in_env(["bash", "-e", "-o", "pipefail", path], 600, False)
     except subprocess.TimeoutExpired:
         return ["tp-env-check.sh 超過 10 分鐘沒有結束（已停止）"]
     return ["tp-env-check.sh 失敗（%s，輸出在上面）" % status(rc)] if rc else []
@@ -1740,8 +1743,9 @@ def read_check(root):
         raise Stop(f"{CHECK} 不是 UTF-8 文字。", 2)
 
 
-def build_failed(res, rc, old, names):
-    """What to say when the container did not finish a usable environment."""
+def build_failed(res, rc, old, names, fallback=True):
+    """What to say when the container did not finish a usable environment. fallback: the container has the
+    environment of the lock as it was, ready and checked, for tp run to go back to if the lists are changed back."""
     lines = []
     if rc not in (0, 1):
         lines.append(f"容器裡的安裝沒有完成（結束碼 {rc}"
@@ -1756,6 +1760,12 @@ def build_failed(res, rc, old, names):
     if res and res.get("kept"):
         lines.append(f"{LOCK} 沒有更新，容器裡的環境也沒改；在 tp env 成功之前，tp run、tp bg 不會執行。"
                      f"修正後再執行 tp env（例如把缺的系統套件加進 {APT}，或修正 {CHECK}）。")
+    elif old and not fallback:
+        # Changing the lists back would not help: the container has no usable environment for the lock either
+        # (never built here, removed, the base changed, or tp env's build steps changed since: BUILDER).
+        lines.append(f"套件環境沒有裝好，{LOCK} 沒改。容器裡也沒有 {LOCK} 記下的環境可以沿用（還沒裝過、被刪掉了、"
+                     "容器的基礎環境變了，或 tp env 更新後要照新的規則重新安裝和檢查）：在 tp env 成功之前，tp run、tp bg 不會執行。"
+                     "照上面的原因修正後再執行 tp env。")
     elif old:
         lines.append(f"套件環境沒有更新，{LOCK} 也沒改；這次沒有動到容器裡原有的環境。修正後再執行 tp env；"
                      f"或把 {'、'.join(names)} 改回上次 tp env 成功時的內容（例如 git checkout -- {' '.join(names)}），"
@@ -1909,7 +1919,8 @@ def cmd_env(args):
         print(line)
     if check_text is not None:
         print(f"  {CHECK}：" + ("新環境裝好、內建檢查通過後執行" if not ready else
-                                "容器裡的環境會再執行一次" if build_needed else "上次已經通過"))
+                                "容器裡的環境會再執行一次" if build_needed else "上次已經通過")
+              + ("" if ready and not build_needed else "（任何一行失敗都算沒通過）"))
     if ready:
         print("  容器裡已經裝好這個環境" + ("" if state.get("probe_ok") else "，但容器的基礎環境變了，要重新檢查（不用重裝）"))
     else:
@@ -1979,7 +1990,9 @@ def cmd_env(args):
         if r.returncode == 3:
             raise Stop("", 3)
         if r.returncode or not (res and res.get("ok")):
-            raise Stop(build_failed(res, r.returncode, old, list(texts) + ([CHECK] if check_text is not None else [])))
+            prior = info["envs"].get(env_id(old), {}) if old and not reused else {}
+            raise Stop(build_failed(res, r.returncode, old, list(texts) + ([CHECK] if check_text is not None else []),
+                                    bool(prior.get("ready") and prior.get("probe_ok"))))
     changed = save_lock(root, lock)
     tidy_cache(lock)
     say(f"套件環境已就緒（容器的 .tp/env/{eid}）：tp run、tp bg、tp sh 會自動使用。", err=False)
