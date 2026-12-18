@@ -41,7 +41,7 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 源码与验证
 
-`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `d1078682f6e23cc2c76dfbc64055d4382ce2b33d7b727c3c1dcf2c4bb6adceca`。
+`tp-gpu-r2.2.4-mac.zip` 的 SHA-256 为 `2b31c66088ecf6012a0791df939285b3148be5c428f2d55adc95d585ee8a2abc`。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。
 

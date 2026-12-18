@@ -77,7 +77,7 @@ diff -r packages ../review-r224
 
 ## 12-18 第三版真实容器测试
 
-测法：和上一节同一个账号、容器和测试项目，容器里有一个装好的环境（numpy 2.3.4 加 `qemu-system-arm`，`tp-env-check.sh` 断言 numpy 版本和 CUDA）。这时 GPU 驱动已经升到 595.112.07（支援 CUDA 13.2）。先用 PR #11 最后推送的那一版（`603c195a…`，这个账号重新执行个人安装换上）再测 5 项，有 3 项和规则不符，改成第三版（见 `tp-gpu-r2.2.4-mac/INSTALL-REVIEW.md` 第 12 项）；然后这个账号装上第三版 Claude 包（`tp-claude.zip` 为 `82239843…`，装好的 `tp`、`tp-mode.py`、`tp-env.py` 与包里的逐字节相同），在真实的 Claude Code 会话里重测不符的部分。每一项测完都把 `requirements.txt`、`apt.txt`、`tp-env-check.sh`、`tp-env.lock` 改回原样，核对 SHA-256。
+测法：和上一节同一个账号、容器和测试项目，容器里有一个装好的环境（numpy 2.3.4 加 `qemu-system-arm`，`tp-env-check.sh` 断言 numpy 版本和 CUDA）。这时 GPU 驱动已经升到 595.112.07（支援 CUDA 13.2）。先用 PR #11 最后推送的那一版（`603c195a…`，这个账号重新执行个人安装换上）再测 5 种情况：超过 500 MB、同时执行两个 `tp env`、还没有 `tp-env.lock` 时第一次就失败、检查中途被停止（分容器里收到 SIGTERM 和在 Claude 服务器停掉两种做法）、套件要的 CUDA 比驱动新。下面第 1～4 条符合，第 5～7 条是发现的 3 处和规则不符（第 6、7 条都出自 CUDA 那一项），改成第三版（见 `tp-gpu-r2.2.4-mac/INSTALL-REVIEW.md` 第 12 项）；然后这个账号装上第三版 Claude 包（`tp-claude.zip` 为 `82239843…`，装好的 `tp`、`tp-mode.py`、`tp-env.py` 与包里的逐字节相同），在真实的 Claude Code 会话里重测不符的部分。每一项测完都把 `requirements.txt`、`apt.txt`、`tp-env-check.sh`、`tp-env.lock` 改回原样，核对 SHA-256。
 
 第三版以前（`603c195a…`）：
 
