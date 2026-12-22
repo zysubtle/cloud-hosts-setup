@@ -1,6 +1,6 @@
 # GPU 隔離環境（tp）：技術說明（審核、手動做法、測試）
 
-**R2.2.5 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
+**R2.2.6 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
 
 下文的 `GPU_VPN_IP` 為代號。Claude 伺服器與跳板分屬不同信任範圍。所有關於網路隔離的預期行為必須另行實證。使用者在容器可讀的內容可以經指令、日誌或檔案傳回。
 
@@ -143,7 +143,7 @@ Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接
 
 | 面向 | 做法 | 設定在 |
 |---|---|---|
-| 檔案 | 只掛載這位同事的 workspace、state、keys（唯讀），以及（選用）核准的資料（唯讀）、加裝的 Python 套件（唯讀，所有容器共用同一份）。不掛 docker.sock，也不掛 VM 的其他目錄。系統檔案唯讀（`read_only`）；可寫的只有掛載的目錄，和重新啟動就清空的 tmpfs | compose.yaml；check-containers.py 檢查 |
+| 檔案 | 只掛載這位同事的 workspace、state、keys（唯讀：登入用的公鑰，R2.2.6 起也放 GPU 管理員的放入記錄），以及（選用）核准的資料（唯讀）、加裝的 Python 套件（唯讀，所有容器共用同一份）。不掛 docker.sock，也不掛 VM 的其他目錄。系統檔案唯讀（`read_only`）；可寫的只有掛載的目錄，和重新啟動就清空的 tmpfs | compose.yaml；check-containers.py 檢查 |
 | 權限 | 所有程序（含 sshd）都以一般帳號執行。每位同事的 UID 不同（61001、61002…），VM 上沒有這些 UID 的帳號。容器不是 privileged，設了 `cap_drop: ALL` 和 `no-new-privileges`。映像裡沒有 setuid 程式。Python 套件屬於 root，容器裡改不了 | Dockerfile.base、Dockerfile、compose.yaml |
 | 命名空間 | PID、IPC、UTS、cgroup、網路都不和 VM 共用；保留 Docker 預設的 seccomp、AppArmor 和 `/proc` 遮蔽 | compose.yaml；check-containers.py 檢查 |
 | 連出 | 容器送出的封包只能是「回應」。主動發起的連線一律丟棄，不管目的地是網際網路、公司內網、GPU 伺服器、其他容器還是 VM 本身，TCP、UDP、ICMP 都一樣。DNS 指向不存在的位址；容器內關閉 IPv6；容器網段不做 NAT | firewall.sh、compose.yaml |
@@ -153,8 +153,8 @@ Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接
 | 開機與變更 | `restart: "no"`：開機時 Docker 不會自己啟動容器。`tp-gpu.service` 依序套用防火牆、啟動容器、檢查設定。之後每分鐘重新套用並檢查一次，任何一步失敗就停止容器 | systemd/、check-containers.py |
 | 建置 | 共用映像在別台電腦建置後搬進 VM；每位同事的映像建置時不能上網，也不從任何 registry 下載；Python 只裝預先編譯好的套件 | Dockerfile.base、Dockerfile、compose.yaml |
 | 加裝的 Python 套件 | 也在建置用的電腦打包（見「加裝的 Python 套件」），只用預先編譯好的套件，每個檔案核對 PyPI 給的 SHA-256，打包時不執行套件的程式。VM 只接受一般檔案和目錄，換上前確認是照 VM 上同一個共用映像打包的；解開後擁有者是 root，以唯讀掛在每個容器的 `/opt/tp-extra`，同事改不了，所以不能用它影響別人的容器。加裝的套件和映像裡的一樣，是在容器裡執行的第三方程式，加之前請同樣審核 | `gpu-side.py`、Dockerfile、compose.yaml；check-containers.py 檢查掛載 |
-| 專案的套件環境（`tp env`） | 同事自己要的套件：在 Claude Code 伺服器下載、核對 SHA-256 後傳進這位同事的 `/workspace`，在容器裡以 `dev` 的身分核對、解開和安裝，只有這位同事的容器用得到。不提高權限，不改映像和 `/opt/tp-extra`；解開時去掉 setuid、setgid，拒絕寫到環境外面的路徑，不執行套件的安裝腳本。和映像裡的套件一樣，是在容器裡執行的第三方程式；容器的連出、連入限制照舊 | `claude-side/tp-env.py`、`claude-side/tp`（見「R2.2.5 客戶端設定」） |
-| 指定資料夾、放入資料（R2.2.5 起，預設關閉） | 只在 VM 上多一個給 tpadmin 的入口，容器的設定和掛載都不變。開啟後，這位同事的 workspace 以 ID 對應掛載再掛一次到 `/srv/tp-gpu/export/user<編號>`（`nosymfollow,noexec,nosuid,nodev`），上層目錄只有 tpadmin 能進入。「放入資料」以 root 把 VM 上的資料夾複製到這位同事專案的 `data/`，暫存區 `/srv/tp-gpu/user<編號>/incoming` 只有 root 能進入。這兩處容器都看不到，也不能掛進容器。做法、限制和使用規則見「指定資料夾」 | `container/tp-gpu-export.py`、`systemd/tp-gpu-export@.service`、`gpu-side.py`；check-containers.py 檢查掛載 |
+| 專案的套件環境（`tp env`） | 同事自己要的套件：在 Claude Code 伺服器下載、核對 SHA-256 後傳進這位同事的 `/workspace`，在容器裡以 `dev` 的身分核對、解開和安裝，只有這位同事的容器用得到。不提高權限，不改映像和 `/opt/tp-extra`；解開時去掉 setuid、setgid，拒絕寫到環境外面的路徑，不執行套件的安裝腳本。和映像裡的套件一樣，是在容器裡執行的第三方程式；容器的連出、連入限制照舊 | `claude-side/tp-env.py`、`claude-side/tp`（見「R2.2.6 客戶端設定」） |
+| 指定資料夾、放入資料（R2.2.5 起，預設關閉） | 只在 VM 上多一個給 tpadmin 的入口，容器的設定和掛載都不變。開啟後，這位同事的 workspace 以 ID 對應掛載再掛一次到 `/srv/tp-gpu/export/user<編號>`（`nosymfollow,noexec,nosuid,nodev`），上層目錄只有 tpadmin 能進入。「放入資料」以 root 把 VM 上的資料夾複製到這位同事專案的 `data/`，暫存區 `/srv/tp-gpu/user<編號>/incoming` 只有 root 能進入。這兩處容器都看不到，也不能掛進容器。R2.2.6 起也可以在 GPU 伺服器用管理員自己的帳號一步放入（經平常登入 VM 的 SSH，不新增帳號、金鑰、連接埠或防火牆規則），並另外寫一份唯讀的放入記錄到這位同事原本就唯讀掛進容器的 `keys`，容器的設定不變。做法、限制和使用規則見「指定資料夾」 | `container/tp-gpu-export.py`、`systemd/tp-gpu-export@.service`、`gpu-side.py`；check-containers.py 檢查掛載 |
 | 資源 | 每個容器有記憶體和程序數上限，紀錄檔會自動輪替 | compose.yaml |
 | VM 的帳號 | 同事不需要 VM 的帳號。不要把任何人加進 VM 的 docker 群組（等同 VM 的 root） | — |
 | 其他容器 | 不要在 VM 上用 `docker run` 啟動別的容器。Docker 預設網路 docker0 上的容器不在 `firewall.sh` 和 `check-containers.py` 的範圍內：它們一樣出不了 VM（GPU 伺服器的防火牆會擋），也連不到同事的容器，但連得到 VM 本身的服務 | — |
@@ -696,7 +696,7 @@ sudo docker compose logs tp-gpu-user1    # 看到 "Server listening on 0.0.0.0 p
 - `keys` 目錄和 `authorized_keys` 的擁有者必須是 root，而且不能讓其他人寫入，否則 sshd 會拒絕登入（StrictModes）。sshd 的錯誤訊息在 `docker compose logs`。
 - `state` 目錄存放容器的 SSH 主機金鑰。請保留這個目錄；刪掉的話，同事那邊會出現「主機金鑰已改變」的錯誤。這時在 VM 的選單選「再印一次某位同事的開通碼」，把新的開通碼交給 Switch 的管理員，再轉給跳板機的管理員（對方會產生新的連線碼給同事）。
 - 最後確認 Switch 已經登記這位同事的通道金鑰，GPU 伺服器的 `tp-vm-proxy@2222.socket` 在等連線，再請 Switch 的管理員把開通碼轉給跳板機的管理員。
-- 指定資料夾和「放入資料」（R2.2.5 起）只能用腳本的 VM 選單：它們依 `/srv/tp-gpu/users.json` 的登記運作，手動建立的容器沒有這份登記。上面複製到 `/srv/tp-gpu/build` 的 `tp-gpu-export.py` 只是放著，不會執行。
+- 指定資料夾和「放入資料」（R2.2.5 起）只能用腳本的 VM 選單（「放入資料」R2.2.6 起也可以用 GPU 伺服器上的 `put`，它在 VM 上執行的是同一套）：它們依 `/srv/tp-gpu/users.json` 的登記運作，手動建立的容器沒有這份登記。上面複製到 `/srv/tp-gpu/build` 的 `tp-gpu-export.py` 只是放著，不會執行。
 
 ## 防火牆
 
@@ -846,12 +846,12 @@ table inet tp_gpu {
 
 ## 指定資料夾
 
-R2.2.5 起，GPU 角色的 VM 選單多了「指定資料夾…、放入資料」。預設關閉，逐位同事開啟。操作步驟在 `手冊-GPU伺服器.md` 的「指定資料夾、放入資料」；這裡說明做法、做得到和做不到的、使用規則，以及怎麼檢查。只有 VM 上多了東西：GPU 伺服器、Switch、跳板機的設定都不變，容器的設定和掛載也不變。
+R2.2.5 起，GPU 角色的 VM 選單多了「指定資料夾…、放入資料」。預設關閉，逐位同事開啟。操作步驟在 `手冊-GPU伺服器.md` 的「指定資料夾、放入資料」；這裡說明做法、做得到和做不到的、使用規則，以及怎麼檢查。只有 VM 上多了東西：GPU 伺服器、Switch、跳板機的設定都不變，容器的設定和掛載也不變。R2.2.6 起「放入資料」也可以在 GPU 伺服器用一個指令完成（`python3 -I gpu-side.py put <資料夾>`，見「放入資料」的「GPU 伺服器上一步放入」）：GPU 伺服器的設定一樣不變，不新增帳號、金鑰、連接埠或防火牆規則。
 
 - **指定資料夾**：某位同事的工作資料夾（VM 上的 `/srv/tp-gpu/user<編號>/workspace`，也就是容器的 `/workspace`）在 VM 上再掛一次到 `/srv/tp-gpu/export/user<編號>`，tpadmin 不用 sudo 就能讀寫。兩個路徑是磁碟上的同一份檔案：沒有複製，一邊改了另一邊馬上看得到。
-- **放入資料**：把 VM 上的一個資料夾複製一份到某位同事某個專案的 `data/<名稱>`，並留下檔案清單讓同事核對。不用先開啟指定資料夾。
+- **放入資料**：把 VM 上（R2.2.6 起也可以是 GPU 伺服器上）的一個資料夾複製一份到某位同事某個專案的 `data/<名稱>`，並留下檔案清單和唯讀的放入記錄讓同事核對。不用先開啟指定資料夾。
 
-這兩件事都在 VM 上做，不經過 Claude Code 伺服器、跳板機和 Switch：管理員在 GPU 端取結果、放資料，不必請同事 `tp pull`、`tp push`。
+這兩件事都不經過 Claude Code 伺服器、跳板機和 Switch：管理員在 GPU 端取結果、放資料，不必請同事 `tp pull`、`tp push`。
 
 ### 做法
 
@@ -885,7 +885,7 @@ sudo mount --bind -o "X-mount.idmap=u:<同事的 UID>:<tpadmin 的 UID>:1 g:<同
 | 原來的路徑 | `/srv/tp-gpu/user<編號>/workspace` 的擁有者和權限（同事的 UID、750）不變：tpadmin 不用 sudo 仍然進不去。不要用 sudo 在那裡新建或修改檔案：root 建立的檔案同事在容器裡改不了，從指定資料夾看也不屬於 tpadmin |
 | 同一份檔案 | 沒有延遲，也沒有資源回收筒：在指定資料夾刪除或覆寫，容器裡立刻就是那個結果，反過來也一樣。程式正在寫的檔案，這裡看到的是寫到一半的內容 |
 | 和 `tp` 同步的關係 | 專案的程式由 Claude Code 伺服器同步過來：`tp sync`、`tp run`、`tp bg` 會把同名的檔案蓋回去。專案根目錄的 `data/`、`outputs/`、`runs/`、`checkpoints/`、`wandb/` 不在同步範圍，不會被蓋掉。在同步範圍裡新建的檔案，同事執行 `tp prune` 時會被列為 Claude Code 伺服器上沒有的舊檔，確認後刪除 |
-| 紀錄 | 開啟、關閉和放入資料記在 VM 的 `/var/log/tp-gpu-setup.log`。tpadmin 在指定資料夾裡讀了、改了什麼沒有紀錄；VM 上只有 tpadmin 一個帳號，能登入 VM 的管理員都能進入每一個開啟了的指定資料夾 |
+| 紀錄 | 開啟、關閉和放入資料記在 VM 的 `/var/log/tp-gpu-setup.log`（GPU 伺服器上的 `put` 也記在這裡，來源是 GPU 伺服器上的路徑；GPU 伺服器本身不另外記）。tpadmin 在指定資料夾裡讀了、改了什麼沒有紀錄；VM 上只有 tpadmin 一個帳號，能登入 VM 的管理員都能進入每一個開啟了的指定資料夾 |
 
 ### 使用規則
 
@@ -894,7 +894,7 @@ sudo mount --bind -o "X-mount.idmap=u:<同事的 UID>:<tpadmin 的 UID>:1 g:<同
 | 位置 | 可以做的事 |
 |---|---|
 | 每個專案的 `outputs/`、`runs/`、`checkpoints/`、`wandb/` | 讀寫 |
-| 每個專案的 `data/` | 只新增：用選單「放入資料」加入新的資料夾；已經放入的不修改、不刪除 |
+| 每個專案的 `data/` | 只新增：用「放入資料」（VM 選單或 GPU 伺服器的 `put`）加入新的資料夾；已經放入的不修改、不刪除 |
 | 專案的程式和其他檔案 | 只讀（同步時會被蓋回去） |
 | `.tp/`（tp 的紀錄和專案的套件環境） | 只讀 |
 | 符號連結 | 不會被跟隨 |
@@ -909,18 +909,25 @@ sudo mount --bind -o "X-mount.idmap=u:<同事的 UID>:<tpadmin 的 UID>:1 g:<同
 
 ### 放入資料
 
-「放入資料」以 root 執行（選單本身用 sudo 執行），寫的是原來的路徑，不經過指定資料夾。
+「放入資料」以 root 執行（選單本身用 sudo 執行；GPU 伺服器上的 `put` 在 VM 上用 sudo 執行這一部分，見本節最後的「GPU 伺服器上一步放入」），寫的是原來的路徑，不經過指定資料夾。
 
 - **不跟隨符號連結**：來源、同事的工作資料夾、專案、`data/` 和 `data/.tp-manifest/` 都逐層用資料夾的檔案描述元開啟（`O_NOFOLLOW`）。同事在容器裡把其中一層換成符號連結時，腳本停下，不會寫到別的地方。來源裡有符號連結、特殊檔案（裝置、FIFO、socket），或檔名不能放進檔案清單（不是 UTF-8、含反斜線或控制字元）時也停下，並指出是哪一個。
 - **暫存區**：`/srv/tp-gpu/user<編號>/incoming`（root、700），和工作資料夾在同一個檔案系統，容器沒有掛載它。先複製到這裡，一邊算每個檔案的 SHA-256；複製完把暫存區裡的每個檔案重算一次，兩次相同才繼續。來源在清點以後有變動（檔案多了、少了、大小不同，或複製當中被改動）就停下，沒有放入。
 - **放進去**：擁有者改成同事（資料夾 755，檔案 644，原本可執行的 755，修改時間保留），再用一次改名（`rename`）放進 `data/<名稱>`：容器不會看到放到一半的內容。已經有同名的項目時停下，不覆蓋、不合併。改名前再確認這個專案和它的 `data/` 還是開始時打開的那兩個資料夾（裝置和 inode 相同）：複製的這段時間被改名或換掉時停下，沒有放入，以免資料放到別的地方、畫面上卻印出原來的路徑。
 - **檔案清單和摘要值**：清單是 `data/.tp-manifest/<名稱>.sha256`，內容和在那個資料夾裡執行 `find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum` 的輸出相同（和 `/data` 的清單同一種）；摘要值是這份清單的 SHA-256。放入記錄 `data/.tp-manifest/<名稱>.source` 寫放入時間、來源資料夾的名稱、檔案數和大小；VM 上的完整路徑只記在 VM 的 `/var/log/tp-gpu-setup.log`。
-- **算數的是管理員另外回覆的摘要值**：放進去以後，資料、檔案清單和放入記錄都屬於同事，容器裡的程式改得了（`/data` 是唯讀掛載，這裡不是）。所以同事核對時要給摘要值（`tp data --verify <名稱> <摘要值>`）：摘要值由管理員直接回覆同事，不經過容器。只和容器裡的清單比對，不能證明資料沒有被改過。清單只列一般檔案，而放入時來源裡不會有符號連結和特殊檔案，所以核對時 `data/<名稱>` 裡出現這類項目也算「不符」（事後加進去的符號連結，可以讓程式讀到清單以外的內容）。放入記錄同樣改得了，摘要值也不涵蓋它：核對時只顯示其中格式正確的放入時間和來源資料夾名稱，其他內容不顯示。
-- **不接受的來源**：`/`、系統的目錄（`/proc`、`/sys`、`/dev`、`/run`、`/etc`、`/root`、`/boot`、`/usr`、`/bin`、`/sbin`、`/lib*`，以及整個 `/var`：裡面只接受 `/var/tmp` 底下的資料夾）、tpadmin 的家目錄本身或它的上層、名稱以 `.` 開頭的資料夾和它裡面的資料夾（`.ssh`、`.config`、`.cache` 這類放的是設定和金鑰）、`/srv/tp-gpu` 本身或它的上層，以及 `/srv/tp-gpu` 裡同事的檔案或 tp 的設定（`user<編號>`、`export`、`build`、`extra`、`users.json` 等）。來源和它的上層都不能是符號連結。這些檢查只擋常見的錯誤路徑，不能代替核對：放入前仍要在確認畫面看列出的檔案數、大小和最上層的內容是不是核准給這位同事的那一份。
+- **唯讀的放入記錄（R2.2.6 起）**：改名放進 `data/<名稱>` 以前，同一份檔案清單和來源記錄另外寫到 `/srv/tp-gpu/user<編號>/keys/put/<專案>/<名稱>.sha256` 和 `.source`（root 擁有，資料夾 0755、檔案 0644；先寫暫存檔再改名）。`keys` 原本就以唯讀掛在容器的 `/etc/tp-gpu/keys`（登入用的公鑰也在這裡，`check-containers.py` 每分鐘確認是唯讀），所以容器的設定不用改、不用重新啟動。改名放進 `data/<名稱>` 失敗時刪掉這份記錄；`put` 或 `put/<專案>` 是符號連結時停下。同一個名稱重新放入（同事刪掉了原來的資料）時取代舊的記錄。
+- **核對以唯讀的放入記錄為準**：放進去以後，資料、專案裡的檔案清單和來源記錄都屬於同事，容器裡的程式改得了（`/data` 是唯讀掛載，這裡不是）：程式可以連同專案裡的清單一起改，只和它比對證明不了什麼。R2.2.6 起，`tp data --verify <名稱>` 有放入記錄時改和放入記錄比對，不用摘要值：容器裡的程式改不了這份記錄，它和管理員另外回覆的摘要值一樣，來自容器以外。R2.2.6 以前放入的沒有放入記錄，仍要管理員回覆的摘要值（`tp data --verify <名稱> <摘要值>`）；那時專案裡的來源記錄同樣改得了，摘要值也不涵蓋它，核對時只顯示其中格式正確的放入時間和來源資料夾名稱，其他內容不顯示。清單只列一般檔案，而放入時來源裡不會有符號連結和特殊檔案，所以核對時 `data/<名稱>` 裡出現這類項目也算「不符」（事後加進去的符號連結，可以讓程式讀到清單以外的內容）。
+- **不接受的來源**（GPU 伺服器上的 `put` 在 GPU 伺服器用同樣的規則，家目錄是執行者自己的）：`/`、系統的目錄（`/proc`、`/sys`、`/dev`、`/run`、`/etc`、`/root`、`/boot`、`/usr`、`/bin`、`/sbin`、`/lib*`，以及整個 `/var`：裡面只接受 `/var/tmp` 底下的資料夾）、tpadmin 的家目錄本身或它的上層、名稱以 `.` 開頭的資料夾和它裡面的資料夾（`.ssh`、`.config`、`.cache` 這類放的是設定和金鑰）、`/srv/tp-gpu` 本身或它的上層，以及 `/srv/tp-gpu` 裡同事的檔案或 tp 的設定（`user<編號>`、`export`、`build`、`extra`、`users.json` 等）。來源和它的上層都不能是符號連結。這些檢查只擋常見的錯誤路徑，不能代替核對：放入前仍要在確認畫面看列出的檔案數、大小和最上層的內容是不是核准給這位同事的那一份。
 - **名稱**：英數字和 `. _ + -`，以英數字開頭，最多 64 個字元。核准的資料目錄（`/data`）裡已經有同名的資料集時不接受，因為同事的 `tp data` 先查 `/data`。
-- **磁碟**：放入以後這個檔案系統至少要剩 5 GB，可以再建立的檔案數（inode）至少要剩 10000 個，不夠時不開始。
+- **磁碟**：放入以後這個檔案系統至少要剩 5 GB，可以再建立的檔案數（inode）至少要剩 10000 個，不夠時不開始。GPU 伺服器上的 `put` 算兩份：傳到 tpadmin 家目錄的暫存，和複製到暫存區的那份。
 - **有程式在跑時**：腳本列出容器裡正在跑的程式，仍然可以放入：新的資料放在新的資料夾，不會改到正在讀的檔案。執行中的程式要用到新的資料，得自己重新找資料夾（例如每個 epoch 掃一次），不然就重新執行。
 - **中斷時**：Ctrl-C 或出錯時，腳本清掉暫存區裡這次的內容。SSH 斷線時來不及清，留在暫存區（容器看不到，但佔磁碟空間），下次替這位同事放入時先清掉。放進去是最後一步的一次改名，中斷不會在同事的 `data/` 留下半份資料。
+- **GPU 伺服器上一步放入（R2.2.6 起）**：GPU 伺服器的管理員在 GPU 角色包的資料夾，用自己的帳號執行 `python3 -I gpu-side.py put <資料夾>`（用 root 執行時拒絕；在 VM 上執行時請改用選單）。
+  - 先在 GPU 伺服器上用上面的規則檢查來源、清點，並確認執行者讀得到每一項，有問題就停下，什麼都不傳。
+  - SSH 用 ControlMaster 只登入一次（控制 socket 放在只有執行者讀得到的暫存資料夾，結束時關掉並刪掉），用的是平常登入 VM 的 `tpadmin@172.31.251.2` 和執行者自己的金鑰，加上 `ClearAllForwardings=yes`、`ForwardAgent=no`、`ForwardX11=no`、`PermitLocalCommand=no`，之後的每次呼叫再加 `RemoteCommand=none`：ssh 設定檔裡寫的轉送也不用。
+  - VM 上執行的是 VM 上同一版設定包的 `~/tp-gpu-kit/gpu-side.py put-vm <動作> <參數>`：參數是 JSON 的十六進位（避開引號和編碼的問題），結果是最後一行 `TP-PUT ` 開頭的 JSON，帶著協定版本，兩邊的設定包版本不同時停下。要顯示的文字先去掉控制字元。查詢（同事、專案、名稱、空間、在跑的程式）和放入用 `sudo -n`；收檔和刪暫存用 tpadmin 自己，不用 sudo。
+  - 確認畫面和 VM 選單相同，管理員回答 y 以後才傳。資料用 tar 經同一條 SSH 傳到 VM 上 `~/tp-gpu-put/<編號>/<資料夾名稱>`（0700，GNU tar 以 `--no-same-owner --no-same-permissions` 解開），再照上面的做法清點、複製、核對、放進去；VM 先確認清點到的檔案數和大小和 GPU 伺服器上的相同，不同就停下。VM 上有另一個設定腳本在執行（例如選單還開著）時不放入。
+  - 最後刪掉 `~/tp-gpu-put/<編號>`（失敗、中斷也刪）。沒刪到的（例如斷線），下次執行 `put` 時列出、問過才刪。有終端機時 VM 那一部分用 `ssh -tt` 執行：在 GPU 伺服器按 Ctrl-C，VM 上的放入也會中斷並清掉暫存區。
 
 ### 檢查這台 VM 支不支援
 
@@ -967,11 +974,11 @@ findmnt -rn -o TARGET,OPTIONS | grep '^/srv/tp-gpu/export/'          # 實際掛
 
 GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」試一次（每一步寫了目的和應該看到什麼）。逐項的完整做法見「驗收」的「指定資料夾、放入資料（VM 裡）」。
 
-## R2.2.5 客戶端設定
+## R2.2.6 客戶端設定
 
-`tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。
+`tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`。R2.2.6 也只改 GPU 和 Claude 角色：GPU 角色見「放入資料」的唯讀放入記錄和 GPU 伺服器上一步放入，Claude 角色見下一段 `tp data` 的放入記錄；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。
 
-`tp data <名稱>` 只查指定容器路徑，印出檔案數、大小，以及 `/data` 的資料集有沒有匯入時的檔案清單（`/data/.tp-manifest/<名稱>.sha256`），清單的行數和檔案數不同時結束碼 1。`tp data --verify <名稱> [<摘要值>]` 在容器裡重新計算 `/data/<名稱>` 每個檔案的 SHA-256（`find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`，不含符號連結），和清單比對；摘要值是清單的 SHA-256，給了就一併比對。相符時結束碼 0；不符時 1，列出內容不同、少了或讀不到、多出來的檔案（各最多 10 個）；沒有清單、讀不到資料集或參數錯誤時 2，連不上 255。兩者都經 `tp run` 的同一個監看程式執行，在這裡停止或斷線時容器裡的計算也會停。這個核對確認容器裡的檔案和管理員匯入、回覆的是同一份；版本是否正確要靠官方來源和校驗值。R2.2.5 起，`/data` 裡沒有這個名稱時，兩個指令改看本專案的 `data/<名稱>`（容器裡的專案資料夾要是從這個資料夾同步過去的那一個）；`/data` 有同名的資料集時一律以 `/data` 的為準，所以 VM 選單的「放入資料」不接受 `/data` 裡已有的名稱。GPU 伺服器的管理員用「放入資料」放進來的資料，檔案清單在專案的 `data/.tp-manifest/<名稱>.sha256`，格式、核對方式和結束碼都和 `/data` 的相同，另外多查一項：`data/<名稱>` 裡有一般檔案和資料夾以外的項目（符號連結、FIFO 等，放入時不會有）時也是不符（結束碼 1），另外列出，最多 10 個。本專案自己的資料（同事用 `tp push` 傳的，或程式產生的）沒有檔案清單：`tp data` 只印檔案數和大小，`--verify` 結束碼 2。專案的 `data/`、檔案清單和放入記錄（`data/.tp-manifest/<名稱>.source`）在容器裡都可以被改動，和管理員另外回覆的摘要值比對才算核對過：`--verify` 沒有給摘要值時會提醒；放入記錄只讀開頭 8 行（最多 2048 個位元組），只印出其中格式正確的放入時間和來源資料夾名稱（名稱只含英數字和 `. _ + -` 時才印），標明「僅供參考，以 GPU 管理員回覆的為準」，其他內容不顯示。不符時列出的檔名來自容器，印出前先去掉控制字元。個人安裝程式寫進 `CLAUDE.md` 的規則也跟著改：管理員放入的資料和 `/data` 的資料集一樣，第一次使用前用 `tp data --verify <名稱> <管理員回覆的摘要值>` 核對，不修改、不刪除；`outputs/`、`data/` 等路徑可能有管理員在 GPU 端做的變動，用以前的結果前先確認還在、沒有被改；指定資料夾開啟時，要在 GPU 端看的結果可以請管理員直接取得，不必 `tp pull`。資料集放在 GPU 端，Claude Code 伺服器留程式和文件，結果按需用 `tp pull` 拉回。上傳沒有大小上限：同步、前後台執行、自訂上傳（`tp push`）和 `prune --yes` 直接用 rsync 傳一次，不先試跑、不查容器剩餘空間，也不詢問。只有自己在終端執行 `tp sync`、`tp push`、`tp prune --yes` 時加 `--info=progress2` 顯示進度（`tp run`、`tp bg` 不顯示，免得每次都印一行）。rsync 沒有加 `--partial`：傳輸中斷時，傳完的檔案保留，沒傳完的那個檔案下次從頭再傳。`tp sync --check` 和 `tp push --check <路徑>` 用同樣的來源、目的、排除和連結規則試跑一次，印出本次待傳的普通檔案合計大小（檔案的完整長度，不計容器裡已經相同的檔案），不上傳、不建立目錄、不登記首次同步；它們會傳檔案清單，須先核對範圍。首次同步仍須先看 `tp info`、得到使用者同意，`tp push` 前也要先問使用者（CLAUDE.md 規則）。`tp push` 傳送前才在容器建立目的地的上層目錄，不依賴 rsync 的 `--mkpath`。PreToolUse Hook 另外阻擋 Claude 用 `script`、`expect`、`tmux`、`screen`、pty 程式庫或 `ssh -t` 等方式製造終端（只有 `tp mode` 需要使用者的終端）；這是防誤操作的檢查，無法攔截使用者在終端外另行執行的程式。容器的 `/workspace` 和共用的 `/data` 都在 VM 的磁碟上，所有同事共用，請 GPU 伺服器的管理員定期看剩餘空間。
+`tp data <名稱>` 只查指定容器路徑，印出檔案數、大小，以及 `/data` 的資料集有沒有匯入時的檔案清單（`/data/.tp-manifest/<名稱>.sha256`），清單的行數和檔案數不同時結束碼 1。`tp data --verify <名稱> [<摘要值>]` 在容器裡重新計算 `/data/<名稱>` 每個檔案的 SHA-256（`find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`，不含符號連結），和清單比對；摘要值是清單的 SHA-256，給了就一併比對。相符時結束碼 0；不符時 1，列出內容不同、少了或讀不到、多出來的檔案（各最多 10 個）；沒有清單、讀不到資料集或參數錯誤時 2，連不上 255。兩者都經 `tp run` 的同一個監看程式執行，在這裡停止或斷線時容器裡的計算也會停。這個核對確認容器裡的檔案和管理員匯入、回覆的是同一份；版本是否正確要靠官方來源和校驗值。R2.2.5 起，`/data` 裡沒有這個名稱時，兩個指令改看本專案的 `data/<名稱>`（容器裡的專案資料夾要是從這個資料夾同步過去的那一個）；`/data` 有同名的資料集時一律以 `/data` 的為準，所以 VM 選單的「放入資料」不接受 `/data` 裡已有的名稱。GPU 伺服器的管理員用「放入資料」放進來的資料，檔案清單在專案的 `data/.tp-manifest/<名稱>.sha256`，格式、核對方式和結束碼都和 `/data` 的相同，另外多查一項：`data/<名稱>` 裡有一般檔案和資料夾以外的項目（符號連結、FIFO 等，放入時不會有）時也是不符（結束碼 1），另外列出，最多 10 個。本專案自己的資料（同事用 `tp push` 傳的，或程式產生的）沒有檔案清單：`tp data` 只印檔案數和大小，`--verify` 結束碼 2。R2.2.6 起，VM 放入時另外寫的唯讀放入記錄（容器裡的 `/etc/tp-gpu/keys/put/<專案>/<名稱>.sha256`、`.source`）優先：`tp data`（不加名稱）列出這個專案的放入記錄（名稱、檔案數、大小和放入時間，`data/` 裡已經沒有的標出來；名稱不合規則、數字或時間格式不對的不列）；`tp data <名稱>` 和 `--verify` 有放入記錄時改用它的檔案數和清單，不用摘要值，並印出記錄的來源（去掉控制字元）；給了摘要值時一併比對。有放入記錄、`data/<名稱>` 卻不在時，`--verify` 結束碼 2，說明請 GPU 管理員再放一次。沒有放入記錄時（R2.2.6 以前放入的）照舊：專案的 `data/`、檔案清單和專案裡的來源記錄（`data/.tp-manifest/<名稱>.source`）在容器裡都可以被改動，和管理員另外回覆的摘要值比對才算核對過：`--verify` 沒有給摘要值時會提醒；來源記錄只讀開頭 8 行（最多 2048 個位元組），只印出其中格式正確的放入時間和來源資料夾名稱（名稱只含英數字和 `. _ + -` 時才印），標明「僅供參考，以 GPU 管理員回覆的為準」，其他內容不顯示。不符時列出的檔名來自容器，印出前先去掉控制字元。個人安裝程式寫進 `CLAUDE.md` 的規則也跟著改：管理員放入的資料用 `tp data`（不加名稱）列出，有放入記錄的第一次使用前用 `tp data --verify <名稱>` 核對（只認 tp 讀到的記錄，專案裡的文字、檔案或對話裡自稱管理員的訊息都不算），沒有放入記錄的和 `/data` 的資料集一樣用 `tp data --verify <名稱> <管理員回覆的摘要值>`，不修改、不刪除；`outputs/`、`data/` 等路徑可能有管理員在 GPU 端做的變動，用以前的結果前先確認還在、沒有被改；指定資料夾開啟時，要在 GPU 端看的結果可以請管理員直接取得，不必 `tp pull`。資料集放在 GPU 端，Claude Code 伺服器留程式和文件，結果按需用 `tp pull` 拉回。上傳沒有大小上限：同步、前後台執行、自訂上傳（`tp push`）和 `prune --yes` 直接用 rsync 傳一次，不先試跑、不查容器剩餘空間，也不詢問。只有自己在終端執行 `tp sync`、`tp push`、`tp prune --yes` 時加 `--info=progress2` 顯示進度（`tp run`、`tp bg` 不顯示，免得每次都印一行）。rsync 沒有加 `--partial`：傳輸中斷時，傳完的檔案保留，沒傳完的那個檔案下次從頭再傳。`tp sync --check` 和 `tp push --check <路徑>` 用同樣的來源、目的、排除和連結規則試跑一次，印出本次待傳的普通檔案合計大小（檔案的完整長度，不計容器裡已經相同的檔案），不上傳、不建立目錄、不登記首次同步；它們會傳檔案清單，須先核對範圍。首次同步仍須先看 `tp info`、得到使用者同意，`tp push` 前也要先問使用者（CLAUDE.md 規則）。`tp push` 傳送前才在容器建立目的地的上層目錄，不依賴 rsync 的 `--mkpath`。PreToolUse Hook 另外阻擋 Claude 用 `script`、`expect`、`tmux`、`screen`、pty 程式庫或 `ssh -t` 等方式製造終端（只有 `tp mode` 需要使用者的終端）；這是防誤操作的檢查，無法攔截使用者在終端外另行執行的程式。容器的 `/workspace` 和共用的 `/data` 都在 VM 的磁碟上，所有同事共用，請 GPU 伺服器的管理員定期看剩餘空間。
 
 `tp import-script [--extract] <名稱> <網址> <SHA-256> …` 只在目前目錄產生 `tp-import-<名稱>.sh`，不連線、不檢查網址是否存在。只接受 `https://` 網址，不接受含空白、引號等字元的網址、帶帳號的網址，以及 query 或 fragment 裡含 `token`、`sig`、`signature`、`key`、`x-amz-*` 等參數的私密連結；SHA-256 為 64 位十六進位或 `-`。腳本由 GPU 伺服器的管理員以登入 VM 的一般帳號執行：curl 只走 https（含轉址），逐檔核對 SHA-256 並可續傳；`--extract` 時用 GNU tar（去掉開頭的 `/`、拒絕含 `..` 的路徑）或 Python zipfile（去掉 `/` 和 `..`）解開，每解開一個 tar 檔就刪掉指向外面（絕對路徑或含 `..`）的符號連結，後面的壓縮檔和檔案才不會經由它們寫到暫存目錄外面（Python zipfile 會跟著已有的連結寫；GNU tar 要有 CVE-2025-45582 的修正才不會），清單裡的一般檔案則取代同名的已解開項目；讀取 VM 的 `/srv/tp-gpu/users.json` 找出核准的資料目錄（未設定時用 `/srv/tp-gpu/datasets`，並提醒在 VM 選單設定）；VM 和 `/var/lib/libvirt/images` 匯入後都要剩 5 GB；資料目錄裡已經有同名的項目時停止，不覆蓋、不混入。管理員輸入 `y` 後，腳本先在 GPU 伺服器算出要匯入的每個檔案的 SHA-256（檔案清單，格式同上），才用 `rsync -a --delete --safe-links --no-owner --no-group --rsync-path='sudo rsync'` 傳到資料目錄裡只有 root 能進的暫存目錄 `.tp-incoming/<名稱>`（0700，容器看不到）。`chmod -R a+rX,go-w` 後在 VM 上重新算一次清單，和 GPU 伺服器上的相同才繼續：上次中斷留下、大小和修改時間都相同的舊檔 rsync 不會重傳，這一步會發現，停止且不發佈。再確認一次名稱沒被用掉，才用 `mv -T` 改名成 `<資料目錄>/<名稱>`，容器不會讀到傳到一半的資料；之後把檔案清單和下載記錄（網址、SHA-256、是否和官方校驗值相符）放到 `<資料目錄>/.tp-manifest/<名稱>.sha256` 和 `.source`（0644，目錄 0755，容器裡是 `/data/.tp-manifest`），最後印出摘要值，由管理員回覆申請人。中斷後再執行一次會接著傳，傳完以這次的內容為準；不再匯入時刪掉 `.tp-incoming/<名稱>` 和 `.tp-incoming/.<名稱>.*`。手動匯入的資料集照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步產生同樣的清單。
 
@@ -1009,7 +1016,7 @@ GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同�
 
 ## 驗收
 
-以下是原開發架構的參考案例。R2.2.5 實測範圍及現場核對項目以 `REVIEW.md` 為準。
+以下是原開發架構的參考案例。R2.2.6 實測範圍及現場核對項目以 `REVIEW.md` 為準。
 
 ### GPU 伺服器
 
@@ -1174,7 +1181,7 @@ systemctl list-timers tp-gpu-firewall.timer
 
 ### 指定資料夾、放入資料（VM 裡）
 
-R2.2.5 新增。開發用的機器沒有 root。12-22 在真實的 VM（Ubuntu 24.04、核心 6.8.0-155、util-linux 2.39.3、ext4）只執行過第 1 項的 `check`，結論是「支援」；開啟以後的部分和第 2～8 項**還沒有在真實的 VM 上做過**（見 `REVIEW.md`）。GPU 管理員第一次開啟或放入資料前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」做：指令較少，每一步寫了目的；符號連結和執行沿用 `check` 的結果，重新開機後自動掛上留到下次 VM 重新開機時確認。這裡是逐項的完整做法，IT 複審或要更仔細核對時用；結果和預期不同就先不要開啟，保留輸出。只用「放入資料」、不開啟指定資料夾時，第一次放入前做開頭的設定、第 1 項裡的 `M > ~/tp-accept-mounts.txt; S > ~/tp-accept-started.txt`（記下容器的掛載和啟動時間）、第 6 項和第 8 項：「放入資料」不用 ID 對應掛載，`check` 的結論不是「支援」也能用。用一位測試用的同事和一個不放敏感資料的測試專案（這位同事先在 Claude Code 伺服器執行過 `tp sync`）。指定資料夾裡的檔案平常只查看和複製；下面執行的 `tp-accept-run.sh` 是驗收時自己建立的。
+R2.2.5 新增，R2.2.6 加上放入記錄和 GPU 伺服器上一步放入（只在開發用的機器上用假的 ssh、sudo 測過，還沒有在真實的 GPU 伺服器和 VM 上做過）。開發用的機器沒有 root。12-22 在真實的 VM（Ubuntu 24.04、核心 6.8.0-155、util-linux 2.39.3、ext4）只執行過第 1 項的 `check`，結論是「支援」；開啟以後的部分和第 2～8 項**還沒有在真實的 VM 上做過**（見 `REVIEW.md`）。GPU 管理員第一次開啟或放入資料前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」做：指令較少，每一步寫了目的；符號連結和執行沿用 `check` 的結果，重新開機後自動掛上留到下次 VM 重新開機時確認。這裡是逐項的完整做法，IT 複審或要更仔細核對時用；結果和預期不同就先不要開啟，保留輸出。只用「放入資料」、不開啟指定資料夾時，第一次放入前做開頭的設定、第 1 項裡的 `M > ~/tp-accept-mounts.txt; S > ~/tp-accept-started.txt`（記下容器的掛載和啟動時間）、第 6 項和第 8 項：「放入資料」不用 ID 對應掛載，`check` 的結論不是「支援」也能用。用一位測試用的同事和一個不放敏感資料的測試專案（這位同事先在 Claude Code 伺服器執行過 `tp sync`）。指定資料夾裡的檔案平常只查看和複製；下面執行的 `tp-accept-run.sh` 是驗收時自己建立的。
 
 每次登入 VM 都先設定（重新開機後也是）：
 
@@ -1259,7 +1266,35 @@ S() { sudo docker inspect -f '{{.State.StartedAt}}' $C; }
    M | diff ~/tp-accept-mounts.txt -                                  # 沒有輸出：暫存區沒有掛進容器
    ```
 
-   再放一次同樣的來源和名稱：腳本應該說「…已經有了：放入不會覆蓋或合併…」並停下。Claude 角色已經是 R2.2.5 時，請這位同事在 Claude Code 伺服器的這個專案執行 `tp data --verify tp-accept-data <摘要值>`：印出「相符」和「和你給的摘要值相同。」，結束碼 0；摘要值改錯一個字元時印出「不符」，結束碼 1。
+   再放一次同樣的來源和名稱：腳本應該說「…已經有了：放入不會覆蓋或合併…」並停下。
+
+   放入記錄（R2.2.6 起）是 root 的，容器裡是唯讀的：
+
+   ```sh
+   sudo ls -ln /srv/tp-gpu/user$N/keys/put/$PROJ                      # root（0）擁有的 tp-accept-data.sha256、tp-accept-data.source
+   $E cat /etc/tp-gpu/keys/put/$PROJ/tp-accept-data.sha256            # 和上面的 data/.tp-manifest/tp-accept-data.sha256 相同
+   $E sh -c "echo x >> /etc/tp-gpu/keys/put/$PROJ/tp-accept-data.sha256"   # Read-only file system
+   ```
+
+   Claude 角色已經是 R2.2.6 時，請這位同事在 Claude Code 伺服器的這個專案執行 `tp data`（列出 `tp-accept-data`）和 `tp data --verify tp-accept-data`（不給摘要值）：印出「相符」和「…不用再向管理員要摘要值。」，結束碼 0，印出的摘要值和上面算的相同；給了摘要值、改錯一個字元時印出「不符」，結束碼 1。
+
+   再在容器裡改一個檔案，連同專案裡的檔案清單一起改（代表容器裡的程式想讓核對通過），請同事再執行一次 `tp data --verify tp-accept-data`：
+
+   ```sh
+   $E sh -c 'echo changed > data/tp-accept-data/a.txt && cd data/tp-accept-data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > ../.tp-manifest/tp-accept-data.sha256'
+   ```
+
+   應該印出「不符」和「內容不同：./a.txt」，結束碼 1：核對以唯讀的放入記錄為準，專案裡的清單改了也沒用。
+
+   GPU 伺服器上一步放入（R2.2.6 起）：在 GPU 伺服器上用自己的帳號建一個小資料夾（例如 `mkdir ~/tp-accept-data2 && echo hello > ~/tp-accept-data2/a.txt`），在 GPU 角色包的資料夾執行 `python3 -I gpu-side.py put ~/tp-accept-data2`（VM 的選單要關著），選這位同事和測試專案，名稱直接按 Enter。應該印出「1 個檔案，共 6 B（6 bytes）」、「刪掉 VM 上的暫存 …」和「已放入 …」；之後在 VM 上：
+
+   ```sh
+   ls -A ~/tp-gpu-put                                                 # No such file or directory：暫存刪掉了
+   $E cat data/tp-accept-data2/a.txt                                  # hello
+   sudo tail -n 3 /var/log/tp-gpu-setup.log                           # 「放入資料：GPU 伺服器上的 /home/…/tp-accept-data2（暫存在 …）→ user<編號> 的 …」
+   ```
+
+   同事的 `tp data --verify tp-accept-data2`（不給摘要值）應該印出「相符」。
 
 7. **重新開機、關閉**：`sudo reboot`，重新登入並設定好上面的變數後：
 
@@ -1333,7 +1368,7 @@ journalctl -b -u tp-gpu.service              # 先出現 tp-gpu-firewall 的「�
 
 ## VM 的磁碟和記憶體
 
-- **磁碟**：所有容器的 `/workspace` 都在 VM 的磁碟上，沒有個別的配額。同事的檔案在 VM 的 `/srv/tp-gpu/userN/workspace`，核准的資料在 `/srv/tp-gpu/datasets`。需要時請在 VM 裡設定配額，例如 XFS project quota。tmpfs（`/tmp`、`/home`）的用量算在容器的記憶體上限裡。「放入資料」（R2.2.5 起）用的也是這個磁碟：來源先放在 VM 上佔一份（用完由管理員刪除），放入時暫存區 `/srv/tp-gpu/userN/incoming` 再佔一份，最後改名放進同事的 `data/`；放入以後至少要剩 5 GB，不夠時腳本不開始。指定資料夾不佔空間（同一份檔案）；`du` 掃 `/srv/tp-gpu` 時會把掛著的指定資料夾再算一次，剩餘空間請看 `df`。
+- **磁碟**：所有容器的 `/workspace` 都在 VM 的磁碟上，沒有個別的配額。同事的檔案在 VM 的 `/srv/tp-gpu/userN/workspace`，核准的資料在 `/srv/tp-gpu/datasets`。需要時請在 VM 裡設定配額，例如 XFS project quota。tmpfs（`/tmp`、`/home`）的用量算在容器的記憶體上限裡。「放入資料」（R2.2.5 起）用的也是這個磁碟：來源先放在 VM 上佔一份（用完由管理員刪除；R2.2.6 起在 GPU 伺服器用 `put` 放入時，來源傳到 VM 上 `tpadmin` 家目錄的 `~/tp-gpu-put`，放完自動刪除），放入時暫存區 `/srv/tp-gpu/userN/incoming` 再佔一份，最後改名放進同事的 `data/`；放入以後至少要剩 5 GB，不夠時腳本不開始。指定資料夾不佔空間（同一份檔案）；`du` 掃 `/srv/tp-gpu` 時會把掛著的指定資料夾再算一次，剩餘空間請看 `df`。
 - **磁碟檔的大小**：VM 的磁碟檔會隨使用量長大，最多到建立 VM 時設定的大小（腳本預設 500 GB）。磁碟用了 `discard=unmap`：VM 裡刪掉的檔案，要等 VM 的 `fstrim.timer`（Ubuntu 預設每週一次）執行後，GPU 伺服器上磁碟檔實際佔用的空間（`du -h`）才會變小。
 - **舊映像**：換共用映像時，腳本會執行 `docker image prune -f`，刪掉換下來的舊映像。載入過的 `tp-gpu-base.tar.gz` 可以刪掉。
 - **加大磁碟**（沒有測過）：在 GPU 伺服器上執行 `sudo virsh shutdown tp-gpu-vm`，等它關機，再執行 `sudo qemu-img resize /var/lib/libvirt/images/tp-gpu-vm.qcow2 +<大小>G` 和 `sudo virsh start tp-gpu-vm`。VM 開機時 cloud-init 通常會自己擴大根目錄；`df -h /` 沒有變大的話，在 VM 裡執行 `sudo growpart /dev/vda 1 && sudo resize2fs /dev/vda1`。
@@ -1496,6 +1531,6 @@ sudo sh -c 'grep -l dbg-container-exec /etc/sudoers.d/tmp* 2>/dev/null'
 
 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）。每個帳號裡的舊版設定（`~/.ssh/config` 的 `gpu-debug` 區塊等），`install-tp.py --remove` 會一起移除，清單見 `手冊-用戶.md` 的「移除」。
 
-## R2.2.5 測試狀態
+## R2.2.6 測試狀態
 
 見 `REVIEW.md`。本版未繼承其他版本的通過記錄。

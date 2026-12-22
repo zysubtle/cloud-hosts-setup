@@ -215,10 +215,12 @@ def test(previous=None):
             '603c195a6d009dcb41d70e96e527f5b4d9590e25e5dee08c01a5442caf144754': 'R2.2.4',
             # The released R2.2.4 (12-18): stopping tp env here stops the container side too
             '822398432c6ada41e9f9413917bb1861f66efcadf5dc13b14c8b15120c5c24c4': 'R2.2.4',
+            # The released R2.2.5 (12-22): tp data for data the GPU administrator put into the project
+            '4f34f84f853b7154cf44e8115e6b3fbec245afee24cbfe853e4c6fbd733256fa': 'R2.2.5',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
-            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1, R2.2.2, R2.2.3 or R2.2.4 tp-claude.zip")
+            raise ValueError("Expected the original R2.1.2, R2.2, R2.2.1, R2.2.2, R2.2.3, R2.2.4 or R2.2.5 tp-claude.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             archive.extractall(W/'old')
         old = W/'old/tp-gpu-kit'
@@ -310,7 +312,7 @@ def test(previous=None):
             mode_dir = Path(u.HOME)/'mode-test'
             mode_dir.mkdir()
             typed([Path(u.BIN_DIR)/'tp','mode','local'],cwd=mode_dir)
-            if version != 'R2.2.4':
+            if version not in ('R2.2.4', 'R2.2.5'):
                 auto_dir = Path(u.HOME)/'auto-test'   # R2.2 to R2.2.3 still had auto
                 auto_dir.mkdir()
                 typed([Path(u.BIN_DIR)/'tp','mode','auto'],cwd=auto_dir)
@@ -330,7 +332,7 @@ def test(previous=None):
         if previous:
             if version != 'R2.1.2':
                 verify('user project mode retained', '目前模式：local' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=mode_dir).stdout)
-                if version != 'R2.2.4':
+                if version not in ('R2.2.4', 'R2.2.5'):
                     verify('saved auto reads as gpu', '目前模式：gpu' in run([Path(u.BIN_DIR)/'tp','mode','show'],cwd=auto_dir).stdout)
                 # R2.2 and R2.2.1 only get the file-tool group (new in R2.2.2). Existing groups stay as they were.
                 expected = json.loads(json.dumps(existing))

@@ -1007,8 +1007,8 @@ class Export(VM):
         self.assertIsNone(g.check_data_dir("/srv/tp-gpu/datasets"))
 
 
-class Put(VM):
-    """「放入資料」：複製到容器看不到的暫存區、核對，再一次改名放進同事專案的 data/。"""
+class PutBase(VM):
+    """The colleague's workspace and a source folder for「放入資料」."""
 
     def setUp(self):
         super().setUp()
@@ -1034,6 +1034,9 @@ class Put(VM):
         self.inc = Path(g.P("/srv/tp-gpu/user1/incoming"))
         self.data = self.ws/"proj/data"
         self.u1 = self.reg()["alice"]
+        for n in (1, 2):                    # vm_add makes it: root's, read-only in the container at /etc/tp-gpu/keys
+            Path(g.P(f"/srv/tp-gpu/user{n}/keys")).mkdir(parents=True, exist_ok=True)
+        self.rec = Path(g.P("/srv/tp-gpu/user1/keys/put/proj"))
 
     def put(self, name="ecg-v2", proj="proj", src="/home/tpadmin/ecg-v2"):
         return self.g.put_run(self.u1, proj, src, name)
@@ -1047,6 +1050,10 @@ class Put(VM):
         self.assertFalse((self.data/"ecg-v2").exists())
         self.assertEqual(self.staged(), [])
         self.assertEqual(os.listdir(self.ws/"elsewhere"), [])
+
+
+class Put(PutBase):
+    """「放入資料」：複製到容器看不到的暫存區、核對，再一次改名放進同事專案的 data/。"""
 
     def test_projects_and_sources(self):
         g = self.g
@@ -1122,12 +1129,48 @@ class Put(VM):
         self.assertEqual((self.src/"a.csv").read_bytes(), self.files["a.csv"])     # the source stays
         self.assertIn(f"放入資料：/home/tpadmin/ecg-v2 → user1 的 /workspace/proj/data/ecg-v2（{count} 個檔案",
                       Path(g.P(g.LOG_FILE)).read_text())
+        # R2.2.6: the same two files next to the keys, which the container mounts read-only (tp data --verify uses
+        # them without a digest). Root's on the VM: neither is handed to the colleague.
+        self.assertEqual(((self.rec/"ecg-v2.sha256").read_bytes(), (self.rec/"ecg-v2.source").read_text()),
+                         (manifest, record))
+        for p in (self.rec.parent, self.rec):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755)
+        self.assertEqual(sorted(os.listdir(self.rec)), ["ecg-v2.sha256", "ecg-v2.source"])
+        for p in self.rec.iterdir():
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644)
         # The same name again is refused: nothing is replaced or merged.
         with self.assertRaisesRegex(g.Fail, "已經有了：放入不會覆蓋或合併"):
             self.put()
         self.assertEqual(self.staged(), [])
         self.put("ecg-v2b")
         self.assertEqual(sorted(os.listdir(man)), ["ecg-v2.sha256", "ecg-v2.source", "ecg-v2b.sha256", "ecg-v2b.source"])
+        self.assertEqual(sorted(os.listdir(self.rec)), ["ecg-v2.sha256", "ecg-v2.source", "ecg-v2b.sha256", "ecg-v2b.source"])
+        # The colleague deleted it; put in again under the same name, the record is the new one.
+        shutil.rmtree(dest)
+        (self.src/"a.csv").write_bytes(b"new\n")
+        self.put()
+        self.assertEqual((self.rec/"ecg-v2.sha256").read_bytes(), listing(dest))
+        self.assertNotEqual((self.rec/"ecg-v2.sha256").read_bytes(), manifest)
+        self.assertEqual(sorted(os.listdir(self.rec)), ["ecg-v2.sha256", "ecg-v2.source", "ecg-v2b.sha256", "ecg-v2b.source"])
+
+    def test_record_only_when_put_in(self):
+        """No record for data that did not get in; a record folder that is a symlink is not followed."""
+        g = self.g
+        real = os.rename
+
+        def rename(a, b, **kw):
+            if a == "ecg-v2":
+                raise OSError(errno.EIO, "Input/output error")
+            return real(a, b, **kw)
+        with patch.object(g.os, "rename", side_effect=rename):
+            self.refused("放入失敗，沒有放入")
+        self.assertEqual(os.listdir(self.rec), [])
+        self.rec.rmdir()
+        self.rec.symlink_to(self.ws/"elsewhere")
+        self.refused("開不了 proj")
+        self.rec.unlink()
+        self.put()
+        self.assertEqual(sorted(os.listdir(self.rec)), ["ecg-v2.sha256", "ecg-v2.source"])
 
     def test_put_refusals_leave_nothing_behind(self):
         g = self.g
@@ -1467,9 +1510,11 @@ class Put(VM):
         out = self.out()
         digest = hashlib.sha256((self.data/".tp-manifest/ecg-v2.sha256").read_bytes()).hexdigest()
         for text in ("專案：other、proj", f"已放入 alice 的 /workspace/proj/data/ecg-v2：{len(self.files)} 個檔案",
-                     "檔案清單：/workspace/proj/data/.tp-manifest/ecg-v2.sha256", f"摘要值：{digest}",
-                     "tp data --verify ecg-v2 <摘要值>", "（Claude 角色 R2.2.5 起）"):
+                     f"摘要值：{digest}", "告訴同事資料的名稱 ecg-v2 就好", "用 tp data --verify ecg-v2 自己核對",
+                     "不用轉告摘要值；Claude 角色 R2.2.6 起", "同事的 tp 還是舊版（R2.2.5）時才要轉告",
+                     "tp data --verify ecg-v2 <摘要值>"):
             self.assertIn(text, out)
+        self.assertNotIn("檔案清單：", out)
         # Only one project: it is the default. A folder name that cannot be used has no default.
         (self.ws/"other/.tp/origin").unlink()
         os.rename(self.src, self.src.with_name("ecg v3"))
@@ -1497,6 +1542,255 @@ class Put(VM):
         self.assertIn("核准的資料目錄（/data）裡已經有 ecg-v2", self.out())
         self.assertEqual(sorted(os.listdir(self.data)), [".tp-manifest", "ecg-v2-alice"])
         self.assertEqual(sorted(os.listdir(self.data/".tp-manifest")), ["ecg-v2-alice.sha256", "ecg-v2-alice.source"])
+
+
+class HostPut(PutBase):
+    """python3 -I gpu-side.py put <資料夾> on the GPU server: ssh, sudo and tar are fakes, and the VM side is the same
+    release's put-vm run for real (TEST mode) in the VM's home, where tp-gpu-kit is."""
+
+    def setUp(self):
+        super().setUp()
+        g = self.g
+        t = g.TEST
+        self.stack.enter_context(patch.dict(os.environ, TP_SETUP_TEST_PUT_RESERVE="0"))
+        self.stack.enter_context(patch.object(g.pwd, "getpwuid",
+                                              return_value=types.SimpleNamespace(pw_dir="/home/gpuadmin")))
+        self.vmhome = Path(g.P("/home/tpadmin"))
+        (self.vmhome/"tp-gpu-kit").symlink_to(self.kits["gpu"])
+        self.host = Path(g.P("/home/gpuadmin/ecg-v2"))
+        shutil.copytree(self.src, self.host, symlinks=True)
+        shutil.rmtree(self.src)             # only the GPU server has it
+        bin = Path(g.P("/bin"))
+        bin.mkdir(parents=True, exist_ok=True)
+        tar = shutil.which("tar")
+        self.ssh_log = Path(t)/"ssh.log"
+        fakes = {
+            "ssh": f"""#!{os.path.realpath(__import__("sys").executable)} -I
+import json, os, sys
+a = sys.argv[1:]
+with open({str(self.ssh_log)!r}, "a") as f:
+    f.write(json.dumps(a) + "\\n")
+if "-O" in a:
+    sys.exit(0)
+if "-M" in a:
+    rc = os.path.join({t!r}, "ssh-master-rc")
+    sys.exit(int(open(rc).read()) if os.path.exists(rc) else 0)
+os.chdir({str(self.vmhome)!r})
+os.execv("/bin/sh", ["sh", "-c", a[-1]])
+""",
+            "sudo": '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n',
+            "tar": f'#!/bin/sh\nexec {tar} "$@"\n',
+            "docker": f'#!/bin/sh\n[ -f {t}/docker-top ] || exit 1\ncat {t}/docker-top\n',
+        }
+        for name, text in fakes.items():
+            (bin/name).write_text(text)
+            os.chmod(bin/name, 0o755)
+
+    def host_put(self, *answers, folder="/home/gpuadmin/ecg-v2"):
+        with patch("builtins.input", side_effect=list(answers)) as self.inp, patch.object(self.g.sys, "stdin", io.StringIO()):
+            return self.g.put_main(["put", folder])
+
+    def ssh_calls(self):
+        return [json.loads(x) for x in self.ssh_log.read_text().splitlines()] if self.ssh_log.exists() else []
+
+    def temp(self):
+        top = self.vmhome/"tp-gpu-put"
+        return sorted(os.listdir(top)) if top.exists() else None
+
+    def test_one_command_puts_and_records(self):
+        g = self.g
+        self.assertEqual(self.host_put("alice", "proj", ""), 0)            # Enter: the folder's own name
+        dest = self.data/"ecg-v2"
+        for rel, data in self.files.items():
+            self.assertEqual((dest/rel).read_bytes(), data, rel)
+        self.assertTrue((dest/"empty").is_dir())
+        self.assertEqual(stat.S_IMODE((dest/"run.sh").stat().st_mode), 0o755)
+        manifest = (self.data/".tp-manifest/ecg-v2.sha256").read_bytes()
+        self.assertEqual(manifest, listing(dest))
+        self.assertEqual((self.rec/"ecg-v2.sha256").read_bytes(), manifest)
+        record = (self.rec/"ecg-v2.source").read_text()
+        for text in ("資料：ecg-v2\n", "（GPU 管理員在 GPU 伺服器用 put 放入）\n", "來源：GPU 伺服器上的資料夾 ecg-v2\n",
+                     f"檔案數：{len(self.files)}，共 {sum(len(d) for d in self.files.values())} bytes\n"):
+            self.assertIn(text, record)
+        self.assertNotIn("/home", record)
+        self.assertEqual((self.data/".tp-manifest/ecg-v2.source").read_text(), record)
+        log = Path(g.P(g.LOG_FILE)).read_text()
+        self.assertRegex(log, r"放入資料：GPU 伺服器上的 /home/gpuadmin/ecg-v2（暫存在 /home/tpadmin/tp-gpu-put/"
+                              r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}/ecg-v2） → user1 的 /workspace/proj/data/ecg-v2")
+        # The temporary copy on the VM is gone; so is the SSH control folder here.
+        self.assertIsNone(self.temp())
+        self.assertEqual(self.staged(), [])
+        out = self.out()
+        digest = hashlib.sha256(manifest).hexdigest()
+        for text in ("同事：alice、bob", "專案：other、proj", "清點 /home/gpuadmin/ecg-v2 …",
+                     "請確認上面列的是核准給這位同事用的資料。", "複製到暫存區",    # the VM's output, shown here
+                     f"已放入 alice 的 /workspace/proj/data/ecg-v2：{len(self.files)} 個檔案", f"摘要值：{digest}",
+                     "用 tp data --verify ecg-v2 自己核對"):
+            self.assertIn(text, out)
+        self.assertNotIn(g.PUT_MARK, out)
+        self.yes.assert_called_once_with("把 /home/gpuadmin/ecg-v2 複製一份放進 alice 的 /workspace/proj/data/ecg-v2？", False)
+        # One login: the master first, then every call through it, and no forwarding of any kind.
+        calls = self.ssh_calls()
+        master, *rest, close = calls
+        self.assertEqual(master[:2], ["-M", "-S"])
+        self.assertTrue({"-f", "-N", "ControlPersist=1800"} <= set(master))
+        ctl = master[2]
+        self.assertFalse(os.path.exists(os.path.dirname(ctl)))
+        self.assertEqual(close, ["-S", ctl, "-O", "exit", "tpadmin@172.31.251.2"])
+        ops = []
+        for c in [master] + rest:
+            for opt in ("ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no"):
+                self.assertIn(opt, c)
+        for c in rest:
+            self.assertEqual(c[:4], ["-S", ctl, "-o", "ControlMaster=no"])
+            self.assertIn("RemoteCommand=none", c)
+            self.assertEqual(c[-2], "tpadmin@172.31.251.2")
+            words = c[-1].split()
+            ops.append(" ".join(words[:words.index("put-vm") + 2]))
+        self.assertEqual(ops, ["sudo -n python3 -I tp-gpu-kit/gpu-side.py put-vm info",
+                               "sudo -n python3 -I tp-gpu-kit/gpu-side.py put-vm check",
+                               "python3 -I tp-gpu-kit/gpu-side.py put-vm recv",          # tpadmin itself
+                               "sudo -n python3 -I tp-gpu-kit/gpu-side.py put-vm apply",
+                               "python3 -I tp-gpu-kit/gpu-side.py put-vm clean"])
+
+    def test_name_programs_and_cancel(self):
+        g = self.g
+        (self.data/"ecg-v2").mkdir(parents=True)
+        Path(g.TEST, "docker-top").write_text("PID ELAPSED COMMAND\n1 01:00 /sbin/docker-init -- sshd\n"
+                                              "7 01:02:03 python train.py --epochs 9\n")
+        self.assertEqual(self.host_put("carol", "alice", "nope", "proj", "", "ecg v2", "ecg-v2b"), 0)
+        out = self.out()
+        for text in ("  沒有這個名稱", "  沒有這個專案", "已經有了：放入不會覆蓋或合併", "只能用英數字和 . _ + -",
+                     "alice 的容器裡有程式在跑：python train.py --epochs 9（已執行 01:02:03）。"):
+            self.assertIn(text, out)
+        self.assertTrue((self.data/"ecg-v2b/a.csv").is_file())
+        self.assertEqual(os.listdir(self.data/"ecg-v2"), [])
+        # Enter at the colleague, Enter at the name once it has no default, and No at the question:
+        # nothing sent, nothing left.
+        n = len(self.ssh_calls())
+        self.assertEqual(self.host_put(""), 3)
+        self.assertEqual(self.host_put("alice", "proj", "", ""), 3)
+        self.assertIn("已經有了：放入不會覆蓋或合併", self.out())
+        asked = [c.args[0] for c in self.inp.call_args_list]
+        self.assertEqual(asked[-2:], ["放進 data/ 的資料夾名稱（英數字和 . _ + -） [ecg-v2]：",
+                                      "放進 data/ 的資料夾名稱（英數字和 . _ + -；直接按 Enter 取消）："])
+        self.yes.return_value = False
+        self.assertEqual(self.host_put("alice", "proj", "ecg-v2c"), 3)
+        self.assertIn("沒有放入。", self.out())
+        self.assertFalse((self.data/"ecg-v2c").exists())
+        self.assertFalse(any("recv" in c[-1] for c in self.ssh_calls()[n:]))
+        self.assertIsNone(self.temp())
+        # Bob has no project yet.
+        self.yes.return_value = True
+        self.assertEqual(self.host_put("bob"), 1)
+        self.assertIn("✗ bob 的 /workspace 裡還沒有 tp 同步過的專案", self.out())
+
+    def test_source_checked_here(self):
+        g = self.g
+        for folder, why in (("/home/gpuadmin", "不能是你的家目錄或它的上層：請給裡面放資料的那個資料夾，例如 /home/gpuadmin/ecg-v2"),
+                            ("/home/gpuadmin/missing", "要是已經存在的資料夾"), ("/etc/ssh", "系統的目錄")):
+            self.assertEqual(self.host_put(folder=folder), 1)
+            self.assertIn(why, self.out())
+        (self.host/"link").symlink_to("a.csv")
+        self.assertEqual(self.host_put(), 1)
+        self.assertIn("符號連結 link", self.out())
+        (self.host/"link").unlink()
+        os.chmod(self.host/"sub/deep", 0)
+        self.addCleanup(os.chmod, self.host/"sub/deep", 0o755)
+        self.assertEqual(self.host_put(), 1)
+        self.assertIn("你的帳號讀不到來源裡的 sub/deep", self.out())
+        self.assertEqual(self.ssh_calls(), [])                  # nothing reaches the VM before the folder is fine
+
+    def test_vm_side_refusals_clean_up(self):
+        g = self.g
+        # The source changes after it was counted here: the VM counts it again and puts nothing in.
+        def late(*a):
+            (self.host/"late.csv").write_text("x")
+            return True
+        self.yes.side_effect = late
+        self.assertEqual(self.host_put("alice", "proj", ""), 1)
+        self.assertIn("傳到 VM 的資料（9 個檔案", self.out())
+        self.assertIn("和 GPU 伺服器上清點的（8 個檔案", self.out())
+        self.yes.side_effect = None
+        (self.host/"late.csv").unlink()
+        self.assertFalse((self.data/"ecg-v2").exists())
+        self.assertEqual((self.temp(), self.staged(), os.listdir(self.rec) if self.rec.exists() else []), (None, [], []))
+        # The VM's menu is open (it holds the lock): nothing is put in, and the copy is deleted.
+        lock = Path(g.P(g.LOCK_FILE))
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        g.fcntl.flock(fd, g.fcntl.LOCK_EX)
+        self.assertEqual(self.host_put("alice", "proj", ""), 1)
+        self.assertIn("✗ VM：VM 上有另一個設定腳本正在執行（例如 VM 的選單還開著）", self.out())
+        self.assertIn("刪掉 VM 上的暫存", self.out())
+        self.assertIsNone(self.temp())
+        g.fcntl.flock(fd, g.fcntl.LOCK_UN)
+        # Not enough room on the VM for the two copies: stopped before anything is sent.
+        n = len(self.ssh_calls())
+        with patch.dict(os.environ, TP_SETUP_TEST_PUT_RESERVE=str(1 << 62)):
+            self.assertEqual(self.host_put("alice", "proj", ""), 1)
+        self.assertIn("所在的磁碟只剩", self.out())
+        self.assertFalse(any("recv" in c[-1] for c in self.ssh_calls()[n:]))
+        self.assertIsNone(self.temp())
+        self.assertEqual(self.host_put("alice", "proj", ""), 0)
+
+    def test_leftovers_old_kit_and_no_login(self):
+        g = self.g
+        old = self.vmhome/"tp-gpu-put/20261201-000000-deadbeef/ecg"
+        old.mkdir(parents=True)
+        (old/"x").write_text("x")
+        (self.vmhome/"tp-gpu-put/not-an-id").mkdir()
+        self.yes.side_effect = [False, False]           # keep the leftover; then No at the question
+        self.assertEqual(self.host_put("alice", "proj", ""), 3)
+        self.assertIn("VM 上有之前沒有完成的放入留下的暫存（~/tp-gpu-put/）：20261201-000000-deadbeef（2026-12-01 00:00 UTC 開始）",
+                      self.out())
+        self.assertEqual(self.temp(), ["20261201-000000-deadbeef", "not-an-id"])
+        self.yes.side_effect = None
+        self.assertEqual(self.host_put("alice", "proj", ""), 0)
+        self.assertEqual(self.temp(), ["not-an-id"])    # only what put made is deleted
+        # The VM still has an older kit: it does not answer put-vm.
+        (self.vmhome/"tp-gpu-kit").unlink()
+        (self.vmhome/"tp-gpu-kit").mkdir()
+        (self.vmhome/"tp-gpu-kit/gpu-side.py").write_text("import sys\nprint('用法：…')\nsys.exit(2)\n")
+        self.assertEqual(self.host_put(), 1)
+        self.assertIn("VM 沒有回覆 put 的結果（info，結束碼 2：用法：…）", self.out())
+        self.assertIn("要和這台是同一版", self.out())
+        Path(g.TEST, "ssh-master-rc").write_text("255")
+        self.assertEqual(self.host_put(), 1)
+        self.assertIn("登入不了 VM（ssh 結束碼 255）", self.out())
+
+    def test_put_vm_rejects_bad_requests(self):
+        g = self.g
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(g.put_main(["put-vm", "info"]), 2)
+            self.assertEqual(g.put_main(["put-vm", "rm", "7b7d"]), 2)
+            self.assertEqual(g.put_main(["put-vm", "info", "zz"]), 2)
+        self.assertIn("不用自己執行", err.getvalue())
+
+        def reply(op, **params):
+            before = len(self.out())
+            rc = g.put_vm(op, params)
+            line = self.out()[before:].strip().splitlines()[-1]
+            self.assertTrue(line.startswith(g.PUT_MARK), line)
+            return rc, json.loads(line[len(g.PUT_MARK):])
+        rc, res = reply("info")
+        self.assertEqual((rc, res["proto"], [u["name"] for u in res["users"]]), (0, 1, ["alice", "bob"]))
+        for params, why in (({"id": "../x", "base": "ecg"}, "暫存的編號或資料夾名稱不對"),
+                            ({"id": "20261201-000000-deadbeef", "base": ".."}, "暫存的編號或資料夾名稱不對"),
+                            ({"id": "20261201-000000-deadbeef", "base": "a/b"}, "暫存的編號或資料夾名稱不對")):
+            rc, res = reply("recv", **params)
+            self.assertEqual((rc, res["error"]), (1, why))
+        rc, res = reply("check", user="carol", proj="proj", name="x", files=1, bytes=1)
+        self.assertEqual((rc, res["error"]), (1, "VM 上沒有同事 carol"))
+        rc, res = reply("check", user="alice", proj="plain", name="x", files=1, bytes=1)
+        self.assertIn("沒有 tp 同步過的專案 plain", res["error"])
+        rc, res = reply("check", user="alice", proj="proj", name="-x", files=1, bytes=1)
+        self.assertEqual(rc, 0)
+        self.assertIn("name_error", res)
+        rc, res = reply("clean", ids=["../../srv", "20261201-000000-deadbeef"])
+        self.assertEqual((rc, res["removed"]), (0, []))
+        self.assertIn("put check 沒有完成：VM 上沒有同事 carol", Path(g.P(g.LOG_FILE)).read_text())
 
 
 class CheckFiles(unittest.TestCase):

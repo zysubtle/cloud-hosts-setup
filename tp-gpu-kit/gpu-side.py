@@ -7,6 +7,8 @@ Switch 的管理員照「手冊-Switch伺服器.md」、GPU 伺服器的管理�
   sudo python3 -I gpu-side.py switch|gpu|vm  直接指定這台是哪一台
   python3 -I gpu-side.py build               建置用的電腦：建置共用映像 tp-gpu-base，或打包加裝的 Python 套件
                                               （不用 sudo，要能執行 docker）
+  python3 -I gpu-side.py put <資料夾>        GPU 伺服器：把這台的資料夾放進某位同事專案的 data/（用你自己的帳號，
+                                              不要加 sudo；見「手冊-GPU伺服器.md」的「放入資料」）
   sudo python3 -I gpu-side.py remove [switch|gpu|vm]
                                               移除這台的 tp 設定（也清掉舊版 GPU 偵錯工具 dbg-* 留下的）
 
@@ -3906,6 +3908,7 @@ PUT_NAME = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"      # 放進 data/ 的資料夾�
 PUT_RESERVE = 5 * 1024 ** 3                         # 放入以後，磁碟至少還要留下的空間
 PUT_DEPTH = 64                                      # 來源最多幾層資料夾
 NO_FOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
+PUT_RECORDS = "put"     # 放入記錄：/srv/tp-gpu/userN/keys/put/<專案>/<名稱>.sha256、.source（容器裡唯讀的 /etc/tp-gpu/keys/put/）
 
 
 def vm_export():
@@ -4171,7 +4174,7 @@ def put_bad_name(name):
         name.encode("utf-8")
     except UnicodeEncodeError:
         return "不是 UTF-8 的檔名"
-    if "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+    if "\\" in name or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in name):
         return "含反斜線、換行或其他控制字元"
     return ""
 
@@ -4189,20 +4192,22 @@ def put_home():
         return f"/home/{EXPORT_OWNER}"
 
 
-def put_source(v):
+def put_source(v, home=None, where="這台 VM ", who=EXPORT_OWNER):
     """「放入資料」的來源：這台 VM 上已經存在的資料夾（它和上層都不是符號連結），不能是 /、系統的目錄、
     EXPORT_OWNER 的家目錄本身（少打一層時，.ssh、指令紀錄都會進到容器）、名稱以 . 開頭的資料夾或在它裡面
-    （.ssh、.config 這類）、同事的檔案或 tp 的設定。回傳錯誤訊息，可以用時回傳 None。"""
+    （.ssh、.config 這類）、同事的檔案或 tp 的設定。回傳錯誤訊息，可以用時回傳 None。
+    GPU 伺服器上的 put 也用這個檢查來源：home 是執行的人的家目錄，where、who 是訊息裡的「這台」和「誰的家目錄」。"""
     p = put_norm(v)
-    home = put_home()
+    home = home or put_home()
     if not p or put_bad_name(p):
-        return f"要是這台 VM 上資料夾的完整路徑，例如 {home}/ecg-v2"
+        return f"要是{where}上資料夾的完整路徑，例如 {home}/ecg-v2"
     if p == "/" or re.match(r"/(proc|sys|dev|run)(/|$)", p):
         return "不能是 / 或系統的虛擬目錄（/proc、/sys、/dev、/run）"
     if re.match(r"/(etc|root|boot|usr|s?bin|lib(32|64|x32)?)(/|$)", p) or re.match(r"/var(/(?!tmp/).*)?$", p):
         return "不能是系統的目錄（/etc、/root、/usr、/var 等；/var 裡只有 /var/tmp 底下的資料夾可以）"
     if p == home or home.startswith(p + "/"):
-        return f"不能是 {EXPORT_OWNER} 的家目錄或它的上層：請給裡面放資料的那個資料夾，例如 {home}/ecg-v2"
+        return (f"不能是{cjk_gap(who)}{' ' if who.isascii() else ''}的家目錄或它的上層：請給裡面放資料的那個資料夾，"
+                f"例如 {home}/ecg-v2")
     real = os.path.realpath(P(p))
     if not os.path.isdir(P(p)) or real != os.path.join(os.path.realpath(P("/")), p.lstrip("/")):
         return "要是已經存在的資料夾，它和上層都不能是符號連結"
@@ -4365,6 +4370,30 @@ def put_manifest(sums):
     return b"".join(h.encode() + b"  " + p + b"\n" for p, h in lines)
 
 
+def put_count(fd, src, readable=False):
+    """清點資料夾 fd（src 是它的路徑）：印出檔案數、大小和最上層有什麼，回傳 ({相對路徑: 大小}, 資料夾數)。
+    沒有檔案、有符號連結或特殊檔案時 Fail。readable：每一項都要讀得到（GPU 伺服器上的 put 用自己的帳號讀）。"""
+    say(f"清點 {src} …")
+    files, dirs = {}, [0]
+
+    def count(d, nm, r, st):
+        if readable and not os.access(nm, os.R_OK | (os.X_OK if stat.S_ISDIR(st.st_mode) else 0), dir_fd=d):
+            raise Fail(f"你的帳號讀不到來源裡的 {r}：請先確認整個資料夾都讀得到")
+        if stat.S_ISREG(st.st_mode):
+            files[r] = st.st_size
+        else:
+            dirs[0] += 1
+    put_walk(fd, "", count)
+    total = sum(files.values())
+    top = put_entries(fd, "")
+    shown = "、".join(nm + ("/" if stat.S_ISDIR(st.st_mode) else "") for nm, _, st in top[:8])
+    say(f"  {len(files)} 個檔案，共 {put_size(total)}（{total} bytes）；最上層有：{shown or '（空的）'}"
+        + (f" 等 {len(top)} 項" if len(top) > 8 else ""))
+    if not files:
+        raise Fail(f"{src} 裡沒有檔案")
+    return files, dirs[0]
+
+
 def put_progress(total, what):
     """每 10 秒印一次進度的函式（參數是這次又處理了多少 bytes）。"""
     done, last = [0], [time.monotonic()]
@@ -4461,18 +4490,78 @@ def put_data():
     done = put_run(u, proj, src, name)
     if not done:
         return
-    count, total, digest = done
+    put_done(u["name"], proj, name, *done)
+
+
+def put_done(who, proj, name, count, total, digest):
+    """放入以後的說明（VM 選單和 GPU 伺服器上的 put 都印這一段）。"""
     where = f"/workspace/{proj}/data/{name}"
-    ok(f"已放入 {u['name']} 的 {where}：{count} 個檔案，共 {put_size(total)}（{total} bytes）")
-    say(f"檔案清單：/workspace/{proj}/data/.tp-manifest/{name}.sha256")
+    ok(f"已放入 {who} 的 {where}：{count} 個檔案，共 {put_size(total)}（{total} bytes）")
     say(f"摘要值：{digest}")
-    say(f"請回覆同事容器裡的路徑 {where}、檔案數、大小和摘要值。同事在 Claude 伺服器用"
-        f" tp data --verify {name} <摘要值> 核對（Claude 角色 R2.2.5 起）。")
+    say(f"告訴同事資料的名稱 {name} 就好：同事的 Claude 用 tp data 看得到 GPU 管理員放進這個專案的資料，"
+        f"用 tp data --verify {name} 自己核對（和這台寫在容器唯讀位置的放入記錄比對，不用轉告摘要值；Claude 角色 R2.2.6 起）。")
+    say(f"同事的 tp 還是舊版（R2.2.5）時才要轉告：容器裡的路徑 {where} 和上面的摘要值"
+        f"（同事用 tp data --verify {name} <摘要值> 核對）。")
 
 
-def put_run(u, proj, src, name):
+def put_consent(who, where, progs):
+    """放入以前的說明（VM 選單和 GPU 伺服器上的 put 都印這一段）：容器裡在跑的程式（progs，見 programs）、誰讀得到。"""
+    if progs:
+        say(f"{who} 的容器裡有程式在跑：{programs_text(progs)}。")
+        say(f"新的資料放進 {where}，不會改到正在讀的檔案；程式要用新的資料，通常要重新執行（請和同事確認）。")
+    say(f"放進去以後，{who} 的容器裡的程式和 Claude 都讀得到，內容可能被傳至外部服務：請確認上面列的是"
+        "核准給這位同事用的資料。")
+
+
+def put_record(n, proj, name, manifest, record):
+    """放入記錄：檔案清單和來源記錄另外寫一份到 /srv/tp-gpu/userN/keys/put/<專案>/。keys 屬於 root，容器裡唯讀掛在
+    /etc/tp-gpu/keys（登入容器的公鑰也在這裡；check-containers.py 每分鐘確認是唯讀），容器的設定不用改。
+    容器裡的程式改不了這份記錄：同事的 tp data --verify 用它核對，不用轉告摘要值。同一個名稱再放一次時換成新的。"""
+    fds = [put_dir(None, P(f"/srv/tp-gpu/user{n}/keys"))]
+    try:
+        for part in (PUT_RECORDS, proj):
+            try:
+                os.mkdir(part, 0o755, dir_fd=fds[-1])
+            except FileExistsError:
+                pass
+            fds.append(put_dir(fds[-1], part))
+            os.fchmod(fds[-1], 0o755)
+        d = fds[-1]
+        for ext, data in (("source", record), ("sha256", manifest)):
+            tmp = f".{name}.{ext}.tp-new"
+            if not put_absent(d, tmp):
+                os.unlink(tmp, dir_fd=d)
+            f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NO_FOLLOW, 0o644, dir_fd=d)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(f, view):]
+                os.fchmod(f, 0o644)
+                os.fsync(f)
+            finally:
+                os.close(f)
+            os.rename(tmp, f"{name}.{ext}", src_dir_fd=d, dst_dir_fd=d)
+        os.fsync(d)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def put_record_drop(n, proj, name):
+    """刪掉 put_record 剛寫的記錄（資料最後沒有放進去時）。刪不掉就算了：放入失敗的訊息已經會印出來。"""
+    for ext in ("sha256", "source"):
+        try:
+            os.unlink(P(f"/srv/tp-gpu/user{n}/keys/{PUT_RECORDS}/{proj}/{name}.{ext}"))
+        except OSError:
+            pass
+
+
+def put_run(u, proj, src, name, expect=None, origin=None):
     """把這台 VM 上的資料夾 src 複製到 u 的專案 proj 的 data/name：先清點、確認，複製到暫存區並核對，
-    再一次改名放進去。回傳 (檔案數, bytes, 摘要值)；沒有放入時回傳 None。"""
+    再一次改名放進去。回傳 (檔案數, bytes, 摘要值)；沒有放入時回傳 None。
+    改名放進去以前，把檔案清單和來源記錄另外寫一份到 keys/put/（put_record：容器裡唯讀，tp data --verify 用它核對）。
+    GPU 伺服器上的 put 呼叫時（put_vm 的 apply）：已經在 GPU 伺服器問過，這裡不再問；expect 是 GPU 伺服器上清點的
+    [檔案數, bytes]，傳到 VM 的不同就不放入；origin 是 (怎麼放入的, 來源, 紀錄檔裡的來源)。"""
     n, ids = u["n"], (u["uid"], u["uid"])
     ws, inc = f"/srv/tp-gpu/user{n}/workspace", f"/srv/tp-gpu/user{n}/{INCOMING}"
     where = f"/workspace/{proj}/data/{name}"
@@ -4488,20 +4577,11 @@ def put_run(u, proj, src, name):
         if data_fd is not None and not put_absent(data_fd, name):
             raise Fail(f"{u['name']} 的 {where} 已經有了：放入不會覆蓋或合併，請換一個名稱（例如加上版本 {name}-v2）")
         src_fd = keep(put_dir(None, P(src)))
-        say(f"清點 {src} …")
-        files = {}
-
-        def count(fd, nm, r, st):
-            if stat.S_ISREG(st.st_mode):
-                files[r] = st.st_size
-        put_walk(src_fd, "", count)
+        files = put_count(src_fd, src)[0]
         total = sum(files.values())
-        top = put_entries(src_fd, "")
-        shown = "、".join(nm + ("/" if stat.S_ISDIR(st.st_mode) else "") for nm, _, st in top[:8])
-        say(f"  {len(files)} 個檔案，共 {put_size(total)}（{total} bytes）；最上層有：{shown or '（空的）'}"
-            + (f" 等 {len(top)} 項" if len(top) > 8 else ""))
-        if not files:
-            raise Fail(f"{src} 裡沒有檔案")
+        if expect is not None and [len(files), total] != list(expect):
+            raise Fail(f"傳到 VM 的資料（{len(files)} 個檔案，{total} bytes）和 GPU 伺服器上清點的（{expect[0]} 個檔案，"
+                       f"{expect[1]} bytes）不同：沒有放入。請等來源不再變動後再放一次")
         if os.path.islink(P(inc)) or (os.path.lexists(P(inc)) and not os.path.isdir(P(inc))):
             raise Fail(f"{inc} 不是資料夾：請先確認是什麼再移走")
         mkdir(inc, 0o700)
@@ -4520,15 +4600,11 @@ def put_run(u, proj, src, name):
                        "請先清出空間（或加大 VM 的磁碟，見 README-IT.md「VM 的磁碟和記憶體」）")
         if fs.f_files and fs.f_favail < len(files) + 10000:
             raise Fail(f"磁碟能再建立的檔案數（inode）只剩 {fs.f_favail} 個：放入 {len(files)} 個檔案以後至少要留 10000 個")
-        progs = programs(f"tp-gpu-user{n}")
-        if progs:
-            say(f"{u['name']} 的容器裡有程式在跑：{programs_text(progs)}。")
-            say(f"新的資料放進 {where}，不會改到正在讀的檔案；程式要用新的資料，通常要重新執行（請和同事確認）。")
-        say(f"放進去以後，{u['name']} 的容器裡的程式和 Claude 都讀得到，內容可能被傳至外部服務：請確認上面列的是"
-            "核准給這位同事用的資料。")
-        if not yes(f"把 {src} 複製一份放進 {u['name']} 的 {where}？", False):
-            say("沒有放入。")
-            return None
+        if expect is None:                  # GPU 伺服器上的 put 已經問過了
+            put_consent(u["name"], where, programs(f"tp-gpu-user{n}"))
+            if not yes(f"把 {src} 複製一份放進 {u['name']} 的 {where}？", False):
+                say("沒有放入。")
+                return None
         say(f"複製到暫存區 {inc}（容器看不到），一邊計算 SHA-256…")
         os.mkdir(name, 0o700, dir_fd=inc_fd)
         leftover.append(name)
@@ -4557,9 +4633,9 @@ def put_run(u, proj, src, name):
         digest = hashlib.sha256(manifest).hexdigest()
         # 這份記錄容器讀得到，tp data --verify 也會印在 Claude 伺服器上：來源只寫資料夾名稱，
         # 完整路徑（可能帶出 VM 上的目錄名稱）只記在這台的紀錄檔（見最後的 log）。
+        by, came = origin[:2] if origin else ("GPU 管理員用 VM 選單「放入資料」放入", f"VM 上的資料夾 {os.path.basename(src)}")
         record = (f"資料：{name}\n放入時間：{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}"
-                  f"（GPU 管理員用 VM 選單「放入資料」放入）\n來源：VM 上的資料夾 {os.path.basename(src)}\n"
-                  f"檔案數：{len(sums)}，共 {total} bytes\n").encode()
+                  f"（{by}）\n來源：{came}\n檔案數：{len(sums)}，共 {total} bytes\n").encode()
         for ext, data in (("sha256", manifest), ("source", record)):
             leftover.append(f".{name}.{ext}")
             put_write(inc_fd, f".{name}.{ext}", data, ids)
@@ -4581,7 +4657,12 @@ def put_run(u, proj, src, name):
                            "沒有放入，請同事先移走它")
         if not put_absent(data_fd, name):
             raise Fail(f"{u['name']} 的 {where} 剛剛被建立了：沒有放入，請換一個名稱再放一次")
-        os.rename(name, name, src_dir_fd=inc_fd, dst_dir_fd=data_fd)
+        put_record(n, proj, name, manifest, record)
+        try:
+            os.rename(name, name, src_dir_fd=inc_fd, dst_dir_fd=data_fd)
+        except OSError:
+            put_record_drop(n, proj, name)      # 沒有放進去：不留下記錄（tp data 不會說成「放入過」）
+            raise
         leftover.remove(name)
         try:
             for ext in ("sha256", "source"):
@@ -4601,8 +4682,398 @@ def put_run(u, proj, src, name):
             say("  清掉這次留在暫存區的：")
         for x in leftover:
             rm_path(f"{inc}/{x}")
-    log(f"放入資料：{src} → user{n} 的 {where}（{len(sums)} 個檔案，{total} bytes，摘要值 {digest}）")
+    log(f"放入資料：{origin[2] if origin else src} → user{n} 的 {where}（{len(sums)} 個檔案，{total} bytes，"
+        f"摘要值 {digest}）")
     return len(sums), total, digest
+
+
+# ---- GPU 伺服器上一步放入：python3 -I gpu-side.py put <資料夾>（GPU 管理員自己的帳號，不用 sudo）----
+# GPU 伺服器上清點資料夾，經 SSH（只登入一次）問 VM 有哪些同事和專案、檢查名稱和空間，問過以後才把資料夾傳到 VM 上
+# tpadmin 家目錄裡的暫存 ~/tp-gpu-put/<編號>/<資料夾名稱>，請 VM 照「放入資料」放進去（put_run，同一套檢查），
+# 最後刪掉暫存（失敗時也刪；沒刪掉的，下次執行時會問要不要刪）。VM 那一邊是 VM 上同一版設定包的
+# put-vm <動作> <參數>：參數是 JSON 的十六進位（避開引號和編碼的問題），結果是最後一行 PUT_MARK 開頭的 JSON。
+PUT_TEMP = "tp-gpu-put"                 # VM 上 tpadmin 家目錄裡的暫存（傳過來的資料夾；放入以後刪掉）
+PUT_KIT = "tp-gpu-kit/gpu-side.py"      # VM 上的設定包（在 tpadmin 的家目錄，見 gpu_vm_hint）
+PUT_MARK = "TP-PUT "
+PUT_PROTO = 1                           # GPU 伺服器和 VM 的設定包要同一版：不同時 VM 的回覆沒有這個值
+PUT_ID = r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}"
+PUT_OPS = ("info", "check", "apply", "recv", "clean")      # 前三個要 sudo；recv、clean 用 tpadmin 自己
+
+
+def put_main(args):
+    """put <資料夾>（GPU 伺服器）和 put-vm <動作> <參數>（VM，由前者經 SSH 呼叫）。"""
+    prepare_env()
+    if DEPLOY_ROLE != "gpu" or not verify_release():
+        print("請使用完整且與角色相符的發佈包。禁止直接執行審查原始碼。", file=sys.stderr)
+        return 2
+    if TEST and os.environ.get("TP_SETUP_TEST_PUT_RESERVE"):     # 測試用：VM 那一邊在另一個程序
+        global PUT_RESERVE
+        PUT_RESERVE = int(os.environ["TP_SETUP_TEST_PUT_RESERVE"])
+    if args[0] == "put-vm":
+        params = None
+        if len(args) == 3 and args[1] in PUT_OPS:
+            try:
+                params = json.loads(bytes.fromhex(args[2]).decode())
+            except ValueError:
+                pass
+        if not isinstance(params, dict):
+            print("put-vm 由 GPU 伺服器上的 python3 -I gpu-side.py put 呼叫，不用自己執行。", file=sys.stderr)
+            return 2
+        return put_vm(args[1], params)
+    if len(args) != 2:
+        print("用法：python3 -I gpu-side.py put <資料夾>（在 GPU 伺服器上，用你自己的帳號，不要加 sudo）", file=sys.stderr)
+        return 2
+    if os.geteuid() == 0 and not TEST:
+        print("請用你自己的帳號執行，不要加 sudo：登入 VM 用的是你自己的 SSH 金鑰（和 ssh tpadmin@"
+              f"{VM_IP} 一樣）。", file=sys.stderr)
+        return 2
+    try:
+        put_host(args[1])
+        return 0
+    except Fail as e:
+        say()
+        say(f"✗ {e}")
+        return 1
+    except Stop as e:
+        say()
+        say(f"沒有放入{'：' + str(e) if str(e) else ''}。")
+        return 3
+    except KeyboardInterrupt:
+        say()
+        say("已中斷：沒有放入。")
+        return 130
+
+
+def put_cmd(cmd):
+    """put 自己接 stdin、stdout 執行的指令（ssh、tar）：測試時和 run 一樣只用假的。"""
+    if TEST and not os.path.exists(os.path.join(TEST, "bin", os.path.basename(cmd[0]))):
+        raise Fail(f"測試模式：沒有假的 {cmd[0]}，不執行")
+    return cmd
+
+
+def put_clean_text(v, limit=200):
+    """VM 回覆裡要印在畫面上的文字：去掉控制字元（例如會改寫終端機畫面的跳脫序列），太長的截斷。"""
+    v = "".join(c for c in str(v) if not (ord(c) < 32 or 127 <= ord(c) < 160))
+    return v if len(v) <= limit else v[:limit - 1] + "…"
+
+
+def put_when(pid):
+    """暫存編號裡的時間（UTC），例如 2026-12-22 08:00 UTC。"""
+    return f"{pid[:4]}-{pid[4:6]}-{pid[6:8]} {pid[9:11]}:{pid[11:13]} UTC"
+
+
+def put_host(folder):
+    """GPU 伺服器上的 put：見這一節開頭的說明。"""
+    if not TEST and VM_IP in local_ipv4s():
+        raise Fail("這台是 VM：在 VM 上請用選單 13 →「放入資料」")
+    home = put_norm(pwd.getpwuid(os.getuid()).pw_dir) or "/"
+    src = put_norm(os.path.abspath(folder))
+    err = put_source(src, home=home, where="這台 GPU 伺服器", who="你")
+    if err:
+        raise Fail(f"{folder}：{err}")
+    try:
+        fd = put_dir(None, P(src))
+        try:
+            files, dirs = put_count(fd, src, readable=True)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise Fail(f"讀不到 {src} 裡的檔案（{e.strerror}）：請先確認你的帳號讀得到整個資料夾") from None
+    total = sum(files.values())
+    # tar 的大小（估計）：每一項 512 bytes 的標頭，檔案補齊到 512 的倍數，最後補到 10240 的倍數
+    stream = sum(512 + -(-b // 512) * 512 for b in files.values()) + 512 * (dirs + 1) + 10240
+    base = os.path.basename(src)
+    vm = f"{EXPORT_OWNER}@{VM_IP}"
+    tmp = tempfile.mkdtemp(prefix="tp-gpu-put-")        # SSH 的控制連線（只有你讀得到，結束時刪掉）
+    ctl = os.path.join(tmp, "ssh")
+    # 不轉送任何連線（包括 ssh 設定檔裡寫的）、不轉送 ssh-agent 和 X11：VM 上的程式用不到你的金鑰和畫面
+    opts = ["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+            "-o", "PermitLocalCommand=no", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
+    one = ["-S", ctl, "-o", "ControlMaster=no", "-o", "RemoteCommand=none", "-o", "LogLevel=ERROR", *opts]
+    pid = None
+
+    def call(op, params, sudo=True, show=False):
+        """在 VM 上執行 put-vm op：回傳它的結果（dict）。show：一邊印出 VM 上的輸出（apply）。"""
+        remote = (("sudo -n " if sudo else "") + f"python3 -I {PUT_KIT} put-vm {op} "
+                  + json.dumps(params, ensure_ascii=True).encode().hex())
+        tty = show and sys.stdin.isatty()   # 有終端機時：在這裡按 Ctrl-C，VM 上的放入也會停下來（清掉暫存區）
+        cmd = put_cmd(["ssh", *one, "-tt" if tty else "-T", vm, remote])
+        lines = []
+        with subprocess.Popen(cmd, stdin=None if tty else subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                lines.append(line)
+                if show and not line.startswith(PUT_MARK):
+                    say(put_clean_text(line, 400))
+        return put_reply(op, proc.returncode, lines)
+
+    say(f"登入 VM（{vm}；整個過程只登入這一次，金鑰有密碼時只問一次）…")
+    try:
+        r = subprocess.run(put_cmd(["ssh", "-M", "-S", ctl, "-o", "ControlPersist=1800", *opts, "-f", "-N", vm]))
+        if r.returncode != 0:
+            raise Fail(f"登入不了 VM（ssh 結束碼 {r.returncode}）：先確認在這台用你自己的帳號執行 ssh {vm} 登入得了"
+                       "（金鑰、VM 的主機金鑰指紋），再執行一次")
+        info = call("info", {})
+        left = [x for x in info.get("leftover") or [] if re.fullmatch(PUT_ID, str(x))]
+        if left:
+            say(f"VM 上有之前沒有完成的放入留下的暫存（~/{PUT_TEMP}/）：" + "、".join(f"{x}（{put_when(x)} 開始）" for x in left))
+            if yes("刪掉？（別的 GPU 管理員正在放入時選 n）", True):
+                call("clean", {"ids": left}, sudo=False)
+        users = [x for x in info.get("users") or [] if isinstance(x, dict) and isinstance(x.get("name"), str)]
+        names = [put_clean_text(x["name"], 1000) for x in users]
+        if not names:
+            raise Fail("VM 上還沒有同事")
+        say("同事：" + "、".join(names))
+        who = ask("放進誰的專案（直接按 Enter 取消）", names[0] if len(names) == 1 else "", empty_ok=True,
+                  check=lambda v: None if v in names else "沒有這個名稱")
+        if not who:
+            raise Stop("")
+        projs = [put_clean_text(x, 1000) for x in next(x for x in users if x["name"] == who).get("projects") or []]
+        if not projs:
+            raise Fail(f"{who} 的 /workspace 裡還沒有 tp 同步過的專案（有 .tp/origin 的資料夾）："
+                       "請同事先在 Claude 伺服器的專案裡執行一次 tp sync")
+        say("專案：" + "、".join(projs))
+        proj = ask("放進哪個專案（直接按 Enter 取消）", projs[0] if len(projs) == 1 else "", empty_ok=True,
+                   check=lambda v: None if v in projs else "沒有這個專案")
+        if not proj:
+            raise Stop("")
+        name = base if re.fullmatch(PUT_NAME, base) else None
+        while True:
+            # 有預設值（資料夾的名稱）時按 Enter 用它；沒有時（名稱不能用、已經有了）按 Enter 取消
+            name = ask(f"放進 data/ 的資料夾名稱（英數字和 . _ + -{'' if name else '；直接按 Enter 取消'}）", name, empty_ok=True,
+                       check=lambda v: None if re.fullmatch(PUT_NAME, v) else "只能用英數字和 . _ + -，以英數字開頭，最多 64 個字元")
+            if not name:
+                raise Stop("")
+            chk = call("check", {"user": who, "proj": proj, "name": name, "files": len(files), "bytes": total})
+            if not chk.get("name_error"):
+                break
+            say("  " + put_clean_text(chk["name_error"], 400))
+            name = None
+        where = f"/workspace/{proj}/data/{name}"
+        progs = [(put_clean_text(a, 40), put_clean_text(b, 400)) for a, b in chk.get("programs") or []
+                 if isinstance(a, str) and isinstance(b, str)]
+        put_consent(who, where, progs)
+        if not yes(f"把 {src} 複製一份放進 {who} 的 {where}？", False):
+            raise Stop("")
+        pid = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + os.urandom(4).hex()
+        put_send(src, ["ssh", *one, "-T", vm,
+                       f"python3 -I {PUT_KIT} put-vm recv " + json.dumps({"id": pid, "base": base}).encode().hex()],
+                 stream, total)
+        say(f"在 VM 上放進 {who} 的 {where}（和 VM 選單「放入資料」同一套檢查）…")
+        done = call("apply", {"user": who, "proj": proj, "name": name, "id": pid, "base": base, "origin": src,
+                              "files": len(files), "bytes": total}, show=True)
+        count, got, digest = done.get("count"), done.get("bytes"), str(done.get("digest") or "")
+        if [count, got] != [len(files), total] or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise Fail(f"VM 回覆的結果不對（{count} 個檔案，{got} bytes）：請在 VM 上看 /var/log/tp-gpu-setup.log")
+    finally:
+        try:
+            if pid:
+                say(f"刪掉 VM 上的暫存 ~/{PUT_TEMP}/{pid} …")
+                try:
+                    call("clean", {"ids": [pid]}, sudo=False)
+                except Fail as e:
+                    warn(f"沒有刪掉 VM 上的暫存 ~/{PUT_TEMP}/{pid}（{e}）：下次執行 put 時會問要不要刪")
+        finally:
+            try:
+                subprocess.run(put_cmd(["ssh", "-S", ctl, "-O", "exit", vm]), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+    say()
+    put_done(who, proj, name, count, got, digest)
+
+
+def put_reply(op, rc, lines):
+    """put-vm 的結果：最後一行 PUT_MARK 開頭的 JSON。VM 回覆錯誤時 Fail。"""
+    found = [x[len(PUT_MARK):] for x in lines if x.startswith(PUT_MARK)]
+    try:
+        res = json.loads(found[-1]) if found else None
+    except ValueError:
+        res = None
+    if rc == 255 and not isinstance(res, dict):
+        raise Fail("和 VM 的連線斷了（ssh 結束碼 255）：沒有放入。確認連得上 VM 以後再執行一次")
+    if not isinstance(res, dict) or res.get("proto") != PUT_PROTO:
+        tail = put_clean_text(" / ".join(x for x in lines[-3:] if x.strip()), 300)
+        raise Fail(f"VM 沒有回覆 put 的結果（{op}，結束碼 {rc}{'：' + tail if tail else ''}）。VM 上的設定包"
+                   f"（tpadmin 家目錄裡的 {os.path.dirname(PUT_KIT)}）要和這台是同一版：先照手冊換上這一版再放入")
+    if res.get("error"):
+        raise Fail("VM：" + put_clean_text(res["error"], 600))
+    return res
+
+
+def put_send(src, cmd, stream, total):
+    """把資料夾 src 用 tar 打包，經 SSH 傳到 VM（put-vm recv 在 VM 上解開到暫存）：每 10 秒印一次進度。"""
+    say(f"把 {src} 傳到 VM 上的暫存 ~/{PUT_TEMP}/（{put_size(total)}）…")
+    step = put_progress(stream, "已傳送（約）")
+    tar = subprocess.Popen(put_cmd(["tar", "--create", "--file=-", "--format=gnu", "--mode=u+rwX",
+                                    f"--directory={P(src)}", "."]), stdout=subprocess.PIPE)
+    lines, broke = [], False
+    with tar, subprocess.Popen(put_cmd(cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ssh:
+        try:
+            while True:
+                chunk = tar.stdout.read(1 << 20)
+                if not chunk:
+                    break
+                ssh.stdin.write(chunk)
+                step(len(chunk))
+            ssh.stdin.close()
+        except BrokenPipeError:             # VM 那一邊先結束了（原因在它的回覆裡）
+            broke = True
+            tar.kill()
+            try:
+                ssh.stdin.close()
+            except BrokenPipeError:
+                pass
+        lines = [x.decode("utf-8", "replace").rstrip("\r\n") for x in ssh.stdout]
+    if tar.returncode != 0 and not broke:
+        raise Fail(f"打包 {src} 沒有完成（tar 結束碼 {tar.returncode}，原因見上面）：可能是檔案在傳送時有變動或讀不到，"
+                   "沒有放入。請等來源不再變動後再放一次")
+    put_reply("recv", ssh.returncode, lines)
+
+
+def put_vm(op, params):
+    """VM 上給 GPU 伺服器的 put 呼叫的部分：結果印成最後一行 PUT_MARK 開頭的 JSON。"""
+    global ROLE, STATE_NAME
+    ROLE = STATE_NAME = "vm"
+    try:
+        root = op in ("info", "check", "apply")
+        if not TEST and (os.geteuid() == 0) != root:
+            raise Fail("要用 sudo 執行" if root else f"要用 {EXPORT_OWNER} 執行（不要加 sudo）")
+        res = {"info": put_vm_info, "check": put_vm_check, "apply": put_vm_apply,
+               "recv": put_vm_recv, "clean": put_vm_clean}[op](params)
+    except (Fail, Stop) as e:
+        res = {"error": str(e) or "沒有完成"}
+    except KeyboardInterrupt:
+        res = {"error": "已中斷"}
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        res = {"error": f"沒有完成：{e}"}
+    if "error" in res:
+        log(f"put {op} 沒有完成：{res['error']}")
+    res["proto"] = PUT_PROTO
+    try:
+        say(PUT_MARK + json.dumps(res, ensure_ascii=True))
+    except OSError:
+        pass
+    return 1 if "error" in res else 0
+
+
+def put_vm_user(reg, params):
+    """put-vm 的同事和專案（GPU 伺服器問過的）：要是登記中的同事、tp 同步過的專案。"""
+    u = next((x for x in active_users(reg) if x["name"] == params.get("user")), None)
+    if not u:
+        raise Fail(f"VM 上沒有同事 {params.get('user')}")
+    proj = params.get("proj")
+    if proj not in put_projects(f"/srv/tp-gpu/user{u['n']}/workspace"):
+        raise Fail(f"{u['name']} 的 /workspace 裡沒有 tp 同步過的專案 {proj}")
+    return u, proj
+
+
+def put_vm_temp(params):
+    """GPU 伺服器傳過來的暫存：(~/PUT_TEMP 的完整路徑, 編號, 資料夾名稱)。"""
+    pid, base = params.get("id"), params.get("base")
+    if (not isinstance(pid, str) or not re.fullmatch(PUT_ID, pid) or not isinstance(base, str) or not base
+            or "/" in base or base in (".", "..") or base.startswith(".") or put_bad_name(base)):
+        raise Fail("暫存的編號或資料夾名稱不對")
+    return f"{put_home()}/{PUT_TEMP}", pid, base
+
+
+def put_vm_info(params):
+    reg = reg_load()
+    users = [{"name": u["name"], "projects": put_projects(f"/srv/tp-gpu/user{u['n']}/workspace")}
+             for u in active_users(reg)]
+    top = P(f"{put_home()}/{PUT_TEMP}")
+    left = sorted(x for x in os.listdir(top) if re.fullmatch(PUT_ID, x)) if os.path.isdir(top) and not os.path.islink(top) else []
+    return {"users": users, "leftover": left}
+
+
+def put_vm_check(params):
+    reg = reg_load()
+    u, proj = put_vm_user(reg, params)
+    name, files, total = params.get("name"), int(params["files"]), int(params["bytes"])
+    err = put_name(reg)(name) if isinstance(name, str) else "名稱不對"
+    if not err and os.path.lexists(P(f"/srv/tp-gpu/user{u['n']}/workspace/{proj}/data/{name}")):
+        err = (f"{u['name']} 的 /workspace/{proj}/data/{name} 已經有了：放入不會覆蓋或合併，"
+               f"請換一個名稱（例如加上版本 {name}-v2）")
+    if err:
+        return {"name_error": err}
+    # 放入的時候 VM 上暫時有兩份：tpadmin 家目錄裡傳過來的，和同事的暫存區裡複製的那份（之後改名放進去）
+    need = {}
+    for path in (put_home(), f"/srv/tp-gpu/user{u['n']}"):
+        dev = os.stat(P(path)).st_dev
+        need.setdefault(dev, [path, 0, 0])
+        need[dev][1] += total
+        need[dev][2] += files
+    for path, b, f in need.values():
+        fs = os.statvfs(P(path))
+        free = fs.f_bavail * fs.f_frsize
+        if free < b + PUT_RESERVE:
+            raise Fail(f"VM 上 {path} 所在的磁碟只剩 {put_size(free)} 可用：放入時要暫時放 {put_size(b)}，"
+                       f"之後至少要留 {put_size(PUT_RESERVE)}。請先清出空間（或加大 VM 的磁碟，見 README-IT.md「VM 的磁碟和記憶體」）")
+        if fs.f_files and fs.f_favail < f + 10000:
+            raise Fail(f"VM 上 {path} 所在的磁碟能再建立的檔案數（inode）只剩 {fs.f_favail} 個：放入時要暫時建立 {f} 個，"
+                       "之後至少要留 10000 個")
+    return {"programs": [list(x) for x in programs(f"tp-gpu-user{u['n']}") or []]}
+
+
+def put_vm_apply(params):
+    global _LOCK
+    lock = P(LOCK_FILE)
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    _LOCK = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    if not _take_lock():
+        raise Fail("VM 上有另一個設定腳本正在執行（例如 VM 的選單還開著）：沒有放入。先結束它再執行一次")
+    reg = reg_load()
+    u, proj = put_vm_user(reg, params)
+    name = params.get("name")
+    err = put_name(reg)(name) if isinstance(name, str) else "名稱不對"
+    if err:
+        raise Fail(err)
+    top, pid, base = put_vm_temp(params)
+    src = f"{top}/{pid}/{base}"
+    err = put_source(src)
+    if err:
+        raise Fail(f"傳過來的暫存 {src}：{err}")
+    origin = str(params.get("origin") or "")
+    origin = origin if origin.startswith("/") and not put_bad_name(origin) else repr(origin)
+    done = put_run(u, proj, src, name, expect=[int(params["files"]), int(params["bytes"])],
+                   origin=("GPU 管理員在 GPU 伺服器用 put 放入", f"GPU 伺服器上的資料夾 {base}",
+                           f"GPU 伺服器上的 {origin}（暫存在 {src}）"))
+    count, total, digest = done
+    return {"count": count, "bytes": total, "digest": digest}
+
+
+def put_vm_recv(params):
+    """用 tpadmin 自己執行：建立 ~/PUT_TEMP/<編號>/<資料夾名稱>，把 stdin 收到的 tar 解開到裡面。"""
+    top, pid, base = put_vm_temp(params)
+    if os.path.islink(P(top)) or (os.path.lexists(P(top)) and not os.path.isdir(P(top))):
+        raise Fail(f"{top} 不是資料夾：請先確認是什麼再移走")
+    os.makedirs(P(top), 0o700, exist_ok=True)
+    os.chmod(P(top), 0o700)
+    os.mkdir(P(f"{top}/{pid}"), 0o700)
+    dest = f"{top}/{pid}/{base}"
+    os.mkdir(P(dest), 0o700)
+    r = subprocess.run(put_cmd(["tar", "--extract", "--file=-", f"--directory={P(dest)}", "--no-same-owner",
+                                "--no-same-permissions"]), stdout=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise Fail(f"在 VM 上解開傳過來的資料沒有完成（tar 結束碼 {r.returncode}，原因見上面）：沒有放入")
+    return {"path": dest}
+
+
+def put_vm_clean(params):
+    """用 tpadmin 自己執行：刪掉 ~/PUT_TEMP 裡指定編號的暫存；空了就把 ~/PUT_TEMP 也刪掉。"""
+    top = P(f"{put_home()}/{PUT_TEMP}")
+    removed = []
+    if os.path.isdir(top) and not os.path.islink(top):
+        for pid in params.get("ids") or []:
+            d = os.path.join(top, str(pid))
+            if re.fullmatch(PUT_ID, str(pid)) and os.path.isdir(d) and not os.path.islink(d):
+                shutil.rmtree(d)
+                removed.append(pid)
+        try:
+            os.rmdir(top)
+        except OSError:
+            pass
+    return {"removed": removed}
 
 
 def check_data_dir(x):
@@ -5428,6 +5899,8 @@ def main(argv):
         if len(args) != 1 or args[0] not in ("gpu", "vm", "switch"):
             print("用法：gpu-side.py gpu|vm|switch --set-server", file=sys.stderr)
             return 2
+    if args[:1] in (["put"], ["put-vm"]):     # 只在 GPU 角色包：放入資料（GPU 伺服器上的一步指令、它在 VM 上呼叫的部分）
+        return put_main(args)
     remove = args[:1] == ["remove"]
     if remove:
         args = args[1:]

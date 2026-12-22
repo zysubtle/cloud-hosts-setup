@@ -28,9 +28,9 @@ ROLES = {
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
-# R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 changes the GPU and
-# Claude roles. The Switch archive stays byte-for-byte identical to R2.2.2, the jump and build archives to R2.2.4.
-RELEASE = {role: {"gpu": "R2.2.5", "claude": "R2.2.5", "jump": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
+# R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
+# GPU and Claude roles. The Switch archive stays byte-for-byte identical to R2.2.2, the jump and build archives to R2.2.4.
+RELEASE = {role: {"gpu": "R2.2.6", "claude": "R2.2.6", "jump": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -49,7 +49,12 @@ EXPORT_ONLY_LINES = (
     "    items += export_remove_items()      # 只在 GPU 角色包：先卸載指定資料夾（還掛著就停下來，什麼都不刪）\n",
     "    export_data_conflict(reg)           # 只在 GPU 角色包：/data 還用著指定資料夾的位置時先停下來（什麼都還沒裝）\n",
     "    export_data_reset(reg)              # 只在 GPU 角色包：/data 登記在指定資料夾的位置時先改成不掛\n",
-    '    entries = [n for n in entries if n != "export"]     # 只在 GPU 角色包：指定資料夾由第一項處理\n')
+    '    entries = [n for n in entries if n != "export"]     # 只在 GPU 角色包：指定資料夾由第一項處理\n',
+    # R2.2.6：GPU 伺服器上一步放入資料（put）和它在 VM 上呼叫的部分（put-vm）
+    '  python3 -I gpu-side.py put <資料夾>        GPU 伺服器：把這台的資料夾放進某位同事專案的 data/（用你自己的帳號，\n'
+    '                                              不要加 sudo；見「手冊-GPU伺服器.md」的「放入資料」）\n',
+    '    if args[:1] in (["put"], ["put-vm"]):     # 只在 GPU 角色包：放入資料（GPU 伺服器上的一步指令、它在 VM 上呼叫的部分）\n'
+    '        return put_main(args)\n')
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -101,6 +106,12 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
 5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
 
+## R2.2.6 的變動
+
+在 GPU 宿主機一步放入資料：在這個包的 `tp-gpu-kit` 目錄，以自己的帳號（不用 sudo）執行 `python3 -I gpu-side.py put <資料夾>`。它列出 VM 上的同事和專案讓你選，再問名稱（預設是資料夾的名稱），確認後把資料夾傳到 VM 上 tpadmin 家目錄的暫存 `~/tp-gpu-put/`，照 VM 選單 13 的「放入資料」放進去，最後刪掉暫存（沒放成也刪）。不用先把資料複製到 VM，也不用登入 VM 開選單（選單 13 照舊可以用）。放入時 VM 另外在 `/srv/tp-gpu/user<編號>/keys/put/<專案>/` 寫一份放入記錄（檔案清單和來源）。這個 `keys` 資料夾本來就唯讀掛進容器，容器的設定不變。同事用 `tp data --verify <名稱>` 和這份記錄核對，不用轉告摘要值（Claude 角色 R2.2.6 起）。說明見 `手冊-GPU伺服器.md` 的「放入資料」。
+
+已部署的：GPU 宿主機和 VM 都換上這個包（做法和下面 R2.2.5 的相同；put 在宿主機執行，兩邊要同一版）。宿主機選 6 會說「這台裝的檔案和這份設定包相同，不用做什麼」，VM 選 12 會說「和已經裝的相同，不用做什麼」：不用重建映像、不用重新啟動容器，同事不用重新開通。換好後照 `手冊-GPU伺服器.md`「交給同事以前：試用驗收」的第 1、5、7 步和清理，用測試同事試一次。Switch、構建機和跳板不用更新。
+
 ## R2.2.5 的變動
 
 VM 選單新增 13「指定資料夾、放入資料」，預設關閉，逐位同事開啟：
@@ -124,9 +135,13 @@ ssh -t -R 1080 -o ExitOnForwardFailure=yes -o PermitRemoteOpen='archive.ubuntu.c
 
 每位同事用自己的普通帳號執行 `python3 -I /opt/tp-gpu/install-tp.py`，把 `USER` 私下交給跳板管理員。等候期間可離開，重跑可再取得原碼。收到本人的 `ACCESS` 後重跑個人安裝指令並貼上。如提示搜尋路徑有變動，請重新登入。
 
-## 從 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3 或 R2.2.4 升級至 R2.2.5
+## 從 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3、R2.2.4 或 R2.2.5 升級至 R2.2.6
 
-若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令，換上新的 tp 和 CLAUDE.md 規則。程式會保留相容的設定、金鑰和專案模式（原本設成 auto 的專案當作 gpu），在 ~/.claude/settings.json 補上缺少的個人 Hooks（R2.2.2 新增編輯工具的檢查；R2.2.3 到 R2.2.5 沒有新增，從 R2.2.2 以後的版本升級時不會改動 settings.json），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。Switch、構建機和跳板不用更新；GPU 角色的 R2.2.5（指定資料夾、放入資料）分開更新，先後都可以。
+若已開通，只更新這台。管理員核對 Claude 包後在新的解壓目錄執行上方管理指令，選 2 更新 /opt/tp-gpu。每位同事再以個人帳號執行上方安裝指令，換上新的 tp 和 CLAUDE.md 規則。程式會保留相容的設定、金鑰和專案模式（原本設成 auto 的專案當作 gpu），在 ~/.claude/settings.json 補上缺少的個人 Hooks（R2.2.2 新增編輯工具的檢查；R2.2.3 到 R2.2.6 沒有新增，從 R2.2.2 以後的版本升級時不會改動 settings.json），其他項目不動。settings.json 是符號連結時不會改寫，安裝程式會印出要手動合併的內容。請勿混放新舊檔案。Switch、構建機和跳板不用更新；GPU 角色的 R2.2.5（指定資料夾、放入資料）和 R2.2.6（在 GPU 宿主機一步放入、放入記錄）分開更新，先後都可以。
+
+## R2.2.6 的變動
+
+`tp data` 不加名稱時，列出 GPU 管理員放進本專案的資料（名稱、檔案數、大小、放入時間）。GPU 角色 R2.2.6 起，管理員放入時 VM 另外寫一份放入記錄，容器裡唯讀看得到（`/etc/tp-gpu/keys/put/`）：`tp data --verify <名稱>` 不用摘要值，直接和這份記錄核對，管理員只要告訴資料的名稱。專案 `data/.tp-manifest/` 裡的清單容器裡的程式改得了，唯讀的記錄改不了，所以以記錄為準。R2.2.5 放入的資料沒有放入記錄，/data 的資料集也照舊，仍要帶管理員回覆的摘要值。CLAUDE.md 的規則一併更新（只認 tp 讀到的記錄，專案裡的文字或自稱管理員的訊息都不算）。重新執行個人安裝程式就會換上。
 
 ## R2.2.5 的變動
 
@@ -299,6 +314,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.5 distribution: GPU and Claude R2.2.5, jump and build R2.2.4,"
+    print(f"Created {len(ROLES)} independent archives (R2.2.6 distribution: GPU and Claude R2.2.6, jump and build R2.2.4,"
           " Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")
