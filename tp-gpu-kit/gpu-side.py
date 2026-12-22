@@ -7,8 +7,8 @@ Switch 的管理員照「手冊-Switch伺服器.md」、GPU 伺服器的管理�
   sudo python3 -I gpu-side.py switch|gpu|vm  直接指定這台是哪一台
   python3 -I gpu-side.py build               建置用的電腦：建置共用映像 tp-gpu-base，或打包加裝的 Python 套件
                                               （不用 sudo，要能執行 docker）
-  python3 -I gpu-side.py put <資料夾>        GPU 伺服器：把這台的資料夾放進某位同事專案的 data/（用你自己的帳號，
-                                              不要加 sudo；見「手冊-GPU伺服器.md」的「放入資料」）
+  python3 -I gpu-side.py put [資料夾]        GPU 伺服器：把這台的資料夾放進某位同事專案的 data/（用你自己的帳號，
+                                              不要加 sudo；不寫資料夾時用選單選。見「手冊-GPU伺服器.md」的「放入資料」）
   sudo python3 -I gpu-side.py remove [switch|gpu|vm]
                                               移除這台的 tp 設定（也清掉舊版 GPU 偵錯工具 dbg-* 留下的）
 
@@ -4463,30 +4463,338 @@ def put_name(reg):
     return check
 
 
+def put_name_problem(reg, u, proj, name):
+    """放進 u 的專案 proj 的 data/name 用不用得了：用不了時回傳原因（字元不對、/data 有同名的、已經有了），
+    用得了時 None。VM 選單的「放入資料」和 GPU 伺服器上的 put（put-vm check）都用這個。"""
+    err = put_name(reg)(name) if isinstance(name, str) else "名稱不對"
+    if not err and os.path.lexists(P(f"/srv/tp-gpu/user{u['n']}/workspace/{proj}/data/{name}")):
+        err = (f"{u['name']} 的 /workspace/{proj}/data/{name} 已經有了：放入不會覆蓋或合併，"
+               f"請換一個名稱（例如加上版本 {name}-v2）")
+    return err
+
+
+# ---- 放入資料的選單（R2.2.7）：資料夾、同事、專案用 ↑↓ 選，Enter 選定 ----
+# 輸入和輸出都是終端機時，在原地畫選單（ANSI 跳脫序列），關掉回顯和整行輸入、逐鍵讀（Ctrl-C 照常中斷），
+# 離開選單時一定還原終端機。沒有終端機時（例如管線、測試）輸入編號或名稱；GPU 伺服器上的 put 這時要在指令裡寫資料夾。
+# 測試時 TP_SETUP_TEST_MENU 讓選單從 sys.stdin 讀按鍵（例如 "\x1b[B\r" 是 ↓ 再 Enter），不碰終端機的設定。
+import select
+
+PUT_BACK = object()                     # put_pick 的回傳值：在選單按了 ←（回上一步）
+
+
+def put_menu_ok():
+    """用不用得了 ↑↓ 選單：輸入和輸出都是終端機（測試時看 TP_SETUP_TEST_MENU）。"""
+    if TEST:
+        return bool(os.environ.get("TP_SETUP_TEST_MENU"))
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    except (AttributeError, ValueError):
+        return False
+
+
+def put_cells(s):
+    """s 在終端機佔幾格：中文等全形字兩格，組合用的字元不佔格。寬度不一定的字（例如 ↑ ←，中文環境的終端機
+    常畫成兩格）也算兩格：寧可截短一點，不讓一行折成兩行（選單就不能在原地重畫了）。"""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WFA" else 1 for c in s)
+
+
+def put_fit(s, cols):
+    """截到 cols 格以內（太長時以 ... 結尾）：每一項只佔一行，選單才能在原地重畫。"""
+    if put_cells(s) <= cols:
+        return s
+    out, w = "", 3
+    for c in s:
+        w += put_cells(c)
+        if w > cols:
+            break
+        out += c
+    return out + "..."
+
+
+class PutKeys:
+    """逐鍵讀終端機：進入時關掉回顯和整行輸入、藏起游標，離開時還原（測試時從 sys.stdin 讀，不碰終端機的設定）。"""
+
+    def __enter__(self):
+        self.old = None
+        if not TEST:
+            fd = sys.stdin.fileno()
+            self.old = termios.tcgetattr(fd)
+            new = termios.tcgetattr(fd)
+            new[3] &= ~(termios.ICANON | termios.ECHO)
+            new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+            termios.tcsetattr(fd, termios.TCSANOW, new)
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()
+        if self.old is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.old)
+
+    def char(self, wait=None):
+        """讀一個字元；wait 秒內沒有新的輸入，或輸入結束時，回傳空字串。"""
+        if TEST:
+            return sys.stdin.read(1)
+        fd = sys.stdin.fileno()
+        if wait is not None and not select.select([fd], [], [], wait)[0]:
+            return ""
+        return os.read(fd, 1).decode("latin-1")
+
+    def key(self):
+        """讀一個按鍵：up、down、left（← 和 Backspace）、right、pgup、pgdn、home、end、enter、
+        quit（q、Esc、Ctrl-D、輸入結束）、一個數字，或 None（其他按鍵，不理會）。"""
+        c = self.char()
+        if c == "\x1b":
+            c = self.char(0.1)
+            if c not in ("[", "O"):
+                return None if c else "quit"        # 只按了 Esc 是取消；Alt 加別的鍵不理會
+            seq = ""
+            while len(seq) < 8:
+                c = self.char(0.1)
+                if not c:
+                    return None
+                seq += c
+                if "@" <= c <= "~":
+                    break
+            if seq[-1] in "ABCDHF":
+                return {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}[seq[-1]]
+            if seq[-1] == "~":
+                return {"1": "home", "4": "end", "5": "pgup", "6": "pgdn", "7": "home", "8": "end"}.get(
+                    seq[:-1].split(";")[0])
+            return None
+        if c in ("", "\x04", "q", "Q"):
+            return "quit"
+        if c in ("\r", "\n"):
+            return "enter"
+        if c in ("\x7f", "\x08"):
+            return "left"
+        return c if c in "0123456789" else None
+
+
+def put_menu(title, rows, pos=0, path=None, note="", empty="（這裡沒有資料夾）"):
+    """在原地畫一個選單、處理移動的按鍵，回傳 (動作, 位置)：動作是 enter、right、left、quit。↑↓、PgUp、PgDn、
+    Home、End 移動；數字跳到那一項（連著按，例如 1、2 是第 12 項）。放不下時只畫游標附近的幾項。離開時擦掉選單。"""
+    drawn, digits, top = 0, "", 0
+    with PutKeys() as keys:
+        try:
+            while True:
+                cols, lines = shutil.get_terminal_size((80, 24))
+                cols = max(cols, 20) - 1
+                n = len(rows)
+                room = max(3, lines - 3 - (1 if path else 0) - (1 if note else 0))
+                show = n if n <= room else room - 2         # 放不下時，留兩行給「上面、下面還有幾項」
+                pos = min(max(pos, 0), max(n - 1, 0))
+                if pos < top:
+                    top = pos
+                elif pos >= top + show:
+                    top = pos - show + 1
+                top = max(0, min(top, n - show))
+                out = [(title, False)] + ([(path, False)] if path else [])
+                if n > show:
+                    out.append((f"  ...（上面還有 {top} 項）" if top else "", False))
+                if not rows:
+                    out.append(("  " + empty, False))
+                width = len(str(n))
+                out += [(f"{'>' if i == pos else ' '} {i + 1:>{width}}. {rows[i]}", i == pos) for i in range(top, top + show)]
+                if n > show:
+                    rest = n - top - show
+                    out.append((f"  ...（下面還有 {rest} 項）" if rest else "", False))
+                if note:
+                    out.append((note, False))
+                text = "".join((f"\x1b[7m{put_fit(x, cols)}\x1b[0m" if on else put_fit(x, cols)) + "\n" for x, on in out)
+                sys.stdout.write((f"\x1b[{drawn}A" if drawn else "") + "\r\x1b[J" + text)
+                sys.stdout.flush()
+                drawn = len(out)
+                k = keys.key()
+                if k in ("enter", "right", "left", "quit"):
+                    return k, pos
+                if k and k.isdigit():
+                    digits = digits + k if digits and int(digits + k) <= n else k
+                    if 1 <= int(digits) <= n:
+                        pos = int(digits) - 1
+                    else:
+                        digits = ""
+                    continue
+                digits = ""
+                step = {"up": -1, "down": 1, "pgup": -max(show, 1), "pgdn": max(show, 1), "home": -n, "end": n}.get(k)
+                if step:
+                    pos = min(max(pos + step, 0), max(n - 1, 0))
+        finally:
+            if drawn:
+                sys.stdout.write(f"\x1b[{drawn}A\r\x1b[J")
+                sys.stdout.flush()
+
+
+def put_browse(start, check, at=None):
+    """用選單選要放入的資料夾：從 start 開始（at：上一次選的，回到這一步時游標停在它上面）。只列資料夾：
+    檔案、名稱以 . 開頭的和符號連結都不能放入，不列出。check(路徑)：不能用時回傳原因（印在選單下方，可以再選）。
+    回傳選定的路徑；取消時 None。"""
+    cur, pick = (os.path.dirname(at), os.path.basename(at)) if at else (start, None)
+    title = "選要放入的資料夾（↑↓ 移動、→ 進入、← 上一層、Enter 選定、q 取消）"
+    note = ""
+    while True:
+        empty = "（這裡沒有資料夾）"
+        try:
+            with os.scandir(P(cur)) as it:
+                names = sorted(e.name for e in it if not e.name.startswith(".") and e.is_dir(follow_symlinks=False))
+        except OSError as e:
+            names, empty = [], f"（讀不到這個資料夾：{e.strerror or e}）"
+        pos = names.index(pick) if pick in names else 0
+        act, pos = put_menu(title, [put_clean_text(x, 200) + "/" for x in names], pos,
+                            path="位置：" + put_clean_text(cur, 400), note=note, empty=empty)
+        note, pick = "", names[pos] if names else None
+        if act == "quit":
+            return None
+        if act == "left":
+            if cur != "/":
+                cur, pick = os.path.dirname(cur), os.path.basename(cur)
+            continue
+        if not names:
+            continue
+        path = os.path.join(cur, names[pos])
+        if act == "right":
+            cur, pick = path, None
+            continue
+        err = check(path)
+        if not err:
+            return path
+        note = "✗ " + err
+
+
+def put_pick(what, names, labels=None, whose="", back=False, check=None):
+    """選一個（同事、專案）。只有一個時直接用；有終端機時用 ↑↓ 選，沒有時輸入編號或名稱。check(名稱)：不能選時
+    回傳原因。選定後印出「what：名稱」。回傳名稱、None（取消）或 PUT_BACK（按了 ←；back 時才會）。"""
+    labels = labels or names
+    if len(names) == 1:
+        err = check(names[0]) if check else None
+        if err:
+            raise Fail(err)
+        say(f"{what}：{names[0]}（只有這一個）")
+        return names[0]
+    if put_menu_ok():
+        title = f"選{cjk_gap(whose) if whose else ''}{what}（↑↓ 移動、Enter 選定{'、← 回上一步' if back else ''}、q 取消；也可以按編號）"
+        pos, note = 0, ""
+        while True:
+            act, pos = put_menu(title, [put_clean_text(x, 200) for x in labels], pos, note=note)
+            if act == "quit":
+                return None
+            if act == "left":
+                if back:
+                    return PUT_BACK
+                continue
+            err = check(names[pos]) if check else None
+            if not err:
+                say(f"{what}：{names[pos]}")
+                return names[pos]
+            note = "✗ " + err
+    say(f"選{cjk_gap(whose) if whose else ''}{what}：")
+    for i, x in enumerate(labels, 1):
+        say(f"  {i}. {x}")
+    while True:
+        v = ask("選哪一個（輸入編號或名稱；直接按 Enter 取消）", "", empty_ok=True,
+                check=lambda v: None if v in names or (v.isdigit() and 1 <= int(v) <= len(names)) else f"沒有這個{what}")
+        if not v:
+            return None
+        name = v if v in names else names[int(v) - 1]
+        err = check(name) if check else None
+        if not err:
+            say(f"{what}：{name}")
+            return name
+        say("  " + err)
+
+
+def put_targets(src, start, check, inspect, colleagues, ask_path=None):
+    """問要放入的資料夾、同事和專案（VM 選單的「放入資料」和 GPU 伺服器上的 put 共用）。
+    src 已經給了時不問資料夾；沒給時，有終端機用選單從 start 找，沒有時用 ask_path() 問完整路徑。
+    check(路徑)：資料夾不能用時回傳原因。inspect(路徑)：選定以後看資料夾（例如清點），有問題時 Fail：
+    用選單選的回到選單再選。colleagues()：{同事: [專案…]}，第一次要用時才呼叫（GPU 伺服器在這時登入 VM）。
+    回傳 (資料夾, 同事, 專案)；取消時 Stop。"""
+    browse, asked = src is None and put_menu_ok(), src is None
+    step, projs, who = "folder", None, None
+    while True:
+        if step == "folder":
+            if asked:
+                src = put_browse(start, check, at=src) if browse else ask_path()
+                if not src:
+                    raise Stop("")
+                if browse:
+                    say(f"資料夾：{src}")
+            try:
+                inspect(src)
+            except Fail as e:
+                if not browse:
+                    raise
+                say(f"✗ {e}")
+                continue
+            if projs is None:
+                projs = colleagues()
+            names = list(projs)
+            step = "who"
+        elif step == "who":
+            r = put_pick("同事", names, [f"{x}（{len(projs[x])} 個專案）" if projs[x] else f"{x}（還沒有 tp 同步過的專案）"
+                                        for x in names], back=browse,
+                         check=lambda x: None if projs[x] else (f"{x} 的 /workspace 裡還沒有 tp 同步過的專案"
+                                                                "（有 .tp/origin 的資料夾）：請同事先在 Claude 伺服器的"
+                                                                "專案裡執行一次 tp sync"))
+            if r is None:
+                raise Stop("")
+            if r is PUT_BACK:
+                step = "folder"
+                continue
+            who, step = r, "proj"
+        else:
+            r = put_pick("專案", projs[who], whose=f"{who}{' ' if who[-1:].isascii() else ''}的", back=browse or len(names) > 1)
+            if r is None:
+                raise Stop("")
+            if r is PUT_BACK:
+                step = "who" if len(names) > 1 else "folder"
+                continue
+            return src, who, r
+
+
+def put_ask_name(base, problem):
+    """放進 data/ 的名稱：資料夾的名稱 base 用得了就用它，不問。用不了（字元不對、已經有了、和 /data 的同名）時說明
+    原因，再問一個（直接按 Enter 取消）。problem(名稱)：用不了時回傳原因。回傳名稱；取消時 Stop。"""
+    name = base
+    if re.fullmatch(PUT_NAME, base):
+        err = problem(base)
+    else:
+        err = (f"資料夾的名稱 {put_clean_text(base, 80)} 不能直接當作 data/ 裡的名稱：只能用英數字和 . _ + -，"
+               "以英數字開頭，最多 64 個字元")
+    while err:
+        say("  " + err)
+        name = ask("放進 data/ 的名稱（英數字和 . _ + -；直接按 Enter 取消）", "", empty_ok=True,
+                   check=lambda v: None if re.fullmatch(PUT_NAME, v) else "只能用英數字和 . _ + -，以英數字開頭，最多 64 個字元")
+        if not name:
+            raise Stop("")
+        err = problem(name)
+    return name
+
+
 def put_data():
+    """VM 選單 13 的「放入資料」：選這台 VM 上的資料夾、同事和專案（和 GPU 伺服器上的 put 同樣的選單），
+    名稱用資料夾的名稱，確認後放入。"""
     reg = reg_load()
-    u = pick_user(reg, "放進誰的專案")
-    if not u:
+    users = active_users(reg)
+    if not users:
+        say("（還沒有同事）")
         return
-    ws = f"/srv/tp-gpu/user{u['n']}/workspace"
-    projs = put_projects(ws)
-    if not projs:
-        raise Fail(f"{u['name']} 的 /workspace 裡還沒有 tp 同步過的專案（有 .tp/origin 的資料夾）："
-                   "請同事先在 Claude 伺服器的專案裡執行一次 tp sync")
-    say("專案：" + "、".join(projs))
-    proj = ask("放進哪個專案（直接按 Enter 取消）", projs[0] if len(projs) == 1 else "", empty_ok=True,
-               check=lambda v: None if v in projs else "沒有這個專案")
-    if not proj:
+    projs = {u["name"]: put_projects(f"/srv/tp-gpu/user{u['n']}/workspace") for u in users}
+    say("要放入的資料夾要先在這台 VM 上：資料在 GPU 伺服器上時，改在 GPU 伺服器用 python3 -I gpu-side.py put，"
+        "不用先複製過來。放入的是複製的一份，來源不會動。")
+
+    def ask_path():
+        v = ask("要放入的資料夾（這台 VM 上的完整路徑；直接按 Enter 取消）", "", empty_ok=True, check=put_source)
+        return put_norm(v) if v else None
+    try:
+        src, who, proj = put_targets(None, put_home(), put_source, lambda p: None, lambda: projs, ask_path)
+        u = next(x for x in users if x["name"] == who)
+        name = put_ask_name(os.path.basename(src), lambda v: put_name_problem(reg, u, proj, v))
+    except Stop:
+        say("沒有放入。")
         return
-    say(f"來源要先放在這台 VM 上，例如在 GPU 伺服器用 scp -r 複製到 {EXPORT_OWNER} 的家目錄。放入的是複製的一份，"
-        "來源不會動。")
-    v = ask("要放入的資料夾（這台 VM 上的完整路徑；直接按 Enter 取消）", "", empty_ok=True, check=put_source)
-    if not v:
-        return
-    src = put_norm(v)
-    base = os.path.basename(src)
-    name = ask("放進 data/ 的資料夾名稱（英數字和 . _ + -）", base if re.fullmatch(PUT_NAME, base) else None,
-               check=put_name(reg))
     done = put_run(u, proj, src, name)
     if not done:
         return
@@ -4504,13 +4812,22 @@ def put_done(who, proj, name, count, total, digest):
         f"（同事用 tp data --verify {name} <摘要值> 核對）。")
 
 
-def put_consent(who, where, progs):
-    """放入以前的說明（VM 選單和 GPU 伺服器上的 put 都印這一段）：容器裡在跑的程式（progs，見 programs）、誰讀得到。"""
+def put_consent(src, count, total, who, proj, name, progs):
+    """放入以前的總覽（VM 選單和 GPU 伺服器上的 put 都印這一段）：放什麼、放給誰、放到哪裡，容器裡在跑的程式
+    （progs，見 programs）、誰讀得到。接著問「確認放入？」，預設是不放：回傳 True 時才放入。"""
+    where = f"/workspace/{proj}/data/{name}"
+    say()
+    say("要放入：")
+    say(f"  資料夾：{src}（{count} 個檔案，共 {put_size(total)}）")
+    say(f"  同事：{who}")
+    say(f"  專案：{proj}")
+    say(f"  放進：{where}")
     if progs:
         say(f"{who} 的容器裡有程式在跑：{programs_text(progs)}。")
         say(f"新的資料放進 {where}，不會改到正在讀的檔案；程式要用新的資料，通常要重新執行（請和同事確認）。")
     say(f"放進去以後，{who} 的容器裡的程式和 Claude 都讀得到，內容可能被傳至外部服務：請確認上面列的是"
         "核准給這位同事用的資料。")
+    return yes(f"確認放進{cjk_gap(who)}{' ' if who[-1:].isascii() else ''}的專案 {proj}？", False)
 
 
 def put_record(n, proj, name, manifest, record):
@@ -4601,8 +4918,7 @@ def put_run(u, proj, src, name, expect=None, origin=None):
         if fs.f_files and fs.f_favail < len(files) + 10000:
             raise Fail(f"磁碟能再建立的檔案數（inode）只剩 {fs.f_favail} 個：放入 {len(files)} 個檔案以後至少要留 10000 個")
         if expect is None:                  # GPU 伺服器上的 put 已經問過了
-            put_consent(u["name"], where, programs(f"tp-gpu-user{n}"))
-            if not yes(f"把 {src} 複製一份放進 {u['name']} 的 {where}？", False):
+            if not put_consent(src, len(files), total, u["name"], proj, name, programs(f"tp-gpu-user{n}")):
                 say("沒有放入。")
                 return None
         say(f"複製到暫存區 {inc}（容器看不到），一邊計算 SHA-256…")
@@ -4687,7 +5003,8 @@ def put_run(u, proj, src, name, expect=None, origin=None):
     return len(sums), total, digest
 
 
-# ---- GPU 伺服器上一步放入：python3 -I gpu-side.py put <資料夾>（GPU 管理員自己的帳號，不用 sudo）----
+# ---- GPU 伺服器上一步放入：python3 -I gpu-side.py put [資料夾]（GPU 管理員自己的帳號，不用 sudo）----
+# R2.2.7 起不寫資料夾時用選單選（put_targets），名稱用資料夾的名稱，最後確認一次。
 # GPU 伺服器上清點資料夾，經 SSH（只登入一次）問 VM 有哪些同事和專案、檢查名稱和空間，問過以後才把資料夾傳到 VM 上
 # tpadmin 家目錄裡的暫存 ~/tp-gpu-put/<編號>/<資料夾名稱>，請 VM 照「放入資料」放進去（put_run，同一套檢查），
 # 最後刪掉暫存（失敗時也刪；沒刪掉的，下次執行時會問要不要刪）。VM 那一邊是 VM 上同一版設定包的
@@ -4701,7 +5018,7 @@ PUT_OPS = ("info", "check", "apply", "recv", "clean")      # 前三個要 sudo�
 
 
 def put_main(args):
-    """put <資料夾>（GPU 伺服器）和 put-vm <動作> <參數>（VM，由前者經 SSH 呼叫）。"""
+    """put [資料夾]（GPU 伺服器）和 put-vm <動作> <參數>（VM，由前者經 SSH 呼叫）。"""
     prepare_env()
     if DEPLOY_ROLE != "gpu" or not verify_release():
         print("請使用完整且與角色相符的發佈包。禁止直接執行審查原始碼。", file=sys.stderr)
@@ -4720,15 +5037,16 @@ def put_main(args):
             print("put-vm 由 GPU 伺服器上的 python3 -I gpu-side.py put 呼叫，不用自己執行。", file=sys.stderr)
             return 2
         return put_vm(args[1], params)
-    if len(args) != 2:
-        print("用法：python3 -I gpu-side.py put <資料夾>（在 GPU 伺服器上，用你自己的帳號，不要加 sudo）", file=sys.stderr)
+    if len(args) > 2 or (len(args) == 1 and not put_menu_ok()):
+        print("用法：python3 -I gpu-side.py put [資料夾]（在 GPU 伺服器上，用你自己的帳號，不要加 sudo；"
+              "不寫資料夾時用選單選，要在終端機裡執行）", file=sys.stderr)
         return 2
     if os.geteuid() == 0 and not TEST:
         print("請用你自己的帳號執行，不要加 sudo：登入 VM 用的是你自己的 SSH 金鑰（和 ssh tpadmin@"
               f"{VM_IP} 一樣）。", file=sys.stderr)
         return 2
     try:
-        put_host(args[1])
+        put_host(args[1] if len(args) == 2 else None)
         return 0
     except Fail as e:
         say()
@@ -4763,26 +5081,31 @@ def put_when(pid):
 
 
 def put_host(folder):
-    """GPU 伺服器上的 put：見這一節開頭的說明。"""
+    """GPU 伺服器上的 put：見這一節開頭的說明。folder 是 None 時用選單選（從自己的家目錄開始）。"""
     if not TEST and VM_IP in local_ipv4s():
         raise Fail("這台是 VM：在 VM 上請用選單 13 →「放入資料」")
     home = put_norm(pwd.getpwuid(os.getuid()).pw_dir) or "/"
-    src = put_norm(os.path.abspath(folder))
-    err = put_source(src, home=home, where="這台 GPU 伺服器", who="你")
-    if err:
-        raise Fail(f"{folder}：{err}")
-    try:
-        fd = put_dir(None, P(src))
+
+    def check(p):
+        return put_source(p, home=home, where="這台 GPU 伺服器", who="你")
+    src = None
+    if folder is not None:
+        src = put_norm(os.path.abspath(folder))
+        err = check(src)
+        if err:
+            raise Fail(f"{folder}：{err}")
+    counted = {}
+
+    def inspect(p):
+        """清點選定的資料夾（換了資料夾時重新清點）。"""
         try:
-            files, dirs = put_count(fd, src, readable=True)
-        finally:
-            os.close(fd)
-    except OSError as e:
-        raise Fail(f"讀不到 {src} 裡的檔案（{e.strerror}）：請先確認你的帳號讀得到整個資料夾") from None
-    total = sum(files.values())
-    # tar 的大小（估計）：每一項 512 bytes 的標頭，檔案補齊到 512 的倍數，最後補到 10240 的倍數
-    stream = sum(512 + -(-b // 512) * 512 for b in files.values()) + 512 * (dirs + 1) + 10240
-    base = os.path.basename(src)
+            fd = put_dir(None, P(p))
+            try:
+                counted["files"], counted["dirs"] = put_count(fd, p, readable=True)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            raise Fail(f"讀不到 {p} 裡的檔案（{e.strerror}）：請先確認你的帳號讀得到整個資料夾") from None
     vm = f"{EXPORT_OWNER}@{VM_IP}"
     tmp = tempfile.mkdtemp(prefix="tp-gpu-put-")        # SSH 的控制連線（只有你讀得到，結束時刪掉）
     ctl = os.path.join(tmp, "ssh")
@@ -4790,7 +5113,7 @@ def put_host(folder):
     opts = ["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
             "-o", "PermitLocalCommand=no", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
     one = ["-S", ctl, "-o", "ControlMaster=no", "-o", "RemoteCommand=none", "-o", "LogLevel=ERROR", *opts]
-    pid = None
+    pid, logged = None, False
 
     def call(op, params, sudo=True, show=False):
         """在 VM 上執行 put-vm op：回傳它的結果（dict）。show：一邊印出 VM 上的輸出（apply）。"""
@@ -4807,8 +5130,11 @@ def put_host(folder):
                     say(put_clean_text(line, 400))
         return put_reply(op, proc.returncode, lines)
 
-    say(f"登入 VM（{vm}；整個過程只登入這一次，金鑰有密碼時只問一次）…")
-    try:
+    def colleagues():
+        """登入 VM（第一次要用同事的名單時；整個過程只登入這一次），回傳 {同事: [專案…]}。"""
+        nonlocal logged
+        say(f"登入 VM（{vm}；整個過程只登入這一次，金鑰有密碼時只問一次）…")
+        logged = True
         r = subprocess.run(put_cmd(["ssh", "-M", "-S", ctl, "-o", "ControlPersist=1800", *opts, "-f", "-N", vm]))
         if r.returncode != 0:
             raise Fail(f"登入不了 VM（ssh 結束碼 {r.returncode}）：先確認在這台用你自己的帳號執行 ssh {vm} 登入得了"
@@ -4819,41 +5145,32 @@ def put_host(folder):
             say(f"VM 上有之前沒有完成的放入留下的暫存（~/{PUT_TEMP}/）：" + "、".join(f"{x}（{put_when(x)} 開始）" for x in left))
             if yes("刪掉？（別的 GPU 管理員正在放入時選 n）", True):
                 call("clean", {"ids": left}, sudo=False)
-        users = [x for x in info.get("users") or [] if isinstance(x, dict) and isinstance(x.get("name"), str)]
-        names = [put_clean_text(x["name"], 1000) for x in users]
-        if not names:
+        out = {}
+        for x in info.get("users") or []:
+            if isinstance(x, dict) and isinstance(x.get("name"), str):
+                out[put_clean_text(x["name"], 1000)] = [put_clean_text(p, 1000) for p in x.get("projects") or []]
+        if not out:
             raise Fail("VM 上還沒有同事")
-        say("同事：" + "、".join(names))
-        who = ask("放進誰的專案（直接按 Enter 取消）", names[0] if len(names) == 1 else "", empty_ok=True,
-                  check=lambda v: None if v in names else "沒有這個名稱")
-        if not who:
-            raise Stop("")
-        projs = [put_clean_text(x, 1000) for x in next(x for x in users if x["name"] == who).get("projects") or []]
-        if not projs:
-            raise Fail(f"{who} 的 /workspace 裡還沒有 tp 同步過的專案（有 .tp/origin 的資料夾）："
-                       "請同事先在 Claude 伺服器的專案裡執行一次 tp sync")
-        say("專案：" + "、".join(projs))
-        proj = ask("放進哪個專案（直接按 Enter 取消）", projs[0] if len(projs) == 1 else "", empty_ok=True,
-                   check=lambda v: None if v in projs else "沒有這個專案")
-        if not proj:
-            raise Stop("")
-        name = base if re.fullmatch(PUT_NAME, base) else None
-        while True:
-            # 有預設值（資料夾的名稱）時按 Enter 用它；沒有時（名稱不能用、已經有了）按 Enter 取消
-            name = ask(f"放進 data/ 的資料夾名稱（英數字和 . _ + -{'' if name else '；直接按 Enter 取消'}）", name, empty_ok=True,
-                       check=lambda v: None if re.fullmatch(PUT_NAME, v) else "只能用英數字和 . _ + -，以英數字開頭，最多 64 個字元")
-            if not name:
-                raise Stop("")
-            chk = call("check", {"user": who, "proj": proj, "name": name, "files": len(files), "bytes": total})
-            if not chk.get("name_error"):
-                break
-            say("  " + put_clean_text(chk["name_error"], 400))
-            name = None
+        return out
+
+    try:
+        src, who, proj = put_targets(src, home, check, inspect, colleagues)
+        files, dirs = counted["files"], counted["dirs"]
+        total = sum(files.values())
+        # tar 的大小（估計）：每一項 512 bytes 的標頭，檔案補齊到 512 的倍數，最後補到 10240 的倍數
+        stream = sum(512 + -(-b // 512) * 512 for b in files.values()) + 512 * (dirs + 1) + 10240
+        base = os.path.basename(src)
+        chk = {}
+
+        def problem(v):
+            chk.clear()
+            chk.update(call("check", {"user": who, "proj": proj, "name": v, "files": len(files), "bytes": total}))
+            return put_clean_text(chk["name_error"], 400) if chk.get("name_error") else None
+        name = put_ask_name(base, problem)
         where = f"/workspace/{proj}/data/{name}"
         progs = [(put_clean_text(a, 40), put_clean_text(b, 400)) for a, b in chk.get("programs") or []
                  if isinstance(a, str) and isinstance(b, str)]
-        put_consent(who, where, progs)
-        if not yes(f"把 {src} 複製一份放進 {who} 的 {where}？", False):
+        if not put_consent(src, len(files), total, who, proj, name, progs):
             raise Stop("")
         pid = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + os.urandom(4).hex()
         put_send(src, ["ssh", *one, "-T", vm,
@@ -4875,8 +5192,9 @@ def put_host(folder):
                     warn(f"沒有刪掉 VM 上的暫存 ~/{PUT_TEMP}/{pid}（{e}）：下次執行 put 時會問要不要刪")
         finally:
             try:
-                subprocess.run(put_cmd(["ssh", "-S", ctl, "-O", "exit", vm]), stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
+                if logged:
+                    subprocess.run(put_cmd(["ssh", "-S", ctl, "-O", "exit", vm]), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
     say()
@@ -4990,10 +5308,7 @@ def put_vm_check(params):
     reg = reg_load()
     u, proj = put_vm_user(reg, params)
     name, files, total = params.get("name"), int(params["files"]), int(params["bytes"])
-    err = put_name(reg)(name) if isinstance(name, str) else "名稱不對"
-    if not err and os.path.lexists(P(f"/srv/tp-gpu/user{u['n']}/workspace/{proj}/data/{name}")):
-        err = (f"{u['name']} 的 /workspace/{proj}/data/{name} 已經有了：放入不會覆蓋或合併，"
-               f"請換一個名稱（例如加上版本 {name}-v2）")
+    err = put_name_problem(reg, u, proj, name)
     if err:
         return {"name_error": err}
     # 放入的時候 VM 上暫時有兩份：tpadmin 家目錄裡傳過來的，和同事的暫存區裡複製的那份（之後改名放進去）
