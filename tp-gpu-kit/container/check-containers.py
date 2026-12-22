@@ -34,6 +34,8 @@ DNS_NET = ipaddress.ip_network("192.0.2.0/24")          # 文件保留位址：�
 MOUNTS = {"/workspace": False, "/var/lib/tp-gpu": False, "/etc/tp-gpu/keys": True, "/data": True,
           "/opt/tp-extra": True}
 EXTRA = "extra"                 # /opt/tp-extra（加裝的 Python 套件，每個容器都會執行）只能掛 ROOT 底下的這個目錄
+EXPORT = "export"               # 指定資料夾 ROOT/export/userN（每位同事的工作資料夾再掛一次）：不能掛進容器
+INCOMING = "incoming"           # 放入資料的暫存區 ROOT/userN/incoming：不能掛進容器
 NNP = {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
 NS_MODES = ("PidMode", "IpcMode", "UTSMode", "UsernsMode")
 # 同一個橋接介面上容器之間的封包，要這個值是 1 才會經過防火牆（Docker 在 enable_icc 為 false 時會設定）
@@ -86,6 +88,9 @@ def check_files():
     paths = [os.path.join(BUILD, n) for n in ("firewall.sh", "check-containers.py", "compose.yaml")]
     paths.append(CONF)
     paths.extend(os.path.join(BUILD, n) for n in ("sshd_config", "Dockerfile"))
+    export = os.path.join(BUILD, "tp-gpu-export.py")    # tp-gpu-export@.service 以 root 執行（R2.2.5 起才有）
+    if os.path.lexists(export):
+        paths.append(export)
     d = BUILD
     root = os.path.realpath(ROOT)
     while True:                       # 設定包目錄，以及它到 /srv/tp-gpu 為止的上層目錄
@@ -247,6 +252,12 @@ def check_container(c, net_id, allow_rw_root, ipv6_on_host):
             bad.append(f"{dst} 要唯讀（:ro）")
         if kind == "bind" and not inside(src, os.path.realpath(ROOT)):
             bad.append(f"{dst}：主機目錄 {src} 不在 {ROOT} 底下")
+        elif kind == "bind":
+            rel = os.path.relpath(src, os.path.realpath(ROOT)).split(os.sep)
+            if rel[0] == EXPORT:
+                bad.append(f"{dst}：不能掛載指定資料夾 {ROOT}/{EXPORT}（裡面是每位同事的工作資料夾）")
+            elif re.fullmatch(r"user[0-9]+", rel[0]) and (len(rel) == 1 or rel[1] == INCOMING):
+                bad.append(f"{dst}：不能掛載 {src}（同事的整個目錄，或放入資料的暫存區）")
         if kind == "bind" and overlaps(src, BUILD):
             bad.append(f"{dst}：不能掛載設定包目錄 {BUILD}")
         if kind == "bind" and base == "/opt/tp-extra" and src != os.path.join(os.path.realpath(ROOT), EXTRA):

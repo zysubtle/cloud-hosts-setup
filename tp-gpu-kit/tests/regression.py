@@ -101,11 +101,19 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"jump": "R2.2.4", "claude": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2"))
+            self.assertEqual(meta["release"], {"gpu": "R2.2.5", "claude": "R2.2.5", "jump": "R2.2.4",
+                                               "build": "R2.2.4"}.get(role, "R2.2.2"))
             if role in ("switch", "gpu", "build"):
-                # 補齊 Docker、建置前檢查只放進 build 包；Switch、GPU 包和 R2.2.2 相同
+                # 補齊 Docker、建置前檢查只放進 build 包；Switch 包和 R2.2.2 相同
                 for name in ("build_ready", "build_base_ready", "build_site_ok", "BUILD_SITES"):
                     self.assertEqual(hasattr(mod, name), role == "build", (role, name))
+                # 指定資料夾、放入資料只放進 GPU 包（Switch、build 包和 R2.2.4 相同）
+                for name in ("vm_export", "export_open", "export_remove_items", "put_data", "put_run", "EXPORT"):
+                    self.assertEqual(hasattr(mod, name), role == "gpu", (role, name))
+                text = (kit/"gpu-side.py").read_text(encoding="utf-8")
+                for word in ("/srv/tp-gpu/export", "tp-gpu-export", "incoming", "放入資料", "指定資料夾"):
+                    self.assertEqual(word in text, role == "gpu", (role, word))
+                self.assertEqual((kit/"container/tp-gpu-export.py").is_file(), role == "gpu", role)
             if role == "claude":
                 self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("*") if f.is_file()},
                                  {"claude-side.py","claude-side/tp","claude-side/tp-mode.py","claude-side/install-tp.py",
@@ -522,6 +530,13 @@ class Audit(unittest.TestCase):
                      "只有次版本較新時只提示"):
             self.assertIn(text, self.u.CLAUDE_BLOCK)
         self.assertNotIn("套件要的 CUDA 比容器的 GPU 驅動新時", self.u.CLAUDE_BLOCK)
+        # R2.2.5: data the GPU administrator put into the project's data/ is verified like /data; files under the
+        # VM export may change outside this conversation; results can be fetched on the GPU side without tp pull.
+        for text in ("GPU 管理員用「放入資料」放進本專案 data/<名稱> 的資料，第一次使用前用 `tp data --verify",
+                     "本專案 data/ 裡沒有檔案清單的資料（不是管理員放入的）", "開啟「指定資料夾」",
+                     "可能有不是這次對話寫的變動", "管理員放入的 data/<名稱> 不要修改或刪除", "不必 `tp pull` 回這台"):
+            self.assertIn(text, self.u.CLAUDE_BLOCK)
+        self.assertNotIn("本專案 data/ 的資料沒有匯入清單", self.u.CLAUDE_BLOCK)
         env = self.kits["claude"]/"claude-side/tp-env.py"
         self.assertEqual(env.read_bytes(), (ROOT/"claude-side/tp-env.py").read_bytes())
         with patch.object(self.u.shutil,"which", side_effect=lambda n: None if n=="rsync" else n):
@@ -547,9 +562,16 @@ class Audit(unittest.TestCase):
         for d,var,wrong in ((cfg,"Hostname","LAB_ONLY"),(cfg,"Domainname","unit.invalid"),(cfg,"Env",["SITE=LAB_ONLY"]),
                             (hc,"ExtraHosts",["unit.invalid:192.0.2.3"]),(hc,"DnsSearch",["unit.invalid"]),
                             (hc,"Dns",["192.0.2.4"]),(data,"RW",True),(keys,"RW",True),(cfg,"User","other"),
-                            (keys,"Source",check.ROOT+"/user2/keys"),(cfg,"Entrypoint",["false"])):
+                            (keys,"Source",check.ROOT+"/user2/keys"),(cfg,"Entrypoint",["false"]),
+                            # R2.2.5: the VM export holds every workspace; userN as a whole holds the staging area.
+                            (data,"Source",check.ROOT+"/export"),(data,"Source",check.ROOT+"/export/user1"),
+                            (data,"Source",check.ROOT+"/export/user1/proj/data"),(data,"Source",check.ROOT+"/user1"),
+                            (data,"Source",check.ROOT+"/user1/incoming"),(data,"Source",check.ROOT+"/user1/incoming/x")):
             with patch.dict(d,{var:wrong}):
-                self.assertTrue(errors(),var)
+                self.assertTrue(errors(),(var,wrong))
+        for name in ("exported", "datasets/export", "datasets/user1/incoming"):
+            with patch.dict(data,Source=check.ROOT+"/"+name):
+                self.assertFalse(errors(),name)
         result = json.dumps([dict(Id=ins["Image"],Config=dict(Env=cfg["Env"]))])
         with patch.object(check,"docker",return_value=subprocess.CompletedProcess([],0,result)):
             self.assertFalse(check.check_environments([ins]))

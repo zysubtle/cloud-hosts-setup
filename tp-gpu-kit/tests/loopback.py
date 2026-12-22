@@ -213,6 +213,8 @@ def test(previous=None):
             '9319a239a8e1e22043006de08c7d81d6d2ae62260da323eb0d593dfbac86f27f': 'R2.2.4',
             # The R2.2.4 with the corrected rule (12-18), before stopping tp env here stopped the container
             '603c195a6d009dcb41d70e96e527f5b4d9590e25e5dee08c01a5442caf144754': 'R2.2.4',
+            # The released R2.2.4 (12-18): stopping tp env here stops the container side too
+            '822398432c6ada41e9f9413917bb1861f66efcadf5dc13b14c8b15120c5c24c4': 'R2.2.4',
         }
         version = previous_versions.get(hashlib.sha256(data).hexdigest())
         if not version:
@@ -444,7 +446,8 @@ def test(previous=None):
         # No upload size limit: 1 GiB goes through as Claude Code would run it (no terminal, no question).
         with (local/"data"/"oversize").open("wb") as fd:
             fd.truncate(1024**3)
-        sent=run([tp,"push","data"],env={**env,'CLAUDECODE':'1'},cwd=local)
+        # About 11 s on an idle 8-core server: the default 12 s of run() fails as soon as the machine is busy.
+        sent=run([tp,"push","data"],env={**env,'CLAUDECODE':'1'},cwd=local,timeout=120)
         verify("1 GiB push over SSH without a limit or a question", (remote/"data/oversize").stat().st_size == 1024**3
                and '選項' not in sent.stderr and 'xfr#' not in sent.stdout)
         checked=run([tp,"push","--check","data"],env=env,cwd=local)

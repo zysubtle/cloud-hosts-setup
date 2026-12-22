@@ -2811,6 +2811,7 @@ def vm_role():
         ("10", "加裝 Python 套件（小檔案：不換映像、不重新啟動容器）", vm_extra),
         ("11", "重新啟動容器（先列出誰有程式在跑）", vm_restart),
         ("12", "套用新版的設定包（換了這個資料夾的檔案以後）", vm_kit),
+        ("13", "指定資料夾（GPU 管理員不用 sudo 讀寫同事的檔案）、放入資料", vm_export),
     ])
 
 
@@ -3120,6 +3121,7 @@ def vm_build(st):
     say("  - 安裝 tp-gpu.service、tp-gpu-firewall.timer（每分鐘檢查防火牆和容器）")
     if not yes("執行？"):
         raise Stop("選擇先不執行")
+    export_data_reset(reg)              # 只在 GPU 角色包：/data 登記在指定資料夾的位置時先改成不掛
     install_container_files()
     reg["mem_gb"] = ask_mem(reg["mem_gb"] if reg["users"] else max(8, min(64, meminfo_gib() - 4)))
     reg_save(reg)
@@ -3363,6 +3365,7 @@ def vm_remove():
     u = pick_user(reg, "要移除誰")
     if not u or not yes(f"停止並移除 {u['name']} 的容器？檔案會留在 /srv/tp-gpu/user{u['n']}"):
         return
+    export_close(reg, u)                # 只在 GPU 角色包：先關閉指定資料夾（還掛著就停在這裡，容器和檔案都不動）
     u["active"] = False
     write_keys(u)
     svc = f"tp-gpu-user{u['n']}"
@@ -3646,6 +3649,7 @@ def vm_kit_pending(expected_reg=None):
 
 def vm_kit():
     reg = reg_load()
+    export_data_conflict(reg)           # 只在 GPU 角色包：/data 還用著指定資料夾的位置時先停下來（什麼都還沒裝）
     say(f"把這個資料夾（{KIT}）container/ 裡的檔案裝到 {BUILD} 和 /etc/systemd/system，重新產生 compose.yaml。")
     say("容器的設定有改時，重建每位同事的映像，再重新啟動容器（會先列出哪些容器有程式在跑，讓你選）。")
     if not yes("執行？"):
@@ -3883,11 +3887,731 @@ def vm_upgrade():
     ok("更新完成")
 
 
+# ==== VM 的指定資料夾、放入資料（只放進 GPU 角色包；Switch、build 角色包沒有這一段）====
+# 指定資料夾：同事的工作資料夾（容器的 /workspace）以 ID 對應掛載（idmapped mount）再掛一次到 EXPORT/userN，
+# GPU 管理員（tpadmin）不用 sudo 就能讀寫：磁碟上屬於同事 UID 的檔案從這裡看屬於 tpadmin，tpadmin 新建的檔案
+# 存成同事的 UID。掛載、卸載和「這台支不支援」的檢查由 BUILD/tp-gpu-export.py 做，開機時由
+# tp-gpu-export@N.service 掛上；users.json 的 "export" 是開啟的登記。容器的設定和掛載都不變。
+# 放入資料：把這台 VM 上的資料夾複製到同事專案的 data/<名稱>。先放進容器看不到的暫存區 userN/incoming，
+# 核對每個檔案的 SHA-256，再一次改名放進去，並寫下檔案清單 data/.tp-manifest/<名稱>.sha256（算法和 /data 的相同）。
+# 來源和同事的資料夾都以 root 開啟，不跟隨符號連結：同事在容器裡建立的連結，不會讓這裡寫到別的地方。
+import stat
+
+EXPORT = "/srv/tp-gpu/export"           # 只有 tpadmin 能進入（700）；底下每位同事一個掛載點 userN
+EXPORT_OWNER = "tpadmin"
+INCOMING = "incoming"                   # /srv/tp-gpu/userN/incoming：放入資料的暫存區（root 700，容器看不到）
+CONTAINER_FILES += ["tp-gpu-export.py", "systemd/tp-gpu-export@.service"]
+UNITS += ["tp-gpu-export@.service"]
+PUT_NAME = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"      # 放進 data/ 的資料夾名稱
+PUT_RESERVE = 5 * 1024 ** 3                         # 放入以後，磁碟至少還要留下的空間
+PUT_DEPTH = 64                                      # 來源最多幾層資料夾
+NO_FOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def vm_export():
+    say(f"指定資料夾：同事的工作資料夾（容器的 /workspace）在這台 VM 上再掛一次，{EXPORT_OWNER} 不用 sudo 就能讀寫"
+        f"（{EXPORT}/user<編號>）。兩邊是同一份檔案，改了馬上看得到。預設關閉，逐位同事開啟。")
+    c = choose("指定資料夾：要做什麼？（直接按 Enter 取消）", [
+        ("1", "開啟某位同事的指定資料夾"),
+        ("2", "關閉某位同事的指定資料夾（只卸載，檔案都不動）"),
+        ("3", "查看狀態"),
+        ("4", "放入資料（把這台 VM 上的資料夾放進同事專案的 data/）"),
+    ])
+    if c == "1":
+        export_open()
+    elif c == "2":
+        export_close()
+    elif c == "3":
+        export_status()
+    elif c == "4":
+        put_data()
+
+
+def export_point(n):
+    return f"{EXPORT}/user{n}"
+
+
+def export_unit(n):
+    return f"tp-gpu-export@{n}.service"
+
+
+def export_mounts():
+    """掛在 EXPORT 或它底下的掛載點（/proc/self/mountinfo 的第 5 欄；空白等字元寫成 \\040 這類八進位）。"""
+    out = []
+    for line in (read_text(P("/proc/self/mountinfo")) or "").splitlines():
+        p = line.split()
+        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), p[4]) if len(p) > 4 else ""
+        if point == EXPORT or point.startswith(EXPORT + "/"):
+            out.append(point)
+    return out
+
+
+def export_enabled():
+    """啟用了（開機時會掛上）tp-gpu-export@N.service 的 N。"""
+    found = set()
+    for f in unit_wants(["tp-gpu-export@"]):
+        m = re.fullmatch(r"tp-gpu-export@([1-9][0-9]*)\.service", os.path.basename(f))
+        if m:
+            found.add(int(m.group(1)))
+    return found
+
+
+def export_on(u, mounted=None, enabled=None):
+    """u 的指定資料夾有沒有開啟的痕跡：登記開啟、掛著，或開機時會掛上。"""
+    mounted = export_mounts() if mounted is None else mounted
+    enabled = export_enabled() if enabled is None else enabled
+    return bool(u.get("export")) or export_point(u["n"]) in mounted or u["n"] in enabled
+
+
+def export_holds(path):
+    """主機目錄 path 是不是 EXPORT 或在它底下（和 check-containers.py 一樣，看解開符號連結以後的路徑）。"""
+    if not path.startswith("/"):
+        return False
+    root = os.path.realpath(P("/srv/tp-gpu"))
+    return os.path.relpath(os.path.realpath(P(path)), root).split(os.sep)[0] == os.path.basename(EXPORT)
+
+
+def export_bound(reg):
+    """執行中的容器裡，還掛著 EXPORT 或它底下目錄的容器名稱（/data 的設定改了、容器還沒重新啟動時會有）。"""
+    names = [f"tp-gpu-user{u['n']}" for u in active_users(reg)]
+    if not names:
+        return []
+    r = run(["docker", "container", "inspect", *names], check=False, capture=True, show=False)
+    try:
+        data = json.loads(r.stdout or "[]")
+    except ValueError:
+        return []
+    out = []
+    for c in data if isinstance(data, list) else []:
+        if isinstance(c, dict) and (c.get("State") or {}).get("Running") and any(
+                isinstance(m, dict) and export_holds(str(m.get("Source") or "")) for m in c.get("Mounts") or []):
+            out.append(str(c.get("Name") or "").lstrip("/"))
+    return sorted(out)
+
+
+def export_data_conflict(reg):
+    """選 12 換上這一版的檔案以前先看 /data。R2.2.4 以前可以把核准的資料目錄設在 EXPORT 底下；這一版的設定檢查
+    （check-containers.py）不讓容器掛載那裡，裝上以後每分鐘的自動檢查會停掉所有容器。登記的資料目錄在 EXPORT
+    底下，或執行中的容器還掛著那裡的目錄時 Fail：這時一個檔案都還沒有更新。"""
+    data = (reg.get("data") or "").rstrip("/")
+    why = f"這一版起 {EXPORT} 留給指定資料夾，容器不能掛載那裡（新的設定檢查會停掉所有容器），所以還沒有更新任何檔案。"
+    if export_holds(data):
+        raise Fail(f"核准的資料目錄 {data} 在 {EXPORT} 底下：{why}先把資料搬到 /srv/tp-gpu 底下別的名稱"
+                   "（例如 /srv/tp-gpu/datasets），選 8 改成新的路徑並重新啟動所有容器，再選 12")
+    old = export_bound(reg)
+    if old:
+        raise Fail(f"{'、'.join(old)} 還掛著 {EXPORT} 底下的資料目錄（/data 的設定改了，容器還沒重新啟動）：{why}"
+                   "先選 11 重新啟動這些容器，再選 12")
+
+
+def export_data_reset(reg):
+    """第一次安裝的步驟重做時（已經有登記）：核准的資料目錄在 EXPORT 底下就先改成不掛 /data，並說明怎麼設回去。
+    這一步本來就會重新啟動所有容器；留著的話，新的設定檢查會把容器全部停掉，這一步過不去，選單也進不了。"""
+    data = (reg.get("data") or "").rstrip("/")
+    if not export_holds(data):
+        return
+    warn(f"核准的資料目錄 {data} 在 {EXPORT} 底下：這一版起 {EXPORT} 留給指定資料夾，容器不能掛載那裡。"
+         "先改成不掛 /data；把資料搬到 /srv/tp-gpu 底下別的名稱（例如 /srv/tp-gpu/datasets）以後，在選單選 8 設定新的路徑")
+    reg["data"] = ""
+    reg_save(reg)
+    log(f"核准的資料目錄 {data} 在 {EXPORT} 底下：改成不掛 /data")
+
+
+def export_open():
+    if vm_kit_pending():
+        raise Fail("這台裝的檔案和這份設定包不同：先選 12 套用新版的設定包，再開啟指定資料夾")
+    reg = reg_load()
+    u = pick_user(reg, "開啟誰的指定資料夾")
+    if not u:
+        return
+    n, point, unit = u["n"], export_point(u["n"]), export_unit(u["n"])
+    if u.get("export") and point in export_mounts() and n in export_enabled():
+        ok(f"{u['name']} 的指定資料夾已經開啟：{point}")
+        return
+    say(f"開啟後，{EXPORT_OWNER} 不用 sudo 就能讀寫 {point}：{u['name']} 的整個 /workspace，包括程式和每個專案的"
+        " outputs/、data/。")
+    say("請照規則使用：outputs/、runs/、checkpoints/、wandb/ 可以讀寫；data/ 只用「放入資料」加入新的資料夾；"
+        "程式和 .tp/ 只看不改（同事從 Claude 伺服器同步時會蓋過去）。在這裡刪掉的，容器裡也跟著不見，沒有資源回收筒。")
+    say("你放進去的檔案，容器裡的程式和 Claude 都讀得到，內容可能被傳至外部服務：只放核准給這位同事用的內容。")
+    say(f"裡面的檔案是容器裡的程式產生的，在這裡卻顯示成 {EXPORT_OWNER} 的：只查看和複製。不要在裡面執行 git、make、"
+        "python 等會讀取資料夾裡的設定或程式的工具，也不要用 IDE 開啟；要用就先複製到別處、看過內容。")
+    say(f"不要用 sudo 改原來的路徑（/srv/tp-gpu/user{n}/workspace）：root 建立的檔案，同事在容器裡改不了。")
+    if not yes(f"開啟 {u['name']} 的指定資料夾？", False):
+        return
+    log(f"開啟 user{n} 的指定資料夾：開始")       # 先記下來：之後不管停在哪一步，紀錄檔裡都查得到
+    try:
+        u["export"] = True
+        reg_save(reg)
+        r = run(["systemctl", "enable", unit], check=False)
+        if r.returncode == 0:
+            r = run(["systemctl", "restart", unit], check=False)
+        opened = r.returncode == 0 and point in export_mounts()
+        if not opened:
+            run(["journalctl", "-u", unit, "-n", "20", "--no-pager", "-o", "cat"], check=False)
+    except BaseException:
+        # 中途被中斷（Ctrl-C）或指令執行不了：不留下「登記開啟、開機時會掛上」卻沒有確認過的狀態。
+        # 先改回關閉再印訊息（export_undo 第一步就改登記；終端機已經不在時，印訊息會失敗）。
+        log(f"開啟 user{n} 的指定資料夾沒有完成：改回關閉")
+        export_undo(reg, u)
+        say()
+        warn(f"開啟沒有完成：已經把 {u['name']} 的指定資料夾改回關閉")
+        raise
+    if opened:
+        ok(f"已開啟：{point}（{u['name']} 的 /workspace；重新開機後會自動掛上）")
+        log(f"開啟 user{n} 的指定資料夾")
+        return
+    export_undo(reg, u)
+    raise Fail(f"沒有掛上（上面是 {unit} 的紀錄），已經改回關閉。這台 VM 支不支援可以用"
+               f" sudo python3 -I {BUILD}/tp-gpu-export.py check 檢查")
+
+
+def export_undo(reg, u):
+    """把 u 的指定資料夾改回關閉：先改登記（登記是關閉時 tp-gpu-export.py 不掛，開機時也一樣），再停用服務；
+    還掛著就直接卸載。檔案都不動。"""
+    n = u["n"]
+    u["export"] = False
+    reg_save(reg)
+    run(["systemctl", "disable", "--now", export_unit(n)], check=False)
+    if export_point(n) in export_mounts():
+        run(["python3", "-I", P(f"{BUILD}/tp-gpu-export.py"), "umount", str(n)], check=False)
+
+
+def export_close(reg=None, u=None):
+    """關閉 u 的指定資料夾：改登記、停用服務、卸載，檔案都不動；沒有開啟時什麼都不做。還掛著就 Fail。
+    沒給 u 時問要關閉誰（從選單來）。"""
+    if u is None:
+        reg = reg_load()
+        mounted, enabled = export_mounts(), export_enabled()
+        users = [x for x in sorted(reg["users"], key=lambda x: x["n"]) if export_on(x, mounted, enabled)]
+        if not users:
+            say("（沒有開啟的指定資料夾）")
+            return
+        names = [x["name"] for x in users]
+        say("開啟了指定資料夾的同事：" + "、".join(names))
+        name = ask("關閉誰的（直接按 Enter 取消）", "", empty_ok=True,
+                   check=lambda v: None if v in names else "沒有這個名稱")
+        u = next((x for x in users if x["name"] == name), None)
+        if not u:
+            return
+    elif not export_on(u):
+        return
+    n, point = u["n"], export_point(u["n"])
+    export_undo(reg, u)
+    if point in export_mounts():
+        raise Fail(f"{point} 還掛著：有程式在用這個資料夾時會這樣（例如終端機停在裡面、正在複製）。"
+                   "離開以後再關閉一次")
+    ok(f"已關閉 {u['name']} 的指定資料夾（{point} 已卸載，檔案都在原來的地方）")
+    log(f"關閉 user{n} 的指定資料夾")
+
+
+def export_status():
+    reg = reg_load()
+    mounted, enabled = export_mounts(), export_enabled()
+    say(f"指定資料夾（{EXPORT}，只有 {EXPORT_OWNER} 能進入）：")
+    if not reg["users"]:
+        say("  （還沒有同事）")
+    for u in sorted(reg["users"], key=lambda x: x["n"]):
+        n, point = u["n"], export_point(u["n"])
+        flag, on, en, active = bool(u.get("export")), point in mounted, n in enabled, bool(u.get("active"))
+        if not (flag or on or en):
+            if active:
+                say(f"  {u['name']:<16} 關閉")
+        elif flag and on and en and active:
+            say(f"  {u['name']:<16} 開啟：{point}")
+        else:
+            why = [w for w, bad in (("同事已經移除", not active), ("登記的是關閉", not flag), ("沒有掛著", not on),
+                                    ("開機時不會掛上", not en)) if bad]
+            warn(f"{u['name']}：指定資料夾的狀態不一致（{'、'.join(why)}）："
+                 + ("選 1 再開啟一次，或選 2 關閉" if active else "選 2 關閉"))
+    known = {export_point(u["n"]) for u in reg["users"]}
+    for p in mounted:
+        if p not in known:
+            warn(f"{p} 掛著，但不是登記的同事的指定資料夾：不是這個選單掛的，請確認")
+
+
+def export_remove_items():
+    """移除這台的 tp 設定時的第一項：停用每位同事的指定資料夾、卸載，再刪掉空的掛載點和放入資料的暫存區。
+    還掛著就停下來（Fail），後面的項目都不做。"""
+    base = "/srv/tp-gpu"
+    users = sorted(n for n in (os.listdir(P(base)) if os.path.isdir(P(base)) else []) if re.fullmatch(r"user\d+", n))
+    staging = [f"{base}/{u}/{INCOMING}" for u in users if os.path.lexists(P(f"{base}/{u}/{INCOMING}"))]
+    points, links = export_mounts(), unit_wants(["tp-gpu-export@"])
+    if not (points or links or staging or os.path.lexists(P(EXPORT))):
+        return []
+
+    def remove():
+        for unit in sorted({os.path.basename(f) for f in links}):
+            run(["systemctl", "disable", "--now", unit], check=False)
+        for p in sorted(export_mounts(), key=len, reverse=True):
+            run(["umount", p], check=False)
+        left = export_mounts()
+        if left:
+            raise Fail(f"{'、'.join(left)} 還掛著：有程式在用時會這樣（例如終端機停在裡面）。離開以後再移除一次；"
+                       "還沒刪任何檔案")
+        for f in unit_wants(["tp-gpu-export@"]):
+            rm_path(f)
+        for d in staging:
+            rm_path(d)
+        if os.path.isdir(P(EXPORT)) and not os.path.islink(P(EXPORT)):
+            for name in sorted(os.listdir(P(EXPORT))):
+                if re.fullmatch(r"user\d+", name):
+                    rmdir_empty(f"{EXPORT}/{name}")
+        if os.path.lexists(P(EXPORT)) and not rmdir_empty(EXPORT):
+            warn(f"{EXPORT} 裡還有別的檔案（不是 tp 放的），留著")
+    label = (f"指定資料夾：{'、'.join(points) + ' 先卸載，' if points else ''}停用 tp-gpu-export@ 服務，"
+             f"刪掉空的掛載點 {EXPORT}" + ("和放入資料的暫存區 user*/incoming" if staging else "")
+             + "（同事的檔案不動）")
+    return [(label, remove, None)]
+
+
+# ---- 放入資料 ----
+def put_bad_name(name):
+    """不能放進檔案清單的檔名（sha256sum 會改寫含反斜線、換行的檔名，清單就對不上）：回傳原因，可以用時回傳空字串。"""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return "不是 UTF-8 的檔名"
+    if "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "含反斜線、換行或其他控制字元"
+    return ""
+
+
+def put_norm(v):
+    """完整路徑去掉 .、.. 和多餘的 /（normpath 會留下開頭的 //，這裡也併成一個）；不是完整路徑時回傳空字串。"""
+    return "/" + os.path.normpath(v).lstrip("/") if v.startswith("/") else ""
+
+
+def put_home():
+    """EXPORT_OWNER 的家目錄（這台沒有這個帳號時是 /home/<名稱>）。"""
+    try:
+        return put_norm(pwd.getpwnam(EXPORT_OWNER).pw_dir) or f"/home/{EXPORT_OWNER}"
+    except KeyError:
+        return f"/home/{EXPORT_OWNER}"
+
+
+def put_source(v):
+    """「放入資料」的來源：這台 VM 上已經存在的資料夾（它和上層都不是符號連結），不能是 /、系統的目錄、
+    EXPORT_OWNER 的家目錄本身（少打一層時，.ssh、指令紀錄都會進到容器）、名稱以 . 開頭的資料夾或在它裡面
+    （.ssh、.config 這類）、同事的檔案或 tp 的設定。回傳錯誤訊息，可以用時回傳 None。"""
+    p = put_norm(v)
+    home = put_home()
+    if not p or put_bad_name(p):
+        return f"要是這台 VM 上資料夾的完整路徑，例如 {home}/ecg-v2"
+    if p == "/" or re.match(r"/(proc|sys|dev|run)(/|$)", p):
+        return "不能是 / 或系統的虛擬目錄（/proc、/sys、/dev、/run）"
+    if re.match(r"/(etc|root|boot|usr|s?bin|lib(32|64|x32)?)(/|$)", p) or re.match(r"/var(/(?!tmp/).*)?$", p):
+        return "不能是系統的目錄（/etc、/root、/usr、/var 等；/var 裡只有 /var/tmp 底下的資料夾可以）"
+    if p == home or home.startswith(p + "/"):
+        return f"不能是 {EXPORT_OWNER} 的家目錄或它的上層：請給裡面放資料的那個資料夾，例如 {home}/ecg-v2"
+    real = os.path.realpath(P(p))
+    if not os.path.isdir(P(p)) or real != os.path.join(os.path.realpath(P("/")), p.lstrip("/")):
+        return "要是已經存在的資料夾，它和上層都不能是符號連結"
+    root = "/srv/tp-gpu"
+    if root.startswith(p + "/") or p == root:
+        return f"不能是 {root} 或它的上層"
+    first = p[len(root) + 1:].split("/")[0] if p.startswith(root + "/") else None
+    if first is not None and (first.startswith(".") or re.fullmatch(r"user\d+|export|build|extra(-new)?|users\.json.*",
+                                                                     first)):
+        return f"不能是 {root}/{first} 裡的資料夾（同事的檔案或 tp 的設定）"
+    if any(part.startswith(".") for part in p.split("/")):
+        return "不能是名稱以 . 開頭的資料夾，也不能在這種資料夾裡（.ssh、.config、.cache 這類放的是設定和金鑰）：請把資料放在一般的資料夾"
+    return None
+
+
+def put_projects(ws):
+    """工作資料夾 ws 裡 tp 同步過的專案：有 .tp/origin 的資料夾（不算符號連結和 .tp-cache）。"""
+    try:
+        names = sorted(os.listdir(P(ws)))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        d = P(f"{ws}/{name}")
+        dot = os.path.join(d, ".tp")
+        if (name != ".tp-cache" and not put_bad_name(name) and not os.path.islink(d) and os.path.isdir(d)
+                and not os.path.islink(dot) and os.path.isdir(dot)
+                and not os.path.islink(os.path.join(dot, "origin")) and os.path.isfile(os.path.join(dot, "origin"))):
+            out.append(name)
+    return out
+
+
+def put_size(b):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if b < 1024:
+            return f"{b} {unit}" if unit == "B" else f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} TiB"
+
+
+def put_dir(fd, name, st=None):
+    """開啟資料夾 fd/name，不跟隨符號連結；給了 st（之前的 lstat）時要是同一個。"""
+    try:
+        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | NO_FOLLOW, dir_fd=fd)
+    except OSError as e:
+        raise Fail(f"開不了 {name}（不是資料夾，或是符號連結：{e.strerror}）") from None
+    now = os.fstat(sub)
+    if st is not None and (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+        os.close(sub)
+        raise Fail(f"{name} 在放入時被換掉了：請等來源不再變動後再放入")
+    return sub
+
+
+def put_own(fd, ids, mode):
+    """擁有者改成同事（ids），權限改成 mode。"""
+    if not TEST:
+        os.fchown(fd, *ids)
+    os.fchmod(fd, mode)
+
+
+def put_entries(fd, rel):
+    """資料夾 fd 裡的每一項：[(名稱, 相對路徑, lstat)]，照名稱排序。有符號連結、特殊檔案或不能用的檔名就 Fail。"""
+    with os.scandir(fd) as it:
+        names = sorted(e.name for e in it)
+    out = []
+    for name in names:
+        r = f"{rel}/{name}" if rel else name
+        bad = put_bad_name(name)
+        if bad:
+            raise Fail(f"來源裡的 {r!r} {bad}：請改名後再放入")
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise Fail(f"來源裡有符號連結 {r}（不會跟隨）：請換成實際的檔案或資料夾再放入")
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            raise Fail(f"來源裡有特殊檔案 {r}：只能放一般檔案和資料夾")
+        out.append((name, r, st))
+    return out
+
+
+def put_walk(fd, rel, visit, depth=0):
+    """從資料夾 fd 往下走（不跟隨符號連結）：每一項呼叫 visit(資料夾的 fd, 名稱, 相對路徑, lstat)。"""
+    if depth > PUT_DEPTH:
+        raise Fail(f"資料夾超過 {PUT_DEPTH} 層：{rel}")
+    for name, r, st in put_entries(fd, rel):
+        visit(fd, name, r, st)
+        if stat.S_ISDIR(st.st_mode):
+            sub = put_dir(fd, name, st)
+            try:
+                put_walk(sub, r, visit, depth + 1)
+            finally:
+                os.close(sub)
+
+
+def put_copy(sfd, dfd, rel, ids, out, step, depth=0):
+    """把來源資料夾 sfd 裡的每一項複製到暫存區的 dfd：out[相對路徑] = (SHA-256, 大小)。資料夾屬於同事、權限 755。"""
+    if depth > PUT_DEPTH:
+        raise Fail(f"資料夾超過 {PUT_DEPTH} 層：{rel}")
+    for name, r, st in put_entries(sfd, rel):
+        if not stat.S_ISDIR(st.st_mode):
+            out[r] = put_copy_file(sfd, dfd, name, r, st, ids, step)
+            continue
+        os.mkdir(name, 0o700, dir_fd=dfd)
+        s, d = put_dir(sfd, name, st), None
+        try:
+            d = put_dir(dfd, name)
+            put_copy(s, d, r, ids, out, step, depth + 1)
+            put_own(d, ids, 0o755)
+        finally:
+            os.close(s)
+            if d is not None:
+                os.close(d)
+
+
+def put_hash(fd, step):
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            return h.hexdigest()
+        h.update(chunk)
+        step(len(chunk))
+
+
+def put_copy_file(sfd, dfd, name, r, st, ids, step):
+    """複製一個檔案到暫存區，一邊算 SHA-256：回傳 (SHA-256, 大小)。保留修改時間；權限 644，可執行的 755。"""
+    src = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NO_FOLLOW, dir_fd=sfd)
+    try:
+        a = os.fstat(src)
+        if not stat.S_ISREG(a.st_mode) or (a.st_dev, a.st_ino) != (st.st_dev, st.st_ino):
+            raise Fail(f"來源的 {r} 在放入時被換掉了：請等來源不再變動後再放入")
+        dst = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NO_FOLLOW, 0o600, dir_fd=dfd)
+        try:
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(src, 1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst, view):]
+                step(len(chunk))
+            b = os.fstat(src)
+            if (b.st_size, b.st_mtime_ns) != (a.st_size, a.st_mtime_ns) or os.fstat(dst).st_size != a.st_size:
+                raise Fail(f"來源的 {r} 在放入時有變動：請等來源不再變動後再放入")
+            os.utime(dst, ns=(a.st_atime_ns, a.st_mtime_ns))
+            put_own(dst, ids, 0o755 if a.st_mode & 0o111 else 0o644)
+            os.fsync(dst)
+        finally:
+            os.close(dst)
+    finally:
+        os.close(src)
+    return h.hexdigest(), a.st_size
+
+
+def put_manifest(sums):
+    """檔案清單：和 cd <資料夾> && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum 的輸出相同
+    （/data 的檔案清單、tp data --verify 用的也是這個）。"""
+    lines = sorted((os.fsencode("./" + r), h) for r, h in sums.items())
+    return b"".join(h.encode() + b"  " + p + b"\n" for p, h in lines)
+
+
+def put_progress(total, what):
+    """每 10 秒印一次進度的函式（參數是這次又處理了多少 bytes）。"""
+    done, last = [0], [time.monotonic()]
+
+    def step(n):
+        done[0] += n
+        now = time.monotonic()
+        if now - last[0] >= 10:
+            last[0] = now
+            say(f"  {what} {put_size(done[0])} / {put_size(total)}（{done[0] * 100 // max(total, 1)}%）")
+    return step
+
+
+def put_write(fd, name, data, ids):
+    """在資料夾 fd 新建檔案 name（已經有就失敗），寫入 data，擁有者改成同事、權限 644。"""
+    f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NO_FOLLOW, 0o600, dir_fd=fd)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(f, view):]
+        put_own(f, ids, 0o644)
+        os.fsync(f)
+    finally:
+        os.close(f)
+
+
+def put_absent(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def put_same(fd, name, sub):
+    """資料夾 fd 裡的 name，還是 sub 開著的那個資料夾嗎（不跟隨符號連結）。"""
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except OSError:
+        return False
+    now = os.fstat(sub)
+    return (st.st_dev, st.st_ino) == (now.st_dev, now.st_ino)
+
+
+def put_subdir(fd, name, ids):
+    """開啟 fd/name（同事的資料夾，不跟隨符號連結）；沒有就建立，屬於同事、權限 755。"""
+    try:
+        os.mkdir(name, 0o755, dir_fd=fd)
+    except FileExistsError:
+        return put_dir(fd, name)
+    sub = put_dir(fd, name)
+    put_own(sub, ids, 0o755)
+    return sub
+
+
+def put_name(reg):
+    """「放入資料」的名稱檢查（給 ask 的 check）。核准的資料目錄（/data）裡已經有同名的資料時也不行：
+    同事的 tp data 先查 /data，查到的會是那一份，不是放進專案的這一份。"""
+    shared = (reg.get("data") or "").rstrip("/")
+
+    def check(v):
+        if not re.fullmatch(PUT_NAME, v):
+            return "只能用英數字和 . _ + -，以英數字開頭，最多 64 個字元"
+        if shared and os.path.lexists(P(f"{shared}/{v}")):
+            return f"核准的資料目錄（/data）裡已經有 {v}：同事的 tp data 會先查到那一份，請換一個名稱（例如加上版本）"
+        return None
+    return check
+
+
+def put_data():
+    reg = reg_load()
+    u = pick_user(reg, "放進誰的專案")
+    if not u:
+        return
+    ws = f"/srv/tp-gpu/user{u['n']}/workspace"
+    projs = put_projects(ws)
+    if not projs:
+        raise Fail(f"{u['name']} 的 /workspace 裡還沒有 tp 同步過的專案（有 .tp/origin 的資料夾）："
+                   "請同事先在 Claude 伺服器的專案裡執行一次 tp sync")
+    say("專案：" + "、".join(projs))
+    proj = ask("放進哪個專案（直接按 Enter 取消）", projs[0] if len(projs) == 1 else "", empty_ok=True,
+               check=lambda v: None if v in projs else "沒有這個專案")
+    if not proj:
+        return
+    say(f"來源要先放在這台 VM 上，例如在 GPU 伺服器用 scp -r 複製到 {EXPORT_OWNER} 的家目錄。放入的是複製的一份，"
+        "來源不會動。")
+    v = ask("要放入的資料夾（這台 VM 上的完整路徑；直接按 Enter 取消）", "", empty_ok=True, check=put_source)
+    if not v:
+        return
+    src = put_norm(v)
+    base = os.path.basename(src)
+    name = ask("放進 data/ 的資料夾名稱（英數字和 . _ + -）", base if re.fullmatch(PUT_NAME, base) else None,
+               check=put_name(reg))
+    done = put_run(u, proj, src, name)
+    if not done:
+        return
+    count, total, digest = done
+    where = f"/workspace/{proj}/data/{name}"
+    ok(f"已放入 {u['name']} 的 {where}：{count} 個檔案，共 {put_size(total)}（{total} bytes）")
+    say(f"檔案清單：/workspace/{proj}/data/.tp-manifest/{name}.sha256")
+    say(f"摘要值：{digest}")
+    say(f"請回覆同事容器裡的路徑 {where}、檔案數、大小和摘要值。同事在 Claude 伺服器用"
+        f" tp data --verify {name} <摘要值> 核對（Claude 角色 R2.2.5 起）。")
+
+
+def put_run(u, proj, src, name):
+    """把這台 VM 上的資料夾 src 複製到 u 的專案 proj 的 data/name：先清點、確認，複製到暫存區並核對，
+    再一次改名放進去。回傳 (檔案數, bytes, 摘要值)；沒有放入時回傳 None。"""
+    n, ids = u["n"], (u["uid"], u["uid"])
+    ws, inc = f"/srv/tp-gpu/user{n}/workspace", f"/srv/tp-gpu/user{n}/{INCOMING}"
+    where = f"/workspace/{proj}/data/{name}"
+    opened, leftover = [], []           # leftover：這次在暫存區建立、還沒放進去的（失敗時刪掉）
+
+    def keep(fd):
+        opened.append(fd)
+        return fd
+    try:
+        ws_fd = keep(put_dir(None, P(ws)))
+        proj_fd = keep(put_dir(ws_fd, proj))
+        data_fd = None if put_absent(proj_fd, "data") else keep(put_dir(proj_fd, "data"))
+        if data_fd is not None and not put_absent(data_fd, name):
+            raise Fail(f"{u['name']} 的 {where} 已經有了：放入不會覆蓋或合併，請換一個名稱（例如加上版本 {name}-v2）")
+        src_fd = keep(put_dir(None, P(src)))
+        say(f"清點 {src} …")
+        files = {}
+
+        def count(fd, nm, r, st):
+            if stat.S_ISREG(st.st_mode):
+                files[r] = st.st_size
+        put_walk(src_fd, "", count)
+        total = sum(files.values())
+        top = put_entries(src_fd, "")
+        shown = "、".join(nm + ("/" if stat.S_ISDIR(st.st_mode) else "") for nm, _, st in top[:8])
+        say(f"  {len(files)} 個檔案，共 {put_size(total)}（{total} bytes）；最上層有：{shown or '（空的）'}"
+            + (f" 等 {len(top)} 項" if len(top) > 8 else ""))
+        if not files:
+            raise Fail(f"{src} 裡沒有檔案")
+        if os.path.islink(P(inc)) or (os.path.lexists(P(inc)) and not os.path.isdir(P(inc))):
+            raise Fail(f"{inc} 不是資料夾：請先確認是什麼再移走")
+        mkdir(inc, 0o700)
+        inc_fd = keep(put_dir(None, P(inc)))
+        old = sorted(os.listdir(P(inc)))
+        if old:
+            say("  上次沒有完成的暫存：")
+        for x in old:
+            rm_path(f"{inc}/{x}")
+        if os.fstat(inc_fd).st_dev != os.fstat(proj_fd).st_dev:
+            raise Fail(f"{inc} 和 {u['name']} 的專案不在同一個檔案系統，不能一次改名放進去")
+        fs = os.statvfs(P(inc))
+        free = fs.f_bavail * fs.f_frsize
+        if free < total + PUT_RESERVE:
+            raise Fail(f"磁碟只剩 {put_size(free)} 可用：放入 {put_size(total)} 以後至少要留 {put_size(PUT_RESERVE)}。"
+                       "請先清出空間（或加大 VM 的磁碟，見 README-IT.md「VM 的磁碟和記憶體」）")
+        if fs.f_files and fs.f_favail < len(files) + 10000:
+            raise Fail(f"磁碟能再建立的檔案數（inode）只剩 {fs.f_favail} 個：放入 {len(files)} 個檔案以後至少要留 10000 個")
+        progs = programs(f"tp-gpu-user{n}")
+        if progs:
+            say(f"{u['name']} 的容器裡有程式在跑：{programs_text(progs)}。")
+            say(f"新的資料放進 {where}，不會改到正在讀的檔案；程式要用新的資料，通常要重新執行（請和同事確認）。")
+        say(f"放進去以後，{u['name']} 的容器裡的程式和 Claude 都讀得到，內容可能被傳至外部服務：請確認上面列的是"
+            "核准給這位同事用的資料。")
+        if not yes(f"把 {src} 複製一份放進 {u['name']} 的 {where}？", False):
+            say("沒有放入。")
+            return None
+        say(f"複製到暫存區 {inc}（容器看不到），一邊計算 SHA-256…")
+        os.mkdir(name, 0o700, dir_fd=inc_fd)
+        leftover.append(name)
+        stage = keep(put_dir(inc_fd, name))
+        copied = {}
+        put_copy(src_fd, stage, "", ids, copied, put_progress(total, "已複製"))
+        if {r: s for r, (_, s) in copied.items()} != files:
+            raise Fail(f"{src} 在清點以後有變動（檔案多了、少了或大小不同）：請等來源不再變動後再放入")
+        say("核對暫存區裡每個檔案的 SHA-256…")
+        again, step = {}, put_progress(total, "已核對")
+
+        def check(fd, nm, r, st):
+            if stat.S_ISREG(st.st_mode):
+                f = os.open(nm, os.O_RDONLY | NO_FOLLOW, dir_fd=fd)
+                try:
+                    again[r] = put_hash(f, step)
+                finally:
+                    os.close(f)
+        put_walk(stage, "", check)
+        sums = {r: h for r, (h, _) in copied.items()}
+        if again != sums:
+            bad = sorted(r for r in sums if again.get(r) != sums[r]) or sorted(again)
+            raise Fail(f"暫存區裡的檔案和來源不同（例如 {bad[0]}）：沒有放入，請檢查這台 VM 的磁碟")
+        put_own(stage, ids, 0o755)
+        manifest = put_manifest(sums)
+        digest = hashlib.sha256(manifest).hexdigest()
+        # 這份記錄容器讀得到，tp data --verify 也會印在 Claude 伺服器上：來源只寫資料夾名稱，
+        # 完整路徑（可能帶出 VM 上的目錄名稱）只記在這台的紀錄檔（見最後的 log）。
+        record = (f"資料：{name}\n放入時間：{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}"
+                  f"（GPU 管理員用 VM 選單「放入資料」放入）\n來源：VM 上的資料夾 {os.path.basename(src)}\n"
+                  f"檔案數：{len(sums)}，共 {total} bytes\n").encode()
+        for ext, data in (("sha256", manifest), ("source", record)):
+            leftover.append(f".{name}.{ext}")
+            put_write(inc_fd, f".{name}.{ext}", data, ids)
+        # 複製和核對可能要很久，這段時間同事的程式可能把專案或它的 data 改名、換掉。開著的還是原來那個資料夾：
+        # 照樣放進去的話，資料會在改名後的地方，畫面上回報的路徑卻是舊的，同事的 tp data 也找不到。
+        moved = Fail(f"{u['name']} 的 /workspace/{proj} 或它的 data 在複製的這段時間被改名或換掉了：沒有放入，"
+                     "請和同事確認後再放一次")
+        if not put_same(ws_fd, proj, proj_fd):
+            raise moved
+        if data_fd is None:
+            data_fd = keep(put_subdir(proj_fd, "data", ids))
+        elif not put_same(proj_fd, "data", data_fd):
+            raise moved
+        man_fd = keep(put_subdir(data_fd, ".tp-manifest", ids))
+        for ext in ("sha256", "source"):
+            if not put_absent(man_fd, f"{name}.{ext}") and not stat.S_ISREG(
+                    os.stat(f"{name}.{ext}", dir_fd=man_fd, follow_symlinks=False).st_mode):
+                raise Fail(f"{u['name']} 的 /workspace/{proj}/data/.tp-manifest/{name}.{ext} 不是一般檔案："
+                           "沒有放入，請同事先移走它")
+        if not put_absent(data_fd, name):
+            raise Fail(f"{u['name']} 的 {where} 剛剛被建立了：沒有放入，請換一個名稱再放一次")
+        os.rename(name, name, src_dir_fd=inc_fd, dst_dir_fd=data_fd)
+        leftover.remove(name)
+        try:
+            for ext in ("sha256", "source"):
+                os.rename(f".{name}.{ext}", f"{name}.{ext}", src_dir_fd=inc_fd, dst_dir_fd=man_fd)
+                leftover.remove(f".{name}.{ext}")
+            os.fsync(man_fd)
+            os.fsync(data_fd)
+        except OSError as e:
+            raise Fail(f"資料已經放進 {where}（{len(sums)} 個檔案，摘要值 {digest}），但檔案清單沒有放進"
+                       f" data/.tp-manifest/（{e.strerror}）：同事核對不了，請刪掉 {where} 再放一次") from None
+    except OSError as e:
+        raise Fail(f"放入失敗，沒有放入：{e}") from None
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+        if leftover:
+            say("  清掉這次留在暫存區的：")
+        for x in leftover:
+            rm_path(f"{inc}/{x}")
+    log(f"放入資料：{src} → user{n} 的 {where}（{len(sums)} 個檔案，{total} bytes，摘要值 {digest}）")
+    return len(sums), total, digest
+
+
 def check_data_dir(x):
     """/data 的來源：/srv/tp-gpu 底下的子目錄，不能是設定包、某位同事的目錄或它們的上層。"""
     if x == "-":
         return None
     m = re.fullmatch(r"/srv/tp-gpu/([A-Za-z0-9._-]+)(/[A-Za-z0-9._-]+)*/?", x)
+    if m and m.group(1) == "export":    # 只在 GPU 角色包：指定資料夾
+        return "不能是 export：那裡是每位同事的工作資料夾（指定資料夾）"
     real = os.path.realpath(P(x))
     root = os.path.realpath(P("/srv/tp-gpu"))
     if (not m or m.group(1) in (".", "..") or re.fullmatch(r"build|user\d+|users\.json", m.group(1))
@@ -4605,6 +5329,7 @@ def remove_gpu_firewall():
 def vm_remove_all():
     begin("vm", "VM（tp-gpu-vm）：移除這台的 tp 設定", removing=True)
     items = []
+    items += export_remove_items()      # 只在 GPU 角色包：先卸載指定資料夾（還掛著就停下來，什麼都不刪）
     if any(os.path.exists(P(f"/etc/systemd/system/{u}")) for u in UNITS) or unit_wants(["tp-gpu.service",
                                                                                          "tp-gpu-firewall."]):
         items.append(("服務 tp-gpu.service、tp-gpu-firewall.timer（開機時啟動容器、定時檢查防火牆）和它們的單元檔",
@@ -4627,6 +5352,7 @@ def vm_remove_all():
         items.append(("映像：" + "、".join(imgs), rm_images, None))
     base = "/srv/tp-gpu"
     entries = sorted(os.listdir(P(base))) if os.path.isdir(P(base)) else []
+    entries = [n for n in entries if n != "export"]     # 只在 GPU 角色包：指定資料夾由第一項處理
     users = [n for n in entries if re.fullmatch(r"user\d+", n)]
     kit = {"build": "build（設定包）", "users.json": "users.json（同事名單）", "users.json.tp-new": "users.json.tp-new",
            "extra": "extra（加裝的 Python 套件）", "extra-new": "extra-new"}
