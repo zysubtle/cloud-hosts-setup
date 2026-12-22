@@ -99,8 +99,8 @@ R2.2.5 更新 GPU 角色、Claude 服务器角色和 Mac 分发工具，协议�
 在管理端使用 `shasum -a 256 distribute.py tp-gpu-kit-r2.2.5.zip`。角色包可通过 `python3 -I distribute.py --extract-only` 提取，再进入 `r2.2.5-packages` 执行 `shasum -a 256 -c SHA256SUMS`。下列摘要用于发现内容变动，来源请另行核实。
 
 ```text
-acd1e6bfa9e02069bd91b2f4cbca8795e2ffdf62054c7239d6d8c2df9f5566ba  distribute.py
-ee5ba5316825923e36d337c69546b2e8e33cd61249585c461488dc59ff7550ae  tp-gpu-kit-r2.2.5.zip
+e0a06b4afc3c76a42a2e02b3ef0bbc60f5db39a94ede6bfe1a589846dc4bbb77  distribute.py
+c59b79a1f0ca1d2e7939c6bd55057943c909e81532dda079c612bf88095466cf  tp-gpu-kit-r2.2.5.zip
 f61daaaaffe70389eed4c6dd13bc50fc13b8c1cfed8892412ee99d18649a03f1  tp-build.zip
 4f34f84f853b7154cf44e8115e6b3fbec245afee24cbfe853e4c6fbd733256fa  tp-claude.zip
 49b4fd5ea5024afef7977b57f4eecaa233058b4e8c319084c5ef1ebb7eade2f6  tp-gpu.zip
@@ -146,5 +146,5 @@ a13dd8bb43034ea6a77753cec71f0e281949ed5bd54135678f4301f38c2baddb  tp-switch.zip
 9. 在全新的 Ubuntu 22.04 或 24.04 构建机上：先用普通账号执行 `python3 -I gpu-side.py build`，应说明缺 Docker、请改用 sudo；用 sudo 执行，核对列出的项目后回答 y，应提示重新登录；重新登录后不用 sudo 执行，选 1 构建，核对镜像 SHA-256。构建机补齐 Docker 的流程只用模拟测试过，这是第一次真正执行。
 10. 换上 12-18 第三版 Claude 包后，先在 Claude 服务器装好 `python3-pip`，再用无敏感资料的测试项目照 `手冊-Claude伺服器.md`「套件環境（tp env）」验收 `tp env`（12-18 已在一个真实容器照这些步骤跑通）：`requirements.txt` 固定一个和镜像不同的 numpy 版本，`apt.txt` 写一个镜像没有的 Ubuntu 套件，`tp-env-check.sh` 断言 numpy 版本并实际用一次 GPU；`tp env --check` 只列出、不下载；`tp env` 装好后 `tp-env-check.sh` 通过，`tp run` 里 numpy 的版本正确；清单改了以后 `tp run` 停下；`tp-env-check.sh` 第一行失败时 `tp env` 没通过（结束码 1，原有环境和 `tp-env.lock` 不变），改回后直接沿用原有环境；在容器里 `find .tp/env -perm /6000` 应没有结果。gcc 的编译检查只在 `tp env` 把 gcc 装进环境时才做（`apt.txt` 列了 gcc、镜像没有），镜像已经有 gcc 时不做。用过先发那版 `tp env` 的项目，换包后要再执行一次 `tp env`。另请 Claude 在 `tp-env-check.sh` 跑到一半时停掉它的 `tp env` 后台任务：容器里的检查也停下，新环境删掉，原有的环境和 `tp-env.lock` 不变，`tp run` 照常用原有的环境；改 `requirements.txt` 后执行 `tp env --check`，前后 `~/.cache/pip` 的大小不变（第一次会下载解析用的 pip 26.2.2 到 `~/.cache/tp/env/tools`）。
 11. （R2.2.5，GPU 角色）GPU 管理员照 `手冊-GPU伺服器.md`「日常維護」的「換新版的設定包」换上新的 GPU 角色包，在 VM 选 12 套用：应列出更新了 `check-containers.py`、`tp-gpu-export.py` 和 `tp-gpu-export@.service`，接着用新的检查看一次现在的容器，应都符合规定；不重建镜像、不重启容器。核准的数据目录设在 `/srv/tp-gpu/export` 底下，或还有容器挂着那里时，会先停下、一个文件都不更新，照提示处理。要用指定文件夹时，套用后在 VM 执行 `sudo python3 -I /srv/tp-gpu/build/tp-gpu-export.py check`，最后一行应是「結論：支援。」（12-22 已在这台 VM 用复制进去的同一个文件通过一次）；只用「放入数据」不需要这项检查。
-12. （R2.2.5，交给同事用以前）用没有敏感资料的测试同事和测试项目，照 `README-IT.md`「驗收」的「指定資料夾、放入資料（VM 裡）」验收：只用「放入数据」时照那一节开头说的做（开头的设定、第 1 项里记下容器挂载和启动时间的那一行、第 6 项和第 8 项），要用指定文件夹时第 1～8 项都做。第 6 项最后要在 Claude 服务器核对：Claude 角色已经是 R2.2.5、测试同事重新执行过个人安装时，`tp data --verify <名称> <摘要值>` 应印出「相符」和「和你給的摘要值相同。」、结束码 0，改错一个字符的摘要值应印出「不符」、结束码 1。要用指定文件夹的，另确认管理员日常用的终端（提示符会不会自动执行 git）、编辑器和以 root 执行的备份、扫描工具符合「使用規則」。
+12. （R2.2.5，交给同事用以前）用没有敏感资料的测试同事和测试项目，照 `手冊-GPU伺服器.md`「交給同事以前：試用驗收」验收：每一步写了目的和应该看到什么；只用「放入数据」时做「準備」、第 1、5、7 步和「清理」，要用指定文件夹时全部做（重新开机后自动挂上，留到下次 VM 重新开机时确认）。第 5 步要在 Claude 服务器核对：Claude 角色已经是 R2.2.5、测试同事重新执行过个人安装时，`tp data --verify <名称> <摘要值>` 应印出「相符」和「和你給的摘要值相同。」、结束码 0；改错一个字符的摘要值应印出「不符」、结束码 1（这一项手册里没有，可以顺便请测试同事试）。逐项的完整做法在 `README-IT.md`「驗收」的「指定資料夾、放入資料（VM 裡）」。要用指定文件夹的，另确认管理员日常用的终端（提示符会不会自动执行 git）、编辑器和以 root 执行的备份、扫描工具符合「使用規則」。
 13. （R2.2.5，Claude 角色）换上新的 Claude 包、选 2 更新，测试同事重新执行个人安装后，`~/.claude/CLAUDE.md` 里应有「放入資料」和「指定資料夾」的规则；对已经在用的 `/data` 数据集执行 `tp data --verify <名称> <摘要值>`，结果应和换包前相同。
