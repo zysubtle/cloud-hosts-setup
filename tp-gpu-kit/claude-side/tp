@@ -219,11 +219,13 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
   tp up                   建立連線，或確認連線還能用（沒有回應就重新連線）；連不上時逐站檢查。
                           之後的 tp 指令共用這條連線，8 小時沒用會自動關閉
   tp info                 列出會同步哪個資料夾、多少檔案、多大、最大的檔案和像是機密的檔案（不傳檔案）
+  tp data                 列出 GPU 管理員用「放入資料」放進本專案 data/ 的資料（容器裡唯讀的放入記錄）
   tp data <資料集名稱>    查詢容器 /data 和本專案 data 下的同名項目：檔案數、大小，有沒有匯入或放入時的
                           檔案清單（很快，首次同步前也能查）
   tp data --verify <資料集名稱> [<摘要值>]
                           逐一計算 /data/<名稱>（沒有時是本專案的 data/<名稱>）每個檔案的 SHA-256，和匯入或放入時的
-                          檔案清單比對（資料多時要一段時間）。加上管理員回覆的摘要值時一併比對。結束碼 0 才是相符
+                          檔案清單比對（資料多時要一段時間）。加上管理員回覆的摘要值時一併比對；有放入記錄的
+                          （GPU 角色 R2.2.6 起放入的）和記錄比對，不用摘要值。結束碼 0 才是相符
   tp sync [--moved]       只同步，不執行。新的專案要先 tp sync 一次，其他指令才能用
   tp sync --check         只比對這次要傳多少（會向容器送檔案清單），不上傳內容
   tp run  <指令>          同步後執行，等它跑完（確定 1 分鐘內結束的指令）。在這裡停掉 tp run
@@ -252,8 +254,8 @@ tp：在 GPU 容器執行指令（會先把目前的專案同步過去）
 注意：
 - 資料集放在 GPU 端（容器的 /data，或用 tp push 傳到專案的 data/），結果按需用 tp pull 拉回。
   容器裡有同版資料就直接用。企業資料優先核對 GPU 端備份，公開資料優先請 GPU 端下載後匯入。
-  /data 的資料集和 GPU 管理員放進專案 data/ 的資料（VM 選單「放入資料」），第一次使用前用 tp data --verify 核對；
-  之後每次使用前用 tp data 比對檔案數和大小。
+  /data 的資料集和 GPU 管理員放進專案 data/ 的資料（「放入資料」），第一次使用前用 tp data --verify 核對；
+  之後每次使用前用 tp data <名稱> 比對檔案數和大小。
 - 上傳沒有大小上限。傳很久的上傳中斷了就再執行一次：傳完的檔案不會重傳，沒傳完的那個檔案從頭再傳。
 - 指令整段交給遠端 bash 解讀（和 ssh 一樣）。有引號、&&、管線時請整段加引號，
   例如：tp run "python train.py --epochs 1 && python eval.py"
@@ -476,18 +478,23 @@ cmd_info() {
   fi
 }
 
-# 不必建立專案或先同步。只查指定名稱，不列舉其他資料集。
+# 不必建立專案或先同步。只查指定名稱，不列舉其他資料集（不加名稱時只列本專案的放入記錄）。
 # /data 的資料集匯入時會產生檔案清單 /data/.tp-manifest/<名稱>.sha256（每個檔案的 SHA-256，
-# 和手冊裡算摘要值的指令輸出相同），摘要值就是這份清單的 SHA-256。GPU 管理員用 VM 選單「放入資料」
+# 和手冊裡算摘要值的指令輸出相同），摘要值就是這份清單的 SHA-256。GPU 管理員用「放入資料」
 # 放進專案 data/<名稱> 的，清單是同一種，放在專案的 data/.tp-manifest/<名稱>.sha256。
-# 兩種查詢都經 run_remote 執行：這裡的 tp 停掉時（中斷、程序被結束），容器裡的 find、sha256sum 也會停掉。
+# GPU 角色 R2.2.6 起，放入時 VM 也把清單和來源記錄另外寫一份到 $PUT_RECORDS/<專案>/（放入記錄）：
+# 那裡是唯讀掛載（和登入容器的公鑰同一個資料夾），容器裡的程式改不了，tp data --verify 就用它核對，不用摘要值。
+# 專案 data/ 裡的那一份，容器裡的程式改得了，只在沒有放入記錄時（R2.2.6 以前放入的）用，而且要加上摘要值。
+# 查詢都經 run_remote 執行：這裡的 tp 停掉時（中斷、程序被結束），容器裡的 find、sha256sum 也會停掉。
+PUT_RECORDS=/etc/tp-gpu/keys/put
 cmd_data() {
   verify=
   if [ "${1:-}" = --verify ]; then verify=1; shift; fi
   if [ -n "$verify" ]; then
     [ $# -eq 1 ] || [ $# -eq 2 ] || die "用法：tp data --verify <資料集名稱> [<摘要值>]（例如 tp data --verify ecg-v2）"
   else
-    [ $# -eq 1 ] || die "用法：tp data [--verify] <資料集名稱>（例如 tp data ecg-v2）"
+    [ $# -le 1 ] || die "用法：tp data [[--verify] <資料集名稱>]（例如 tp data ecg-v2；不加名稱時列出 GPU 管理員放進本專案的資料）"
+    if [ $# -eq 0 ]; then data_list; return; fi
   fi
   case $1 in ''|.|..|*/*) die "請只填資料集名稱，不要加路徑。" ;; esac
   plain "$1" || die "資料集名稱含空白或特殊字元。"
@@ -507,7 +514,8 @@ cmd_data() {
       resolve
       state=$(origin_state) || exit $?
       if [ "$state" = same ]; then
-        verify_data "$RDIR/data/$name" "$RDIR/data/.tp-manifest/$name.sha256" "$RDIR/data/.tp-manifest/$name.source" 放入
+        verify_data "$RDIR/data/$name" "$RDIR/data/.tp-manifest/$name.sha256" "$RDIR/data/.tp-manifest/$name.source" 放入 \
+          "$PUT_RECORDS/$NAME/$name.sha256" "$PUT_RECORDS/$NAME/$name.source"
       fi
     fi
     die "容器裡沒有可讀的 $shared，本專案的 data/ 也沒有 $name（名稱要和管理員回覆的相同，可以用 tp data $name 查詢）。"
@@ -518,20 +526,23 @@ cmd_data() {
   case $state in same) own=yes ;; new|other:*) own=no ;; *) die "無法確認專案狀態，請先核對。" ;; esac
   personal=$RDIR/data/$name
   plist=$RDIR/data/.tp-manifest/$name.sha256
-  # 只數一般檔案（和檔案清單的範圍相同），不讀內容。印出「位置 檔案數 bytes 清單的行數（沒有清單是 -）」。
+  prec=$PUT_RECORDS/$NAME/$name.sha256
+  # 只數一般檔案（和檔案清單的範圍相同），不讀內容。印出「位置 檔案數 bytes 清單的行數（沒有清單是 -）
+  # 清單是哪一份（rec：放入記錄，list：資料旁邊的清單）」。
   script=$(cat <<'EOF'
-s=$1 p=$2 own=$3 m=$4
+s=$1 p=$2 own=$3 m=$4 by=list
 if [ -r "$s" ]; then d=$s w=shared
 elif [ "$own" = yes ] && [ -r "$p" ]; then d=$p w=project m=$5
+  if [ -f "$6" ] && [ -r "$6" ]; then m=$6 by=rec; fi
 else echo missing; exit 0; fi
 c=$(find -H "$d" -type f -printf '%s\n' 2>/dev/null | awk '{ n++; s += $1 } END { printf "%d %.0f", n, s }')
 l=-
 if [ -f "$m" ] && [ -r "$m" ]; then l=$(wc -l < "$m"); fi
-echo "$w $c $l"
+echo "$w $c $l $by"
 EOF
 )
-  out=$(run_remote / "bash -c $(q "$script") tp $(q "$shared") $(q "$personal") $own $(q "$list") $(q "$plist")" </dev/null) || data_failed $?
-  read -r found n bytes lines <<EOF
+  out=$(run_remote / "bash -c $(q "$script") tp $(q "$shared") $(q "$personal") $own $(q "$list") $(q "$plist") $(q "$prec")" </dev/null) || data_failed $?
+  read -r found n bytes lines by <<EOF
 $out
 EOF
   case $found:$n:$bytes in
@@ -543,10 +554,20 @@ EOF
     *) die "無法確認容器資料狀態，請先核對。" ;;
   esac
   size="$n 個檔案，共 $(human "$bytes")（$bytes bytes）"
+  if [ "$found" = project ] && [ "$by" = rec ]; then
+    case $lines in
+      "$n") echo "已找到 $personal：$size，和 GPU 管理員放入時的記錄（$prec，唯讀）的檔案數相同。"
+            echo "第一次使用前用 tp data --verify $name 逐一核對（和這份記錄比對，不用摘要值）；核對過的，看這裡的檔案數、大小和專案 CLAUDE.md「資料」記下的是否相同，相同就直接使用，不要重傳。" ;;
+      *[!0-9]*|'') die "無法確認容器資料狀態，請先核對。" ;;
+      *) echo "已找到 $personal：$size，但 GPU 管理員放入時的記錄（$prec）有 $lines 個檔案。不要使用：告訴使用者，請確認放入以後有沒有被改過（tp data --verify $name 會列出不同的檔案）。"
+         exit 1 ;;
+    esac
+    exit 0
+  fi
   if [ "$found" = project ]; then
     case $lines in
       -) echo "已找到 $personal：$size。這是本專案的資料，沒有檔案清單（GPU 管理員用「放入資料」放進來的才有）：先核對版本與完整性（例如和專案 CLAUDE.md「資料」的記錄比對），相符就直接使用，不要重傳。" ;;
-      "$n") echo "已找到 $personal：$size，和 GPU 管理員放入時的檔案清單（$plist）的檔案數相同。"
+      "$n") echo "已找到 $personal：$size，和 GPU 管理員放入時的檔案清單（$plist）的檔案數相同。沒有放入記錄（GPU 角色 R2.2.6 以前放入的）。"
             echo "第一次使用前用 tp data --verify $name <管理員回覆的摘要值> 逐一核對；核對過的，看這裡的檔案數、大小和專案 CLAUDE.md「資料」記下的是否相同，相同就直接使用，不要重傳。" ;;
       *[!0-9]*|'') die "無法確認容器資料狀態，請先核對。" ;;
       *) echo "已找到 $personal：$size，但 GPU 管理員放入時的檔案清單有 $lines 個檔案。不要使用：告訴使用者，請確認放入以後有沒有被改過（tp data --verify $name 會列出不同的檔案）。"
@@ -564,6 +585,55 @@ EOF
   esac
 }
 
+# tp data（不加名稱）：列出本專案的放入記錄（$PUT_RECORDS/<專案>/），和 data/ 裡還有沒有那個資料夾。
+# 記錄是 VM 寫的（名稱由 VM 檢查過），這裡印以前仍只接受格式固定的名稱、數字和時間。
+data_list() {
+  resolve
+  need_origin check
+  script=$(cat <<'EOF'
+r=$1 d=$2
+[ -d "$r" ] || exit 0
+for f in "$r"/*.sha256; do
+  [ -f "$f" ] && [ -r "$f" ] || continue
+  n=${f##*/}; n=${n%.sha256}
+  c=$(wc -l < "$f") || continue
+  b= t=
+  if [ -f "$r/$n.source" ]; then
+    b=$(LC_ALL=C sed -n 's/^檔案數：[0-9]*，共 \([0-9][0-9]*\) bytes$/\1/p' "$r/$n.source" | head -n 1)
+    t=$(LC_ALL=C sed -n 's/^放入時間：\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\) \([0-9][0-9]:[0-9][0-9]\) UTC（.*$/\1_\2/p' "$r/$n.source" | head -n 1)
+  fi
+  h=gone; [ -d "$d/$n" ] && h=here
+  printf 'rec %s %s %s %s %s\n' "$n" "$c" "${b:--}" "${t:--}" "$h"
+done
+EOF
+)
+  out=$(run_remote / "bash -c $(q "$script") tp $(q "$PUT_RECORDS/$NAME") $(q "$RDIR/data")" </dev/null) || data_failed $?
+  found=
+  while read -r tag n c b t h; do
+    [ "$tag" = rec ] || continue
+    case $n in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*) continue ;; esac
+    case $c in ''|*[!0-9]*) continue ;; esac
+    case $b in ''|*[!0-9-]*) b=- ;; esac
+    case $t in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]:[0-9][0-9]) t="${t%_*} ${t#*_} UTC" ;; *) t= ;; esac
+    if [ -z "$found" ]; then
+      echo "GPU 管理員放進本專案的資料（放入記錄在容器裡唯讀的 $PUT_RECORDS/$NAME/，容器裡的程式改不了）："
+      found=1
+    fi
+    line="  $n：$c 個檔案"
+    [ "$b" = - ] || line="$line，共 $(human "$b")（$b bytes）"
+    [ -z "$t" ] || line="$line，放入時間 $t"
+    [ "$h" = here ] || line="$line（data/ 裡已經沒有這個資料夾）"
+    echo "$line"
+  done <<EOF
+$out
+EOF
+  if [ -z "$found" ]; then
+    echo "本專案沒有 GPU 管理員的放入記錄（GPU 角色 R2.2.6 起放入的才有）。R2.2.6 以前放入的資料，用 tp data --verify <名稱> <管理員回覆的摘要值> 核對；/data 的資料集用 tp data <名稱> 查詢。"
+    return 0
+  fi
+  echo "第一次使用前用 tp data --verify <名稱> 逐一核對（和放入記錄比對，不用摘要值）；核對過的，之後每次使用前用 tp data <名稱> 比對檔案數和大小。"
+}
+
 # run_remote 沒有完成：連不上（255）照原樣結束，其他的都不能當作核對過
 data_failed() {
   [ "$1" -ne 255 ] || exit 255
@@ -574,12 +644,18 @@ data_failed() {
 # 遠端印出「ok 檔案數 摘要值 bytes」和記錄的前幾行，或「bad 內容不同 少了 多出來」和各最多 10 個檔名（C/M/E 開頭）。
 # 放入的資料在專案的 data/ 裡，容器裡的程式改得了，所以多看一項：裡面不能有一般檔案和資料夾以外的東西
 # （符號連結、FIFO 等；「放入資料」不會放進這些），有就算不符，名稱列在 S 開頭的行。
-# verify_data <資料夾> <檔案清單> <記錄> <匯入|放入>：核對完就結束 tp；沒有這個資料夾時回傳 3。
+# 放入的資料有放入記錄（$5、$6：唯讀的清單和來源記錄）時，和記錄比對；遠端的結果最後多一項 rec（記錄）或 list（清單）。
+# verify_data <資料夾> <檔案清單> <記錄> <匯入|放入> [<放入記錄的清單> <放入記錄的來源>]：核對完就結束 tp；
+# 沒有這個資料夾時回傳 3（有放入記錄卻沒有資料夾時直接結束）。
 verify_data() {
-  vd=$1 vlist=$2 vsrc=$3 how=$4
+  vd=$1 vlist=$2 vsrc=$3 how=$4 vrec=${5:-} vrsrc=${6:-}
   script=$(cat <<'EOF'
-d=$1 m=$2 src=$3 kind=$4
-if [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then echo missing; exit 0; fi
+d=$1 m=$2 src=$3 kind=$4 rm=${5:-} rs=${6:-} by=list
+if [ -n "$rm" ] && [ -f "$rm" ] && [ -r "$rm" ]; then m=$rm src=$rs by=rec; fi
+if [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
+  if [ "$by" = rec ]; then echo gone; else echo missing; fi
+  exit 0
+fi
 if [ ! -f "$m" ] || [ ! -r "$m" ]; then echo nolist; exit 0; fi
 t=$(mktemp) || exit 1
 trap 'rm -f "$t"' EXIT
@@ -594,7 +670,7 @@ if [ "$kind" = put ]; then
 fi
 if [ "$want" = "$got" ] && [ -z "$odd" ]; then
   bytes=$(find -H "$d" -type f -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { printf "%.0f", s }')
-  echo "ok $(wc -l < "$m") ${want%% *} $bytes"
+  echo "ok $(wc -l < "$m") ${want%% *} $bytes $by"
   if [ -f "$src" ] && [ -r "$src" ]; then
     if [ "$kind" = put ]; then head -n 8 "$src" | head -c 2048; else head -n 20 "$src"; fi
   fi
@@ -612,54 +688,64 @@ END {
     else if (got[n] != want[n]) { chg++; if (chg <= max) out = out "C " n "\n" }
   }
   for (n in got) if (!(n in want)) { extra++; if (extra <= max) out = out "E " n "\n" }
-  printf "%d %d %d\n%s", chg, miss, extra, out
-}' w=1 "$m" w=2 "$t"
+  printf "%d %d %d %s\n%s", chg, miss, extra, by, out
+}' by="$by" w=1 "$m" w=2 "$t"
 if [ -n "$odd" ]; then printf '%s\n' "$odd" | sed 's/^/S /'; fi
 EOF
 )
   echo "tp: 逐一核對 $vd 每個檔案的 SHA-256（資料多時要一段時間；在這裡停止等待時，容器裡的核對也會停止）…" >&2
   kind=import
   [ "$how" != 放入 ] || kind=put
-  out=$(run_remote / "bash -c $(q "$script") tp $(q "$vd") $(q "$vlist") $(q "$vsrc") $kind" </dev/null) ||
+  out=$(run_remote / "bash -c $(q "$script") tp $(q "$vd") $(q "$vlist") $(q "$vsrc") $kind $(q "$vrec") $(q "$vrsrc")" </dev/null) ||
     data_failed $?
   detail=
   case $out in *"$NL"*) detail=${out#*"$NL"} ;; esac
-  read -r st a b c <<EOF
+  read -r st a b c by <<EOF
 $out
 EOF
   case $st:$how in
     missing:*) return 3 ;;
+    gone:*) die "本專案的 data/$name 已經不在了（GPU 管理員放入過，放入記錄在 $vrec）：不要自己補上，告訴使用者，請 GPU 管理員再放一次。" ;;
     nolist:匯入) die "$vd 沒有匯入時的檔案清單（$vlist），無法逐一核對：告訴使用者，請 GPU 管理員照 GPU 伺服器手冊「匯入共用資料」第 4 步補上。" ;;
     nolist:*) die "$vd 沒有放入時的檔案清單（$vlist），無法逐一核對：這份不是 GPU 管理員用「放入資料」放進來的（或清單被刪了）。不能當作核對過：先核對版本與完整性（例如和專案 CLAUDE.md「資料」的記錄比對），不確定就告訴使用者。" ;;
     ok:*|bad:*) ;;
     *) die "無法確認容器資料狀態，請先核對。" ;;
   esac
   case $a:$b:$c in *[!0-9a-f:]*|:*|*::*|*:) die "無法確認容器資料狀態，請先核對。" ;; esac
+  case $by:$how in rec:放入|list:*) ;; *) die "無法確認容器資料狀態，請先核對。" ;; esac
   [ "$st" = bad ] || [ ${#b} -eq 64 ] || die "無法確認容器資料狀態，請先核對。"
+  against="${how}時的檔案清單"
+  [ "$by" != rec ] || against=" GPU 管理員放入時的記錄（$vrec，唯讀）"     # 前面是「和」：中英文之間空一格
   if [ "$st" = bad ]; then
     odd=
     case "$NL$detail" in *"${NL}S "*) odd="另有放入時沒有的符號連結或特殊檔案；" ;; esac
-    echo "不符：$vd 和${how}時的檔案清單不一致（內容不同 $a 個，少了或讀不到 $b 個，多出來的 $c 個；${odd}以下各列最多 10 個）。不要使用：告訴使用者，請 GPU 管理員核對。"
+    echo "不符：$vd 和${against}不一致（內容不同 $a 個，少了或讀不到 $b 個，多出來的 $c 個；${odd}以下各列最多 10 個）。不要使用：告訴使用者，請 GPU 管理員核對。"
     # 檔名是容器裡的：先去掉控制字元（例如會改寫終端機畫面的跳脫序列）再印。
     printf '%s\n' "$detail" | LC_ALL=C tr -d '\001-\011\013-\037\177' |
       sed -n 's/^C /  內容不同：/p; s/^M /  少了或讀不到：/p; s/^E /  多出來的：/p; s/^S /  符號連結或特殊檔案：/p'
     exit 1
   fi
   if [ -n "$expect" ] && [ "$expect" != "$b" ]; then
-    echo "不符：$vd 的 $a 個檔案和${how}時的檔案清單一致，但清單的摘要值是 $b，和你給的 $expect 不同：可能不是管理員說的那一份或那個版本。不要使用：告訴使用者，請 GPU 管理員核對。"
+    echo "不符：$vd 的 $a 個檔案和${against}一致，但清單的摘要值是 $b，和你給的 $expect 不同：可能不是管理員說的那一份或那個版本。不要使用：告訴使用者，請 GPU 管理員核對。"
     exit 1
   fi
-  echo "相符：$vd 的 $a 個檔案和${how}時的檔案清單一致，共 $(human "$c")（$c bytes）。"
+  echo "相符：$vd 的 $a 個檔案和${against}一致，共 $(human "$c")（$c bytes）。"
   echo "摘要值：$b"
   if [ -n "$expect" ]; then
     echo "和你給的摘要值相同。"
+  elif [ "$by" = rec ]; then
+    echo "放入記錄是 GPU 管理員放入時由 VM 寫下的，容器裡的程式改不了：不用再向管理員要摘要值。"
   else
     echo "還要和 GPU 管理員回覆的摘要值比對：加在指令後面由 tp 比對（tp data --verify $name <摘要值>），管理員沒有給就告訴使用者。"
   fi
   echo "核對無誤後，把名稱、版本、檔案數、大小和摘要值記到專案 CLAUDE.md 的「資料」；之後每次使用前用 tp data $name 比對檔案數和大小。"
   if [ -n "$detail" ]; then
-    case $how in
-      放入)
+    case $by:$how in
+      rec:*)
+        # 放入記錄在唯讀的位置（VM 寫的）：照印，只去掉控制字元。
+        echo "放入記錄（$vrsrc）："
+        printf '%s\n' "$detail" | LC_ALL=C tr -d '\001-\011\013-\037\177' | sed 's/^/  /' ;;
+      *:放入)
         # 專案 data/ 裡的記錄，容器裡的程式改得了（/data 是唯讀掛載，改不了）；摘要值只涵蓋檔案清單，不含這份記錄。
         # 所以不照印：只取格式固定的兩項（放入時間、來源資料夾的名稱），格式不對的不顯示。
         when=$(printf '%s\n' "$detail" | LC_ALL=C sed -n 's/^放入時間：\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9] UTC\)（.*$/\1/p' | head -n 1)

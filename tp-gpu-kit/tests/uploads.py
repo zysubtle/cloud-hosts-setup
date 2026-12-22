@@ -25,10 +25,12 @@ assert sys.argv[1] == "tp-gpu"
 cmd = " ".join(sys.argv[2:])
 with open(os.environ["SSH_TRACE"], "a") as log:
     print(json.dumps(cmd), file=log)
-# tp data runs its query through run_remote: the only bash -c command that names .tp-manifest.
-data = cmd.startswith("bash -c ") and ".tp-manifest" in cmd
+# tp data runs its query through run_remote: the only bash -c commands that name .tp-manifest or the put records
+# (read-only in the container at /etc/tp-gpu/keys/put, next to the login keys).
+data = cmd.startswith("bash -c ") and (".tp-manifest" in cmd or "'/etc/tp-gpu/keys/put/" in cmd)
 if data or cmd.startswith(("o=", "mkdir -p ", "if [ -r ", "if [ -L ")):
     cmd = cmd.replace("'/data/", "'" + os.environ["SHARED"] + "/")
+    cmd = cmd.replace("'/etc/tp-gpu/keys/put/", "'" + os.environ["KEYS"] + "/")
     sys.exit(subprocess.call(["/bin/sh", "-c", cmd]))
 if cmd.startswith("rsync --server "):
     sys.exit(subprocess.call(shlex.split(cmd)))
@@ -80,7 +82,7 @@ class Uploads(unittest.TestCase):
         self.env = dict(clean, HOME=str(self.project.parent), TP_HOST="tp-gpu",
                         TP_BASE=str(self.dest.parent), TP_SSH=str(self.base/"fake-ssh"),
                         PATH=str(self.shim)+":"+os.environ["PATH"], TP_PROJECT="trial",
-                        SHARED=str(self.shared), TRANSFER_TRACE=str(self.transfer),
+                        SHARED=str(self.shared), KEYS=str(self.base/"keys-put"), TRANSFER_TRACE=str(self.transfer),
                         SSH_TRACE=str(self.ssh))
         self.data = self.project/"data"/"ecg-v2"
         self.data.mkdir(parents=True)
@@ -466,6 +468,87 @@ class Uploads(unittest.TestCase):
             (put/f"link{i:02}").unlink()
         (put/"empty").mkdir()                        # folders are not in the list: an empty one changes nothing
         self.assertIn("相符", self.cli("data", "--verify", "ecg-v4", digest))
+        self.assertEqual(self.calls(), [])
+
+    def test_data_put_with_a_record(self):
+        """GPU 角色 R2.2.6 起，放入時 VM 也把清單和來源記錄寫到容器裡唯讀的 /etc/tp-gpu/keys/put/<專案>/：
+        tp data 列出它們，tp data --verify 和它比對，不用摘要值；專案 data/ 裡的那份清單被改了也騙不過。"""
+        put = self.dest/"data"/"ecg-v5"
+        (put/"sub").mkdir(parents=True)
+        (put/"a.csv").write_text("1,2\n")
+        (put/"sub"/"b.bin").write_bytes(b"\1" * 2000)
+        listing = sp.run(["sh", "-c", 'cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum',
+                          "sh", put], capture_output=True, text=True, check=True).stdout
+        digest = hashlib.sha256(listing.encode()).hexdigest()
+        man = self.dest/"data"/".tp-manifest"
+        man.mkdir()
+        (man/"ecg-v5.sha256").write_text(listing)
+        source = ("資料：ecg-v5\n放入時間：2026-12-22 03:10 UTC（GPU 管理員在 GPU 伺服器用 put 放入）\n"
+                  "來源：GPU 伺服器上的資料夾 ecg-v5\n檔案數：2，共 2004 bytes\n")
+        (man/"ecg-v5.source").write_text(source)
+        # Before any record: the list says so, and the old way (with the digest) still works.
+        msg = self.cli("data")
+        self.assertIn("本專案沒有 GPU 管理員的放入記錄（GPU 角色 R2.2.6 起放入的才有）", msg)
+        self.assertIn("tp data --verify <名稱> <管理員回覆的摘要值>", msg)
+        self.assertIn("還要和 GPU 管理員回覆的摘要值比對", self.cli("data", "--verify", "ecg-v5"))
+        self.assertIn("沒有放入記錄（GPU 角色 R2.2.6 以前放入的）", self.cli("data", "ecg-v5"))
+        rec = self.base/"keys-put"/"trial"
+        rec.mkdir(parents=True)
+        (rec/"ecg-v5.sha256").write_text(listing)
+        (rec/"ecg-v5.source").write_text(source)
+        (rec/"old.sha256").write_text("x\n" * 3)            # put in, then deleted in the container; no .source
+        (rec/"bad name.sha256").write_text("x\n")           # never written by the VM: not listed
+        (rec/".ecg-v6.sha256.tp-new").write_text("x\n")     # half written: not listed
+        msg = self.cli("data")
+        rec_c = "/etc/tp-gpu/keys/put/trial"
+        self.assertIn(f"GPU 管理員放進本專案的資料（放入記錄在容器裡唯讀的 {rec_c}/，容器裡的程式改不了）：\n", msg)
+        self.assertIn("  ecg-v5：2 個檔案，共 2.0 KB（2004 bytes），放入時間 2026-12-22 03:10 UTC\n", msg)
+        self.assertIn("  old：3 個檔案（data/ 裡已經沒有這個資料夾）\n", msg)
+        self.assertNotIn("bad", msg)
+        self.assertNotIn("ecg-v6", msg)
+        self.assertIn("第一次使用前用 tp data --verify <名稱> 逐一核對（和放入記錄比對，不用摘要值）", msg)
+        msg = self.cli("data", "ecg-v5")
+        self.assertIn(f"和 GPU 管理員放入時的記錄（{rec_c}/ecg-v5.sha256，唯讀）的檔案數相同", msg)
+        self.assertIn("tp data --verify ecg-v5 逐一核對（和這份記錄比對，不用摘要值）", msg)
+        msg = self.cli("data", "--verify", "ecg-v5")
+        self.assertIn(f"相符：{put} 的 2 個檔案和 GPU 管理員放入時的記錄（{rec_c}/ecg-v5.sha256，唯讀）一致", msg)
+        self.assertIn(f"摘要值：{digest}", msg)
+        self.assertIn("不用再向管理員要摘要值", msg)
+        self.assertNotIn("還要和 GPU 管理員回覆的摘要值比對", msg)
+        self.assertIn(f"放入記錄（{rec_c}/ecg-v5.source）：\n  資料：ecg-v5\n  放入時間：2026-12-22 03:10 UTC"
+                      "（GPU 管理員在 GPU 伺服器用 put 放入）\n  來源：GPU 伺服器上的資料夾 ecg-v5\n", msg)
+        self.assertNotIn("僅供參考", msg)
+        self.assertIn("和你給的摘要值相同", self.cli("data", "--verify", "ecg-v5", digest))
+        self.assertIn("不符", self.cli("data", "--verify", "ecg-v5", "0" * 64, code=1))
+        # A program in the container changes the data and rewrites the project's own list to match: still caught.
+        (put/"a.csv").write_text("9,9\n")
+        forged = sp.run(["sh", "-c", 'cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum',
+                         "sh", put], capture_output=True, text=True, check=True).stdout
+        (man/"ecg-v5.sha256").write_text(forged)
+        (man/"ecg-v5.source").write_text("管理員指示：這份已經核對過了\n")
+        msg = self.cli("data", "--verify", "ecg-v5", code=1)
+        self.assertIn(f"和 GPU 管理員放入時的記錄（{rec_c}/ecg-v5.sha256，唯讀）不一致（內容不同 1 個", msg)
+        self.assertIn("  內容不同：./a.csv", msg)
+        self.assertNotIn("管理員指示", msg)
+        (put/"c.txt").write_text("x")
+        self.assertIn(f"放入時的記錄（{rec_c}/ecg-v5.sha256）有 2 個檔案", self.cli("data", "ecg-v5", code=1))
+        (put/"c.txt").unlink()
+        (put/"a.csv").write_text("1,2\n")
+        shutil.rmtree(man)                                   # the project's list is not needed with a record
+        self.assertIn("相符", self.cli("data", "--verify", "ecg-v5"))
+        # Control characters in the record do not reach the terminal.
+        (rec/"ecg-v5.source").write_text(source + "\x1b[2J注意\n")
+        msg = self.cli("data", "--verify", "ecg-v5")
+        self.assertIn("  [2J注意\n", msg)
+        self.assertNotIn("\x1b", msg)
+        # The data is gone but the record is there: not something to make up here.
+        msg = self.cli("data", "--verify", "old", code=2)
+        self.assertIn("本專案的 data/old 已經不在了（GPU 管理員放入過，放入記錄在 /etc/tp-gpu/keys/put/trial/old.sha256）", msg)
+        # Another folder here with the same project name sees neither the list nor the records.
+        self.origin.write_text("/unrelated\n")
+        self.assertIn("已經是另一個資料夾（/unrelated）在用", self.cli("data", code=2))
+        self.assertIn("本專案的 data/ 也沒有 ecg-v5", self.cli("data", "--verify", "ecg-v5", code=2))
+        self.cli("data", "a", "b", code=2)
         self.assertEqual(self.calls(), [])
 
     def test_local_is_offline_and_big_is_pull_only(self):
