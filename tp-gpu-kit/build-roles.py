@@ -29,8 +29,9 @@ ROLES = {
     "build": ["gpu-side.py"] + BASE,
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
-# GPU and Claude roles. The Switch archive stays byte-for-byte identical to R2.2.2, the jump and build archives to R2.2.4.
-RELEASE = {role: {"gpu": "R2.2.6", "claude": "R2.2.6", "jump": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
+# GPU and Claude roles; R2.2.7 changes only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2,
+# the jump and build archives to R2.2.4, the Claude archive to R2.2.6.
+RELEASE = {role: {"gpu": "R2.2.7", "claude": "R2.2.6", "jump": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -51,8 +52,8 @@ EXPORT_ONLY_LINES = (
     "    export_data_reset(reg)              # 只在 GPU 角色包：/data 登記在指定資料夾的位置時先改成不掛\n",
     '    entries = [n for n in entries if n != "export"]     # 只在 GPU 角色包：指定資料夾由第一項處理\n',
     # R2.2.6：GPU 伺服器上一步放入資料（put）和它在 VM 上呼叫的部分（put-vm）
-    '  python3 -I gpu-side.py put <資料夾>        GPU 伺服器：把這台的資料夾放進某位同事專案的 data/（用你自己的帳號，\n'
-    '                                              不要加 sudo；見「手冊-GPU伺服器.md」的「放入資料」）\n',
+    '  python3 -I gpu-side.py put [資料夾]        GPU 伺服器：把這台的資料夾放進某位同事專案的 data/（用你自己的帳號，\n'
+    '                                              不要加 sudo；不寫資料夾時用選單選。見「手冊-GPU伺服器.md」的「放入資料」）\n',
     '    if args[:1] in (["put"], ["put-vm"]):     # 只在 GPU 角色包：放入資料（GPU 伺服器上的一步指令、它在 VM 上呼叫的部分）\n'
     '        return put_main(args)\n')
 COMMANDS = {
@@ -105,6 +106,12 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
 5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+
+## R2.2.7 的變動
+
+放入資料改用選單選，不用打字：在這個包的 `tp-gpu-kit` 目錄執行 `python3 -I gpu-side.py put`（不寫資料夾），從自己的家目錄開始用 ↑↓ 移動、→ 進入、← 回上一層、Enter 選定要放入的資料夾（只列資料夾，不列檔案、名稱以 . 開頭的和符號連結）；接著同樣用 ↑↓ 和 Enter 選同事、選專案（只有一個時直接用，也可以按編號），在選單按 ← 回上一步、q 取消。放進 `data/` 的名稱就用資料夾的名稱，不再問；名稱不能用、已經有了或和 /data 裡的同名時才問。最後列出資料夾、同事、專案和放進的位置，問「確認放進 <同事> 的專案 <專案>？」，要輸入 y 才放入（預設不放）。`put <資料夾>` 照舊可以用，跳過選資料夾。VM 選單 13 的「放入資料」也是同樣的選單（從 tpadmin 的家目錄開始）。沒有終端機時（例如管線）改成輸入編號或名稱，`put` 這時要寫資料夾。放入的方式和檢查都和 R2.2.6 相同。
+
+已部署的：GPU 宿主機和 VM 都換上這個包（做法和 R2.2.6 的相同，兩邊要同一版）。宿主機選 6、VM 選 12 都會說不用做什麼：不用重建映像、不用重新啟動容器，同事不用重新開通，Claude 伺服器也不用更新。換好後照 `手冊-GPU伺服器.md`「交給同事以前：試用驗收」的第 1、5、7 步和清理，用測試同事試一次（第 5 步在宿主機的終端機裡實際用一次選單）。Switch、構建機和跳板不用更新。
 
 ## R2.2.6 的變動
 
@@ -314,6 +321,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.6 distribution: GPU and Claude R2.2.6, jump and build R2.2.4,"
-          " Switch R2.2.2)."
+    print(f"Created {len(ROLES)} independent archives (R2.2.7 distribution: GPU R2.2.7, Claude R2.2.6, jump and build"
+          " R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

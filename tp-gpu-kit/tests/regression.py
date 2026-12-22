@@ -101,7 +101,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"gpu": "R2.2.6", "claude": "R2.2.6", "jump": "R2.2.4",
+            self.assertEqual(meta["release"], {"gpu": "R2.2.7", "claude": "R2.2.6", "jump": "R2.2.4",
                                                "build": "R2.2.4"}.get(role, "R2.2.2"))
             if role in ("switch", "gpu", "build"):
                 # 補齊 Docker、建置前檢查只放進 build 包；Switch 包和 R2.2.2 相同
@@ -109,12 +109,14 @@ class Audit(unittest.TestCase):
                     self.assertEqual(hasattr(mod, name), role == "build", (role, name))
                 # 指定資料夾、放入資料只放進 GPU 包（Switch、build 包和 R2.2.4 相同）
                 # R2.2.6：GPU 伺服器上一步放入（put、put-vm）和放入記錄也只在 GPU 包
+                # R2.2.7：放入資料的選單（資料夾、同事、專案）也只在 GPU 包
                 for name in ("vm_export", "export_open", "export_remove_items", "put_data", "put_run", "EXPORT",
-                             "put_main", "put_host", "put_vm", "put_record", "PUT_RECORDS"):
+                             "put_main", "put_host", "put_vm", "put_record", "PUT_RECORDS",
+                             "put_targets", "put_menu", "put_browse", "PutKeys", "select"):
                     self.assertEqual(hasattr(mod, name), role == "gpu", (role, name))
                 text = (kit/"gpu-side.py").read_text(encoding="utf-8")
                 for word in ("/srv/tp-gpu/export", "tp-gpu-export", "incoming", "放入資料", "指定資料夾",
-                             "gpu-side.py put <資料夾>", "put_main(args)", "put-vm"):
+                             "gpu-side.py put [資料夾]", "put_main(args)", "put-vm", "\\x1b[?25l"):
                     self.assertEqual(word in text, role == "gpu", (role, word))
                 self.assertEqual((kit/"container/tp-gpu-export.py").is_file(), role == "gpu", role)
             if role == "claude":

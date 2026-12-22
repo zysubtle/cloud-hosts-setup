@@ -1224,7 +1224,9 @@ class Put(PutBase):
         self.yes.reset_mock()
         self.yes.return_value = False
         self.assertIsNone(self.put())
-        self.yes.assert_called_once_with("把 /home/tpadmin/ecg-v2 複製一份放進 alice 的 /workspace/proj/data/ecg-v2？", False)
+        self.yes.assert_called_once_with("確認放進 alice 的專案 proj？", False)
+        self.assertIn("\n要放入：\n  資料夾：/home/tpadmin/ecg-v2（8 個檔案，共 2.3 KiB）\n  同事：alice\n  專案：proj\n"
+                      "  放進：/workspace/proj/data/ecg-v2\n", self.out())
         self.assertIn("請確認上面列的是核准給這位同事用的資料。", self.out())
         self.assertIn("沒有放入。", self.out())
         self.assertEqual(self.staged(), [])
@@ -1491,45 +1493,71 @@ class Put(PutBase):
         self.assertEqual(self.staged(), [])
 
     def test_menu_prompts(self):
+        """No terminal: the folder's full path, then the colleague and the project by number or name; the name is the
+        folder's own, asked only when it cannot be used; one question at the end."""
         g = self.g
-        with patch("builtins.input", side_effect=["alice", ""]):          # Enter at the project: cancelled
-            g.put_data()
-        with patch("builtins.input", side_effect=["alice", "proj", ""]):  # Enter at the folder: cancelled too
-            g.put_data()
+        for answers in ([""], ["/home/tpadmin/ecg-v2", ""], ["/home/tpadmin/ecg-v2", "alice", ""]):
+            with patch("builtins.input", side_effect=answers) as inp:     # Enter at any question: cancelled
+                g.put_data()
+            self.assertEqual(inp.call_count, len(answers))
+            self.assertTrue(self.out().endswith("沒有放入。\n"), answers)
         self.assertFalse(self.inc.exists())
         self.yes.assert_not_called()
         self.yes.return_value = False                                       # No at the question: nothing is reported
-        with patch("builtins.input", side_effect=["alice", "proj", "/home/tpadmin/ecg-v2", "ecg-v9"]):
+        with patch("builtins.input", side_effect=["/home/tpadmin/ecg-v2", "1", "proj"]):
             g.put_data()
-        self.assertIn("沒有放入。", self.out())
-        self.assertNotIn("已放入", self.out())
+        self.yes.assert_called_once_with("確認放進 alice 的專案 proj？", False)
+        out = self.out()
+        for text in ("選同事：\n  1. alice（2 個專案）\n  2. bob（還沒有 tp 同步過的專案）\n同事：alice\n",
+                     "選 alice 的專案：\n  1. other\n  2. proj\n專案：proj\n",
+                     "\n要放入：\n  資料夾：/home/tpadmin/ecg-v2（8 個檔案，共 2.3 KiB）\n  同事：alice\n  專案：proj\n"
+                     "  放進：/workspace/proj/data/ecg-v2\n", "沒有放入。"):
+            self.assertIn(text, out)
+        self.assertNotIn("已放入", out)
         self.assertFalse(self.data.exists())
         self.yes.return_value = True
-        with patch("builtins.input", side_effect=["alice", "proj", "/home/tpadmin/ecg-v2", ""]):
+        # A colleague without a project cannot be picked; numbers and names both work; no question about the name.
+        with patch("builtins.input", side_effect=["/home/tpadmin/ecg-v2", "3", "bob", "alice", "2"]) as inp:
             g.put_data()
+        self.assertEqual(inp.call_count, 5)
         out = self.out()
         digest = hashlib.sha256((self.data/".tp-manifest/ecg-v2.sha256").read_bytes()).hexdigest()
-        for text in ("專案：other、proj", f"已放入 alice 的 /workspace/proj/data/ecg-v2：{len(self.files)} 個檔案",
+        for text in ("  沒有這個同事", "  bob 的 /workspace 裡還沒有 tp 同步過的專案",
+                     f"已放入 alice 的 /workspace/proj/data/ecg-v2：{len(self.files)} 個檔案",
                      f"摘要值：{digest}", "告訴同事資料的名稱 ecg-v2 就好", "用 tp data --verify ecg-v2 自己核對",
                      "不用轉告摘要值；Claude 角色 R2.2.6 起", "同事的 tp 還是舊版（R2.2.5）時才要轉告",
                      "tp data --verify ecg-v2 <摘要值>"):
             self.assertIn(text, out)
         self.assertNotIn("檔案清單：", out)
-        # Only one project: it is the default. A folder name that cannot be used has no default.
+        # Only one project: it is taken without asking. A folder name that cannot be used is asked for, and so is one
+        # already in data/.
         (self.ws/"other/.tp/origin").unlink()
         os.rename(self.src, self.src.with_name("ecg v3"))
-        with patch("builtins.input", side_effect=["alice", "", "/home/tpadmin/ecg v3", "", "ecg v3", "ecg-v3"]):
+        with patch("builtins.input", side_effect=["/home/tpadmin/ecg v3", "alice", "ecg v3", "ecg-v2", "ecg-v3"]):
             g.put_data()
         self.assertTrue((self.data/"ecg-v3/a.csv").is_file())
-        self.assertIn("只能用英數字和 . _ + -", self.out())
-        with patch("builtins.input", side_effect=["bob"]), self.assertRaisesRegex(g.Fail, "還沒有 tp 同步過的專案"):
+        out = self.out()
+        for text in ("專案：proj（只有這一個）", "  資料夾的名稱 ecg v3 不能直接當作 data/ 裡的名稱",
+                     "  只能用英數字和 . _ + -", "  alice 的 /workspace/proj/data/ecg-v2 已經有了：放入不會覆蓋或合併"):
+            self.assertIn(text, out)
+        # Only one colleague, and that one has no project yet; no colleague at all.
+        reg = g.reg_load()
+        reg["users"][0]["active"] = False
+        g.reg_save(reg)
+        with patch("builtins.input", side_effect=["/home/tpadmin/ecg v3"]), \
+                self.assertRaisesRegex(g.Fail, "bob 的 /workspace 裡還沒有 tp 同步過的專案"):
             g.put_data()
+        reg["users"][1]["active"] = False
+        g.reg_save(reg)
+        with patch("builtins.input", side_effect=[]):
+            g.put_data()
+        self.assertTrue(self.out().endswith("（還沒有同事）\n"))
 
     def test_name_already_in_shared_data_is_refused(self):
         """tp data looks in /data first: with the same name there, the colleague would never reach the project's copy."""
         g = self.g
         os.makedirs(g.P("/srv/tp-gpu/datasets/ecg-v2"))
-        answers = ["alice", "proj", "/home/tpadmin/ecg-v2", ""]            # Enter: the source folder's own name
+        answers = ["/home/tpadmin/ecg-v2", "alice", "proj"]                 # the name: the source folder's own
         with patch("builtins.input", side_effect=answers):                  # /data is not set: nothing to shadow
             g.put_data()
         self.assertTrue((self.data/"ecg-v2/a.csv").is_file())
@@ -1586,9 +1614,11 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
             (bin/name).write_text(text)
             os.chmod(bin/name, 0o755)
 
-    def host_put(self, *answers, folder="/home/gpuadmin/ecg-v2"):
-        with patch("builtins.input", side_effect=list(answers)) as self.inp, patch.object(self.g.sys, "stdin", io.StringIO()):
-            return self.g.put_main(["put", folder])
+    def host_put(self, *answers, folder="/home/gpuadmin/ecg-v2", keys=""):
+        """put on the GPU server: answers for input(), keys for the menus (when TP_SETUP_TEST_MENU is set)."""
+        with patch("builtins.input", side_effect=list(answers)) as self.inp, \
+                patch.object(self.g.sys, "stdin", io.StringIO(keys)):
+            return self.g.put_main(["put"] + ([folder] if folder else []))
 
     def ssh_calls(self):
         return [json.loads(x) for x in self.ssh_log.read_text().splitlines()] if self.ssh_log.exists() else []
@@ -1599,7 +1629,7 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
 
     def test_one_command_puts_and_records(self):
         g = self.g
-        self.assertEqual(self.host_put("alice", "proj", ""), 0)            # Enter: the folder's own name
+        self.assertEqual(self.host_put("alice", "proj"), 0)                # the name: the folder's own
         dest = self.data/"ecg-v2"
         for rel, data in self.files.items():
             self.assertEqual((dest/rel).read_bytes(), data, rel)
@@ -1622,13 +1652,17 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
         self.assertEqual(self.staged(), [])
         out = self.out()
         digest = hashlib.sha256(manifest).hexdigest()
-        for text in ("同事：alice、bob", "專案：other、proj", "清點 /home/gpuadmin/ecg-v2 …",
+        for text in ("選同事：\n  1. alice（2 個專案）\n  2. bob（還沒有 tp 同步過的專案）\n同事：alice\n",
+                     "選 alice 的專案：\n  1. other\n  2. proj\n專案：proj\n", "清點 /home/gpuadmin/ecg-v2 …",
+                     "\n要放入：\n  資料夾：/home/gpuadmin/ecg-v2（8 個檔案，共 2.3 KiB）\n  同事：alice\n  專案：proj\n"
+                     "  放進：/workspace/proj/data/ecg-v2\n",
                      "請確認上面列的是核准給這位同事用的資料。", "複製到暫存區",    # the VM's output, shown here
                      f"已放入 alice 的 /workspace/proj/data/ecg-v2：{len(self.files)} 個檔案", f"摘要值：{digest}",
                      "用 tp data --verify ecg-v2 自己核對"):
             self.assertIn(text, out)
         self.assertNotIn(g.PUT_MARK, out)
-        self.yes.assert_called_once_with("把 /home/gpuadmin/ecg-v2 複製一份放進 alice 的 /workspace/proj/data/ecg-v2？", False)
+        self.yes.assert_called_once_with("確認放進 alice 的專案 proj？", False)
+        self.assertEqual(self.inp.call_count, 2)                            # the colleague and the project
         # One login: the master first, then every call through it, and no forwarding of any kind.
         calls = self.ssh_calls()
         master, *rest, close = calls
@@ -1658,32 +1692,60 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
         (self.data/"ecg-v2").mkdir(parents=True)
         Path(g.TEST, "docker-top").write_text("PID ELAPSED COMMAND\n1 01:00 /sbin/docker-init -- sshd\n"
                                               "7 01:02:03 python train.py --epochs 9\n")
-        self.assertEqual(self.host_put("carol", "alice", "nope", "proj", "", "ecg v2", "ecg-v2b"), 0)
+        self.assertEqual(self.host_put("carol", "1", "nope", "proj", "ecg v2", "ecg-v2b"), 0)
         out = self.out()
-        for text in ("  沒有這個名稱", "  沒有這個專案", "已經有了：放入不會覆蓋或合併", "只能用英數字和 . _ + -",
-                     "alice 的容器裡有程式在跑：python train.py --epochs 9（已執行 01:02:03）。"):
+        for text in ("  沒有這個同事", "  沒有這個專案", "  alice 的 /workspace/proj/data/ecg-v2 已經有了：放入不會覆蓋或合併",
+                     "  只能用英數字和 . _ + -", "alice 的容器裡有程式在跑：python train.py --epochs 9（已執行 01:02:03）。"):
             self.assertIn(text, out)
         self.assertTrue((self.data/"ecg-v2b/a.csv").is_file())
         self.assertEqual(os.listdir(self.data/"ecg-v2"), [])
-        # Enter at the colleague, Enter at the name once it has no default, and No at the question:
+        # Enter at the colleague, Enter at the name (asked because data/ecg-v2 is there), and No at the question:
         # nothing sent, nothing left.
         n = len(self.ssh_calls())
         self.assertEqual(self.host_put(""), 3)
-        self.assertEqual(self.host_put("alice", "proj", "", ""), 3)
+        self.assertEqual(self.host_put("alice", "2", ""), 3)
         self.assertIn("已經有了：放入不會覆蓋或合併", self.out())
         asked = [c.args[0] for c in self.inp.call_args_list]
-        self.assertEqual(asked[-2:], ["放進 data/ 的資料夾名稱（英數字和 . _ + -） [ecg-v2]：",
-                                      "放進 data/ 的資料夾名稱（英數字和 . _ + -；直接按 Enter 取消）："])
+        self.assertEqual(asked, ["選哪一個（輸入編號或名稱；直接按 Enter 取消）："] * 2
+                         + ["放進 data/ 的名稱（英數字和 . _ + -；直接按 Enter 取消）："])
         self.yes.return_value = False
         self.assertEqual(self.host_put("alice", "proj", "ecg-v2c"), 3)
         self.assertIn("沒有放入。", self.out())
         self.assertFalse((self.data/"ecg-v2c").exists())
         self.assertFalse(any("recv" in c[-1] for c in self.ssh_calls()[n:]))
         self.assertIsNone(self.temp())
-        # Bob has no project yet.
+        # bob has no project yet and cannot be picked.
         self.yes.return_value = True
-        self.assertEqual(self.host_put("bob"), 1)
-        self.assertIn("✗ bob 的 /workspace 裡還沒有 tp 同步過的專案", self.out())
+        self.assertEqual(self.host_put("bob", ""), 3)
+        self.assertIn("  bob 的 /workspace 裡還沒有 tp 同步過的專案", self.out())
+        # Without a folder and without a terminal, put says how to run it and does nothing.
+        n = len(self.ssh_calls())
+        with patch.object(g.sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(self.host_put(folder=None), 2)
+        self.assertIn("用法：python3 -I gpu-side.py put [資料夾]", err.getvalue())
+        self.assertEqual(len(self.ssh_calls()), n)
+
+    def test_pick_the_folder_with_the_arrow_keys(self):
+        """put without a folder, in a terminal: the folder is picked from your home. One that cannot be read is
+        refused before logging in to the VM; going back after logging in does not log in again."""
+        g = self.g
+        bad = self.host.parent/"aaa"
+        (bad/"deep").mkdir(parents=True)
+        (bad/"x.csv").write_text("x")
+        os.chmod(bad/"deep", 0)
+        self.addCleanup(os.chmod, bad/"deep", 0o755)
+        with patch.dict(os.environ, TP_SETUP_TEST_MENU="1"):
+            self.assertEqual(self.host_put(folder=None, keys="\r\x1b[B\r\x1b[D\r\r\x1b[B\r"), 0)
+        out = self.out()
+        self.assertTrue((self.data/"ecg-v2/a.csv").is_file())
+        for text in ("位置：/home/gpuadmin", "資料夾：/home/gpuadmin/aaa\n", "✗ 你的帳號讀不到來源裡的 deep",
+                     "資料夾：/home/gpuadmin/ecg-v2\n", "同事：alice\n", "專案：proj\n"):
+            self.assertIn(text, out)
+        self.assertEqual(out.count("清點 /home/gpuadmin/ecg-v2 …"), 2)     # counted again when picked again
+        self.assertEqual(out.count("登入 VM"), 1)
+        self.assertEqual([c[0] for c in self.ssh_calls()].count("-M"), 1)
+        self.yes.assert_called_once_with("確認放進 alice 的專案 proj？", False)
+        self.assertEqual(self.inp.call_count, 0)
 
     def test_source_checked_here(self):
         g = self.g
@@ -1708,7 +1770,7 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
             (self.host/"late.csv").write_text("x")
             return True
         self.yes.side_effect = late
-        self.assertEqual(self.host_put("alice", "proj", ""), 1)
+        self.assertEqual(self.host_put("alice", "proj"), 1)
         self.assertIn("傳到 VM 的資料（9 個檔案", self.out())
         self.assertIn("和 GPU 伺服器上清點的（8 個檔案", self.out())
         self.yes.side_effect = None
@@ -1721,7 +1783,7 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
         fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
         self.addCleanup(os.close, fd)
         g.fcntl.flock(fd, g.fcntl.LOCK_EX)
-        self.assertEqual(self.host_put("alice", "proj", ""), 1)
+        self.assertEqual(self.host_put("alice", "proj"), 1)
         self.assertIn("✗ VM：VM 上有另一個設定腳本正在執行（例如 VM 的選單還開著）", self.out())
         self.assertIn("刪掉 VM 上的暫存", self.out())
         self.assertIsNone(self.temp())
@@ -1729,11 +1791,11 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
         # Not enough room on the VM for the two copies: stopped before anything is sent.
         n = len(self.ssh_calls())
         with patch.dict(os.environ, TP_SETUP_TEST_PUT_RESERVE=str(1 << 62)):
-            self.assertEqual(self.host_put("alice", "proj", ""), 1)
+            self.assertEqual(self.host_put("alice", "proj"), 1)
         self.assertIn("所在的磁碟只剩", self.out())
         self.assertFalse(any("recv" in c[-1] for c in self.ssh_calls()[n:]))
         self.assertIsNone(self.temp())
-        self.assertEqual(self.host_put("alice", "proj", ""), 0)
+        self.assertEqual(self.host_put("alice", "proj"), 0)
 
     def test_leftovers_old_kit_and_no_login(self):
         g = self.g
@@ -1742,12 +1804,12 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
         (old/"x").write_text("x")
         (self.vmhome/"tp-gpu-put/not-an-id").mkdir()
         self.yes.side_effect = [False, False]           # keep the leftover; then No at the question
-        self.assertEqual(self.host_put("alice", "proj", ""), 3)
+        self.assertEqual(self.host_put("alice", "proj"), 3)
         self.assertIn("VM 上有之前沒有完成的放入留下的暫存（~/tp-gpu-put/）：20261201-000000-deadbeef（2026-12-01 00:00 UTC 開始）",
                       self.out())
         self.assertEqual(self.temp(), ["20261201-000000-deadbeef", "not-an-id"])
         self.yes.side_effect = None
-        self.assertEqual(self.host_put("alice", "proj", ""), 0)
+        self.assertEqual(self.host_put("alice", "proj"), 0)
         self.assertEqual(self.temp(), ["not-an-id"])    # only what put made is deleted
         # The VM still has an older kit: it does not answer put-vm.
         (self.vmhome/"tp-gpu-kit").unlink()
@@ -1791,6 +1853,116 @@ os.execv("/bin/sh", ["sh", "-c", a[-1]])
         rc, res = reply("clean", ids=["../../srv", "20261201-000000-deadbeef"])
         self.assertEqual((rc, res["removed"]), (0, []))
         self.assertIn("put check 沒有完成：VM 上沒有同事 carol", Path(g.P(g.LOG_FILE)).read_text())
+
+
+class PutMenu(PutBase):
+    """R2.2.7: with a terminal, the folder, the colleague and the project are picked with the arrow keys (TEST mode:
+    TP_SETUP_TEST_MENU reads the keys from sys.stdin and leaves the terminal settings alone)."""
+
+    def setUp(self):
+        super().setUp()
+        self.stack.enter_context(patch.dict(os.environ, TP_SETUP_TEST_MENU="1", COLUMNS="100", LINES="30"))
+        home = self.src.parent
+        (home/"a-first").mkdir()
+        (home/".secret").mkdir()
+        (home/"notes.txt").write_text("n")
+        (home/"link-dir").symlink_to(self.src)
+
+    def keys(self, keys):
+        """Run the VM menu's「放入資料」with these keys; return what it printed."""
+        before = len(self.out())
+        with patch.object(self.g.sys, "stdin", io.StringIO(keys)), patch("builtins.input", side_effect=[]):
+            self.g.put_data()
+        return self.out()[before:]
+
+    def test_pick_with_the_arrow_keys(self):
+        out = self.keys("\x1b[B\r\r\x1b[B\r")      # ecg-v2, alice, proj; the name is the folder's
+        self.assertTrue((self.data/"ecg-v2/a.csv").is_file())
+        self.yes.assert_called_once_with("確認放進 alice 的專案 proj？", False)
+        for text in ("選要放入的資料夾（↑↓ 移動、→ 進入、← 上一層、Enter 選定、q 取消）", "位置：/home/tpadmin",
+                     "a-first/", "\x1b[7m> 2. ecg-v2/\x1b[0m", "資料夾：/home/tpadmin/ecg-v2\n", "1. alice（2 個專案）",
+                     "2. bob（還沒有 tp 同步過的專案）", "同事：alice\n", "選 alice 的專案（↑↓ 移動、Enter 選定、← 回上一步、q 取消；",
+                     "專案：proj\n", "已放入 alice 的 /workspace/proj/data/ecg-v2"):
+            self.assertIn(text, out)
+        for text in (".secret", "notes.txt", "link-dir"):        # only folders that can be put in are listed
+            self.assertNotIn(text, out)
+        self.assertEqual(out.count("\x1b[?25l"), 3)              # the cursor is hidden in each menu, and shown again
+        self.assertEqual(out.count("\x1b[?25h"), 3)
+
+    def test_back_and_refusals(self):
+        # a-first is empty; ← goes up with the cursor on it; bob has no project; ← in the project menu goes back to
+        # the colleague; a number jumps to that line.
+        out = self.keys("\x1b[C\x1b[D\x1b[B\r\x1b[B\r\x1b[A\r\x1b[D\r2\r")
+        self.assertTrue((self.data/"ecg-v2/a.csv").is_file())
+        for text in ("位置：/home/tpadmin/a-first", "（這裡沒有資料夾）",
+                     "✗ bob 的 /workspace 裡還沒有 tp 同步過的專案（有 .tp/origin 的資料夾）"):
+            self.assertIn(text, out)
+        self.assertEqual(out.count("同事：alice\n"), 3)                # picked twice, and in the summary
+        # ← in the colleague menu goes back to the folder, with the cursor on the one picked before.
+        shutil.rmtree(self.data)
+        out = self.keys("\x1b[B\r\x1b[D\r\r\x1b[B\r")
+        self.assertTrue((self.data/"ecg-v2/a.csv").is_file())
+        self.assertEqual(out.count("資料夾：/home/tpadmin/ecg-v2\n"), 2)
+
+    def test_cancel_and_folders_that_cannot_be_put_in(self):
+        for keys in ("q", "\x1b", "\x1b[B\rq", "\x1b[B\r\rq", ""):     # q, Esc, or no more input
+            self.assertTrue(self.keys(keys).endswith("沒有放入。\n"), keys)
+        self.assertFalse(self.data.exists())
+        self.yes.assert_not_called()
+        # Up from the home: the home itself cannot be put in (.ssh and the shell history would go into the container).
+        out = self.keys("\x1b[D\rq")
+        self.assertIn("位置：/home\n", out)
+        self.assertIn("✗ 不能是 tpadmin 的家目錄或它的上層", out)
+        # ← at / stays there; a folder that cannot be read says so.
+        out = self.keys("\x1b[D" * 4 + "q")
+        self.assertIn("位置：/\n", out)
+        os.chmod(self.src.parent/"a-first", 0)
+        self.addCleanup(os.chmod, self.src.parent/"a-first", 0o755)
+        out = self.keys("\x1b[Cq")
+        self.assertIn("（讀不到這個資料夾：Permission denied）", out)
+        self.assertFalse(self.data.exists())
+
+    def test_keys_and_drawing(self):
+        g = self.g
+
+        with patch.object(g.sys, "stdin", io.StringIO("\x1b[A\x1bOB\x1b[C\x1b[D\x1b[5~\x1b[6~\x1b[H\x1b[4~\x1b[1;5A"
+                                                      "\x7f\n\rq\x047x\x1bx\x1b[Z")):
+            k = g.PutKeys()
+            self.assertEqual([k.key() for _ in range(19)],
+                             ["up", "down", "right", "left", "pgup", "pgdn", "home", "end", "up", "left", "enter", "enter",
+                              "quit", "quit", "7", None, None, None, "quit"])     # the last: no more input
+
+        def menu(text, rows, **kw):
+            with patch.object(g.sys, "stdin", io.StringIO(text)), contextlib.redirect_stdout(io.StringIO()) as o:
+                return g.put_menu("標題", rows, **kw), o.getvalue()
+        rows = [f"第 {i} 項" for i in range(1, 16)]
+        self.assertEqual(menu("12\r", rows)[0], ("enter", 11))         # 1, 2: line 12
+        self.assertEqual(menu("16\r", rows)[0], ("enter", 5))          # no line 16: 6
+        self.assertEqual(menu("0\x1b[B\r", rows)[0], ("enter", 1))
+        self.assertEqual(menu("\x1b[A\x1b[6~\x1b[4~\x1b[B\r", rows)[0], ("enter", 14))     # no wrapping round
+        self.assertEqual(menu("\x1b[C", rows, pos=3)[0], ("right", 3))
+        with patch.dict(os.environ, LINES="10", COLUMNS="24"):
+            (act, pos), out = menu("\x1b[4~\r", rows)
+            self.assertEqual((act, pos), ("enter", 14))
+            last = out.split("\x1b[J")[-2]                             # the last drawing (the last one is erased)
+            self.assertIn("...（上面還有 10 項）", last)
+            self.assertIn("> 15. 第 15 項", last)
+            self.assertNotIn("第 10 項", last)
+            self.assertLessEqual(last.count("\n"), 8)                  # it fits: no line is pushed off the screen
+            (act, pos), out = menu("\r", ["很長的名稱" * 10])
+            for line in out.split("\x1b[J")[-2].splitlines():
+                self.assertLessEqual(g.put_cells(line.replace("\x1b[7m", "").replace("\x1b[0m", "")), 23, line)
+            self.assertIn("...", out)
+        self.assertEqual((g.put_cells("中文ab"), g.put_cells("↑"), g.put_cells("e\u0301")), (6, 2, 1))
+        # The menu is erased and the cursor shown again also when Ctrl-C stops it.
+
+        class Stopped:
+            def read(self, n):
+                raise KeyboardInterrupt
+        with patch.object(g.sys, "stdin", Stopped()), contextlib.redirect_stdout(io.StringIO()) as o, \
+                self.assertRaises(KeyboardInterrupt):
+            g.put_menu("標題", rows)
+        self.assertTrue(o.getvalue().endswith("\x1b[J\x1b[?25h"))
 
 
 class CheckFiles(unittest.TestCase):
