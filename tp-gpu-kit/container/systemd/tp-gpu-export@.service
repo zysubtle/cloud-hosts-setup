@@ -1,0 +1,19 @@
+# 同事 userN 的指定資料夾：開機時把 /srv/tp-gpu/userN/workspace 以 ID 對應掛載到 /srv/tp-gpu/export/userN，
+# 停止時卸載（%i 是 N）。由 VM 選單「指定資料夾」逐位同事啟用（systemctl enable、restart tp-gpu-export@N.service）
+# 或停用；/srv/tp-gpu/users.json 裡沒有開啟的同事，tp-gpu-export.py 不會掛上。容器和 tp-gpu.service 都不受影響。
+# 不要加 PrivateMounts= 之類的設定：掛載要在 VM 本身的掛載空間，tpadmin 才看得到。
+[Unit]
+Description=tp-gpu VM folder for user%i (idmapped, for tpadmin)
+After=local-fs.target
+RequiresMountsFor=/srv/tp-gpu
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /srv/tp-gpu/build/tp-gpu-export.py mount %i
+ExecStop=/usr/bin/python3 -I /srv/tp-gpu/build/tp-gpu-export.py umount %i
+TimeoutStartSec=120
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

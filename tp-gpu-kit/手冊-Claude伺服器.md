@@ -1,4 +1,4 @@
-# Claude 伺服器 · R2.2.4 管理手冊
+# Claude 伺服器 · R2.2.5 管理手冊
 
 ## 安裝前
 
@@ -6,11 +6,11 @@
 
 請網路管理員獨立確認本機到跳板的來源位址。若地址、主機身分或權限有疑問，先停止開通。在獨立管理端核對舊資料，包含帳戶、SSH 設定、歷史日誌、專案、同步資料與備份。不要刪除進度檔略過檢查。
 
-## 從 R2.1.2、R2.2、R2.2.1、R2.2.2 或 R2.2.3 更新
+## 從 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3 或 R2.2.4 更新
 
-1. 已開通的環境只更新 Claude 角色。先保全既有設定與金鑰。核對新版 `tp-claude.zip` 摘要，展開到新的受控目錄。跳板、Switch、構建機和 GPU 端沿用已部署的版本，不必重建容器。
-2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.4/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方「初次部署」第 3 步列出的五個檔案。要讓同事用 `tp env` 自己裝套件，先照下方「套件環境（tp env）」準備這台。
-3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並把 tp 的 Hooks（`SessionStart` 一組，`PreToolUse` 的 Bash 和編輯工具各一組）合併到 `~/.claude/settings.json`，從舊版升級時只補上缺少的一組（R2.2.3、R2.2.4 沒有新增 Hooks，從 R2.2.2 或 R2.2.3 升級時不改動 `settings.json`）。R2.2.4 起預設模式是 `gpu`、取消 `auto`：沒有設定或原本設成 `auto` 的專案，Claude 不再在這台執行專案程式，請事先告知同事；要在這台執行的專案由同事本人執行 `tp mode local`。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。`settings.json` 是符號連結時不改寫，安裝程式會印出要手動合併的內容；`~/.claude/CLAUDE.md` 是符號連結時會停下，並說明怎麼換成一般檔案。
+1. 已開通的環境只更新 Claude 角色。先保全既有設定與金鑰。核對新版 `tp-claude.zip` 摘要，展開到新的受控目錄。這台的更新不需要跳板、Switch、構建機或 GPU 端配合，也不必重建容器。R2.2.5 的「指定資料夾」和「放入資料」在 GPU 端（GPU 角色 R2.2.5），由 GPU 伺服器的管理員另外更新，哪一邊先更新都可以：這台先更新時 `tp` 照常使用；GPU 端先更新時，同事要等這台更新、各自再執行一次 `install-tp.py` 之後，才能用 `tp data --verify` 核對管理員放進專案的資料。
+2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.5/tp-gpu-kit`），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方「初次部署」第 3 步列出的五個檔案。要讓同事用 `tp env` 自己裝套件，先照下方「套件環境（tp env）」準備這台。
+3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並把 tp 的 Hooks（`SessionStart` 一組，`PreToolUse` 的 Bash 和編輯工具各一組）合併到 `~/.claude/settings.json`，從舊版升級時只補上缺少的一組（R2.2.3、R2.2.4、R2.2.5 沒有新增 Hooks，從 R2.2.2、R2.2.3 或 R2.2.4 升級時不改動 `settings.json`）。R2.2.4 起預設模式是 `gpu`、取消 `auto`：沒有設定或原本設成 `auto` 的專案，Claude 不再在這台執行專案程式，請事先告知同事；要在這台執行的專案由同事本人執行 `tp mode local`。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。`settings.json` 是符號連結時不改寫，安裝程式會印出要手動合併的內容；`~/.claude/CLAUDE.md` 是符號連結時會停下，並說明怎麼換成一般檔案。
 4. 先用一個無敏感資料的測試專案。`tp mode show` 應顯示「尚未設定，使用預設的 gpu」。在終端用 `tp mode local` 後確認 `tp ps` 被拒絕；`tp mode auto` 應被拒絕並說明已取消。改回 `tp mode gpu`，核對 `tp mode show` 並重新開啟 Claude Code，在 `/hooks` 確認 `SessionStart` 和 `PreToolUse`（Bash、編輯工具）。請 Claude 執行 `tp mode local`，應被拒絕（在 Claude Code 裡執行時即使有終端也會拒絕）；請 Claude 執行 `mkdir tmp-check`，tp 的 Hook 不應拒絕；執行 `python3 -c 'print(1)'` 應被拒絕，並提示改用 `tp run` 或 `tp bg`。按 `START.md` 完成首次同步與容器測試。每次切換後重開 Claude Code。
 5. `local` 的遠端限制和「切換模式須在終端」由 `tp` 執行。`gpu` 對 Claude Code 的 Bash 指令依賴 Hooks，無法強制攔截手動終端、其他工具或外部服務。安裝、更新個人工具仍會測試連線。
 
@@ -18,7 +18,7 @@
 
 先在測試專案的 `gpu` 模式核對 `tp data <名稱>`、`tp sync --check` 和 `tp push --check <路徑>`。比對會傳送清單，請使用測試檔案。只在已同步的專案測試 `tp push`。
 
-R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp push`，確認直接傳完、沒有詢問或選單，傳完後 `tp push --check` 顯示待傳 0 bytes。在自己的終端執行 `tp push` 時會顯示進度。`tp import-script` 只在目前目錄產生腳本，不連線。共用的 `/data` 有資料集時，請 GPU 管理員照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步產生檔案清單並告訴你摘要值，再請 Claude 執行 `tp data --verify <名稱> <摘要值>`，應印出「相符」；給錯一個字元的摘要值時應印出「不符」、結束碼 1。`tp pull` 也沒有大小上限，只在這台拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕。同事上傳的資料放在 VM 的磁碟上，所有容器共用，剩餘空間由 GPU 伺服器的管理員定期查看。詳細用法見 `手冊-用戶.md`，管理員執行下載匯入腳本的方式見 `手冊-GPU伺服器.md`。
+R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp push`，確認直接傳完、沒有詢問或選單，傳完後 `tp push --check` 顯示待傳 0 bytes。在自己的終端執行 `tp push` 時會顯示進度。`tp import-script` 只在目前目錄產生腳本，不連線。共用的 `/data` 有資料集時，請 GPU 管理員照 `手冊-GPU伺服器.md`「匯入共用資料」第 4 步產生檔案清單並告訴你摘要值，再請 Claude 執行 `tp data --verify <名稱> <摘要值>`，應印出「相符」；給錯一個字元的摘要值時應印出「不符」、結束碼 1。R2.2.5 起，GPU 管理員用 VM 選單「放入資料」放進測試專案 `data/<名稱>` 的資料也用同一個指令核對，結果相同（`/data` 裡有同名的資料集時查到的是 `/data` 的那一份）。`tp pull` 也沒有大小上限，只在這台拉完會剩不到 1 GB，或讀不到剩餘空間時拒絕。同事上傳的資料放在 VM 的磁碟上，所有容器共用，剩餘空間由 GPU 伺服器的管理員定期查看。詳細用法見 `手冊-用戶.md`，管理員執行下載匯入腳本的方式見 `手冊-GPU伺服器.md`。
 
 ## 套件環境（tp env）
 
@@ -63,7 +63,7 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 
 不再使用，或要整個重來時用。整套不用了的話，先請跳板機的管理員移除跳板機（停掉每位同事的通道）；這台什麼時候移除都可以。先請同事用 `tp pull` 拉回要留的結果，用 `tp ps` 看還有沒有背景任務、不要的用 `tp kill <名稱>` 停掉：移除以後就拉不回、停不了了。
 
-在角色包解開後的 `tp-gpu-kit` 目錄執行（使用 Mac 分發時是 `~/tp-r2.2.4/tp-gpu-kit`；已經刪掉的話，重新核對並解開 `tp-claude.zip`）：
+在角色包解開後的 `tp-gpu-kit` 目錄執行（使用 Mac 分發時是 `~/tp-r2.2.5/tp-gpu-kit`；已經刪掉的話，重新核對並解開 `tp-claude.zip`）：
 
 ```sh
 sudo python3 -I claude-side.py remove claude
