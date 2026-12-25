@@ -9,7 +9,7 @@
 ## 從 R2.1.2、R2.2、R2.2.1、R2.2.2、R2.2.3、R2.2.4 或 R2.2.5 更新
 
 1. 已開通的環境只更新 Claude 角色。先保全既有設定與金鑰。核對新版 `tp-claude.zip` 摘要，展開到新的受控目錄。這台的更新不需要跳板、Switch、構建機或 GPU 端配合，也不必重建容器。R2.2.5 的「指定資料夾」和「放入資料」、R2.2.6 的一步放入和唯讀的放入記錄在 GPU 端（GPU 角色 R2.2.6），由 GPU 伺服器的管理員另外更新，哪一邊先更新都可以：這台先更新時 `tp` 照常使用，沒有放入記錄的資料照舊用摘要值核對；GPU 端先更新時，同事要等這台更新、各自再執行一次 `install-tp.py` 之後，才能用 `tp data` 列出管理員放進專案的資料、用 `tp data --verify <名稱>` 不用摘要值核對（在那之前用 GPU 管理員畫面上的摘要值核對）。
-2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.2.7/tp-gpu-kit`；用 R2.2.6 分發的是 `~/tp-r2.2.6/tp-gpu-kit`，兩版的 Claude 包相同），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方「初次部署」第 3 步列出的五個檔案。要讓同事用 `tp env` 自己裝套件，先照下方「套件環境（tp env）」準備這台。
+2. 進入新包的 `tp-gpu-kit`（使用 Mac 分發時為 `~/tp-r2.3.0/tp-gpu-kit`；用 R2.2.6、R2.2.7 分發的是 `~/tp-r2.2.6/tp-gpu-kit`、`~/tp-r2.2.7/tp-gpu-kit`，三版的 Claude 包相同），執行 `sudo python3 -I claude-side.py claude`，選 **2** 更新 `/opt/tp-gpu`。核對下方「初次部署」第 3 步列出的五個檔案。要讓同事用 `tp env` 自己裝套件，先照下方「套件環境（tp env）」準備這台。
 3. 每位同事各自執行 `python3 -I /opt/tp-gpu/install-tp.py`。會測試已登記的連線、更新個人指令與規則，並把 tp 的 Hooks（`SessionStart` 一組，`PreToolUse` 的 Bash 和編輯工具各一組）合併到 `~/.claude/settings.json`，從舊版升級時只補上缺少的一組（R2.2.3 到 R2.2.6 沒有新增 Hooks，從 R2.2.2 到 R2.2.5 升級時不改動 `settings.json`）。R2.2.4 起預設模式是 `gpu`、取消 `auto`：沒有設定或原本設成 `auto` 的專案，Claude 不再在這台執行專案程式，請事先告知同事；要在這台執行的專案由同事本人執行 `tp mode local`。若設定格式有誤，請先檢查原檔，不要覆蓋其他個人設定。`settings.json` 是符號連結時不改寫，安裝程式會印出要手動合併的內容；`~/.claude/CLAUDE.md` 是符號連結時會停下，並說明怎麼換成一般檔案。
 4. 先用一個無敏感資料的測試專案。`tp mode show` 應顯示「尚未設定，使用預設的 gpu」。在終端用 `tp mode local` 後確認 `tp ps` 被拒絕；`tp mode auto` 應被拒絕並說明已取消。改回 `tp mode gpu`，核對 `tp mode show` 並重新開啟 Claude Code，在 `/hooks` 確認 `SessionStart` 和 `PreToolUse`（Bash、編輯工具）。請 Claude 執行 `tp mode local`，應被拒絕（在 Claude Code 裡執行時即使有終端也會拒絕）；請 Claude 執行 `mkdir tmp-check`，tp 的 Hook 不應拒絕；執行 `python3 -c 'print(1)'` 應被拒絕，並提示改用 `tp run` 或 `tp bg`。按 `START.md` 完成首次同步與容器測試。每次切換後重開 Claude Code。
 5. `local` 的遠端限制和「切換模式須在終端」由 `tp` 執行。`gpu` 對 Claude Code 的 Bash 指令依賴 Hooks，無法強制攔截手動終端、其他工具或外部服務。安裝、更新個人工具仍會測試連線。
@@ -63,7 +63,7 @@ R2.2.3 起上傳沒有大小上限：請 Claude 對測試檔案執行一次 `tp 
 
 不再使用，或要整個重來時用。整套不用了的話，先請跳板機的管理員移除跳板機（停掉每位同事的通道）；這台什麼時候移除都可以。先請同事用 `tp pull` 拉回要留的結果，用 `tp ps` 看還有沒有背景任務、不要的用 `tp kill <名稱>` 停掉：移除以後就拉不回、停不了了。
 
-在角色包解開後的 `tp-gpu-kit` 目錄執行（使用 Mac 分發時是 `~/tp-r2.2.7/tp-gpu-kit`，用 R2.2.6 分發的是 `~/tp-r2.2.6/tp-gpu-kit`；已經刪掉的話，重新核對並解開 `tp-claude.zip`）：
+在角色包解開後的 `tp-gpu-kit` 目錄執行（使用 Mac 分發時是 `~/tp-r2.3.0/tp-gpu-kit`，用 R2.2.6、R2.2.7 分發的是 `~/tp-r2.2.6/tp-gpu-kit`、`~/tp-r2.2.7/tp-gpu-kit`；已經刪掉的話，重新核對並解開 `tp-claude.zip`）：
 
 ```sh
 sudo python3 -I claude-side.py remove claude

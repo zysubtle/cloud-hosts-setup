@@ -13,7 +13,7 @@ HOST = ["host/" + s for s in (
     "tp-gpu-vm", "vm-firewall.sh", "tp-vm-check.py", "tp-vm-network.xml",
     "cloud-init/meta-data.yaml", "cloud-init/network-config.yaml", "cloud-init/user-data.yaml",
     "systemd/tp-vm-guard.service", "systemd/tp-vm-guard.timer", "systemd/tp-vm-proxy@.service",
-    "systemd/tp-vm-proxy@.socket")]
+    "systemd/tp-vm-proxy@.socket", "systemd/tp-direct@.service")]
 BASE = ["container/" + s for s in ("Dockerfile.base", "entrypoint.sh", "sshd_config",
                                     "requirements.txt", "requirements-extra.txt")]
 VM = BASE + ["container/" + s for s in (
@@ -23,15 +23,16 @@ VM = BASE + ["container/" + s for s in (
 ROLES = {
     "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp", "claude-side/tp-mode.py",
                "claude-side/tp-env.py"],
-    "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service"] + RELAY,
+    "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service", "claude-side/systemd/tp-entry@.service",
+             "claude-side/systemd/tp-entry@.socket"] + RELAY,
     "switch": ["gpu-side.py"] + RELAY,
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
-# GPU and Claude roles; R2.2.7 changes only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2,
-# the jump and build archives to R2.2.4, the Claude archive to R2.2.6.
-RELEASE = {role: {"gpu": "R2.2.7", "claude": "R2.2.6", "jump": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
+# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 changes the GPU and jump roles. The Switch archive
+# stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6.
+RELEASE = {role: {"gpu": "R2.3.0", "claude": "R2.2.6", "jump": "R2.3.0", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -56,6 +57,25 @@ EXPORT_ONLY_LINES = (
     '                                              不要加 sudo；不寫資料夾時用選單選。見「手冊-GPU伺服器.md」的「放入資料」）\n',
     '    if args[:1] in (["put"], ["put-vm"]):     # 只在 GPU 角色包：放入資料（GPU 伺服器上的一步指令、它在 VM 上呼叫的部分）\n'
     '        return put_main(args)\n')
+# The direct path (R2.3.0) in gpu-side.py: the GPU host dials out to the jump host. The block also holds the VM's admin
+# key menu. render() removes both from the Switch and build archives. claude-side.py needs no list: everything it adds
+# for the direct path lies in the regions that render() already removes from the Claude archive.
+DIRECT_ONLY_BLOCK = ("# ==== 直連的代碼和帳號", "# " + "=" * 70 + "\n# VM（tp-gpu-vm）\n")
+DIRECT_ONLY_LINES = (
+    '        ("7", "直連（這台主動連到跳板機，不經 Switch）", lambda: gpu_direct(st)),\n',
+    "    direct_switch_off(st)               # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡\n",
+    "    st = direct_firewall(st)            # 只在 GPU 角色包：Switch 的入口已經停用時 SWITCH_IP 是 none\n",
+    "    direct_vm_hint(st)                  # 只在 GPU 角色包：設定了直連時的寫法\n",
+    "    if direct_status():                 # 只在 GPU 角色包：直連的狀態；Switch 的入口已經停用時不用看轉送埠\n"
+    "        return\n",
+    "    files += direct_kit_files()         # 只在 GPU 角色包：直連的服務\n",
+    '    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：直連的服務改了（兩條連線會斷一次）\n'
+    "        direct_restart()\n",
+    "    direct_switch_off(st)       # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡\n",
+    '        ("14", "登入這台 VM 的管理員公開金鑰（加入、移除：換管理員時用）", vm_admin_keys),\n',
+    '    say("  （走直連的同事，或已經不使用 Switch：直接交給跳板機的管理員，跳過第 1 步。對方給申請碼時會說走哪條路線）")\n',
+    '    say("（只走直連的同事沒有在 Switch 登記過，不用請 Switch 的管理員移除）")\n',
+    "    items += direct_remove_items()      # 只在 GPU 角色包：直連的服務、金鑰和帳號\n")
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -73,6 +93,19 @@ CARDS = {
 3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
 
 選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
+
+## R2.3.0 的變動
+
+新增「直連」（選 13）：GPU 伺服器主動用 SSH 連到這台，同事和管理員的連線沿著它進來，不經 Switch 和 VPN。預設不啟用；同事一位一位換，隨時可以換回 Switch，兩種路線可以同時用。
+
+已部署的跳板機：獨立解壓這個包，執行上方指令一次，選單多一項 13。現有的同事、通道和代碼都不變，不用重貼任何代碼。
+
+- 和 GPU 管理員交換兩個代碼，順序是 GPU 伺服器先：對方產生 `DKEY`（直連金鑰碼）→ 這台選 13、再選 1 貼上，回傳 `DIRECT`（直連碼）。先在雲端防火牆開放 GPU 伺服器的出口 IP 連到這台的 SSH 埠。
+- 這台新增帳號 `tp-direct`：只接受那兩把金鑰、只能從登記的 IP 登入、只能在這台的 127.0.0.1 開固定的埠；不能開 shell、執行指令，也不能從這台連往任何地方。設定寫在 `/etc/ssh/sshd_config.d/00-tp-direct.conf`，套用前比對其他帳號的有效設定，有不同就還原。
+- 換某位同事的路線時，他正在執行的 `tp run` 會中斷，`tp bg` 不受影響；入口埠、連線碼和 Claude 伺服器上的設定都不變。
+- 全部同事都換成直連以後，才選「停用 Switch」。停用前先做一份這台的雲端快照：這一版重新設定跳板機時仍然要貼 Switch 碼。
+
+步驟見 `手冊-跳板機.md` 的「直連」。
 
 ## R2.2.4 的變動
 
@@ -106,6 +139,17 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
 5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+
+## R2.3.0 的變動
+
+新增「直連」（宿主機選 7）：這台主動用兩條 SSH 連到跳板機，一條給同事用，一條只給管理員登入這台用，不經 Switch 和 VPN。預設不啟用；設定時不動 VM、容器和防火牆，經 Switch 的同事照常使用。VM 選單新增 14：加入、移除登入 VM 的管理員公開金鑰，換管理員時不用重建 VM。
+
+- 和跳板機的管理員交換兩個代碼，順序是這台先：選 7、再選 1 產生 `DKEY`（直連金鑰碼）→ 對方回傳 `DIRECT`（直連碼）→ 這台選 2 貼上。這台要連得到跳板機的公網 IP 和 SSH 埠。
+- 同事都換成直連、跳板機停用 Switch 以後，這台才選 3「停用 Switch 的入口」：停掉轉送埠，防火牆改成這些埠不接受任何連線。之後這台不需要 VPN 位址，可以和公司內網隔離。
+
+已部署的：宿主機和 VM 都換上這個包（做法和 R2.2.6 的相同，兩邊要同一版）。宿主機選 6 會列出換上新的 `vm-firewall.sh` 和「防火牆的規則改了：重新套用」：改的只有腳本，算出來的規則和原來一樣，連線不會中斷。VM 選 12 會說不用做什麼。不用重建映像、不用重新啟動 VM 或容器。
+
+步驟見 `手冊-GPU伺服器.md` 的「直連」和「和公司內網隔離」。
 
 ## R2.2.7 的變動
 
@@ -257,6 +301,9 @@ def render(rel, role):
         text = cut(text, *EXPORT_ONLY_BLOCK)
         for line in EXPORT_ONLY_LINES:
             text = once(text, line, "")
+        text = cut(text, *DIRECT_ONLY_BLOCK)
+        for line in DIRECT_ONLY_LINES:
+            text = once(text, line, "")
     if rel == "claude-side.py":
         # Omit entire functions on the opposite side. Markers are checked by index().
         text = cut(text, "def detect_role(", "def main(argv):")
@@ -321,6 +368,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.7 distribution: GPU R2.2.7, Claude R2.2.6, jump and build"
+    print(f"Created {len(ROLES)} independent archives (R2.3.0 distribution: GPU and jump R2.3.0, Claude R2.2.6, build"
           " R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

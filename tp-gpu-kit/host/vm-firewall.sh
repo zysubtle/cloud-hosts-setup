@@ -2,7 +2,7 @@
 # GPU 伺服器（實體機）的防火牆規則（nftables）：守住主機和 VM（tp-gpu-vm）之間的界線
 #   1. VM 不能主動連到任何地方：主機本身、公司內網、網際網路都不行；VM 只能回應主機先連過去的連線
 #   2. 主機只能連 VM 的 SSH 埠：22（管理用）和 2222–2299（同事的容器，由 tp-vm-proxy 轉送）
-#   3. 主機上的 2222–2299 埠（轉送到 VM 的入口）只接受 Switch 連進來
+#   3. 主機上的 2222–2299 埠（轉送到 VM 的入口）只接受 Switch 連進來；改走直連、停用 Switch 的入口以後不接受任何連線
 #   4. VM 的網路不走 IPv6；主機也不替 VM 轉送任何封包
 # 規則放在自己的一張表 inet tp_vm，比 libvirt、Docker、ufw 的規則先檢查（priority -10）。
 # nftables 裡任何一張表丟棄的封包，別的表都不能再放行；所以清空 iptables、重新載入 ufw、
@@ -10,7 +10,8 @@
 # 每次套用是一個交易：新規則一次生效，中間沒有空窗；套用失敗時舊規則保持不變。
 #
 # 設定檔 /etc/default/tp-vm-firewall：
-#   SWITCH_IP=10.x.x.x     GPU 伺服器看到的 Switch 來源 IP（或涵蓋它的 /24–/32 網段）
+#   SWITCH_IP=10.x.x.x     GPU 伺服器看到的 Switch 來源 IP（或涵蓋它的 /24–/32 網段）；
+#                          none 是不使用 Switch（同事走直連：這台主動連到跳板機，不用開這些埠）
 #   PORTS=2222-2299        選填；轉送到 VM 的埠範圍（tp-vm-proxy@<埠>.socket 用到的埠都要在裡面）
 # VM 的橋接介面 tpvm0、網段 172.31.251.0/30、VM 的 IP 172.31.251.2 是固定的
 # （tp-vm-network.xml、cloud-init、tp-vm-check.py 都用同樣的值），不從設定檔讀。
@@ -68,7 +69,7 @@ ipv4_net() {
 }
 check_conf() {
   [ -n "${SWITCH_IP:-}" ] || die "請在 $CONF 寫入 SWITCH_IP=<GPU 伺服器看到的 Switch 來源 IP>"
-  ipv4_net "$SWITCH_IP" 24 ||
+  [ "$SWITCH_IP" = none ] || ipv4_net "$SWITCH_IP" 24 ||
     die "SWITCH_IP 要是一個 IPv4 位址，或 /24 到 /32 的網段（例如 10.1.2.0/24；不能寫主機名稱、多個位址或更大的網段）：$SWITCH_IP"
   lo=${PORTS%%-*}
   hi=${PORTS#*-}
@@ -83,9 +84,12 @@ check_conf() {
 #   to_vm     主機送進 VM 網路的封包：只放行 IPv4、目的地是 VM 的 SSH 埠（22 和 ${PORTS}），其餘丟棄
 #   input     從 VM 網路進來的封包（介面名稱和網段各一條）交給 from_vm；
 #             $PORTS 埠：主機自己連出去的連線，回應放行；其餘 IPv6 一律丟棄，來源不是 Switch 也丟棄
+#             （SWITCH_IP=none 時全部丟棄）
 #   forward   進出 VM 網路的轉送一律丟棄（VM 不能經過主機連到任何地方，別人也不能經過主機連進 VM）
 #   output    主機送往 VM 網路的封包都交給 to_vm
 rules() {
+  only=" ip saddr != $SWITCH_IP"
+  [ "$SWITCH_IP" != none ] || only=
   cat <<EOF
 table $TABLE {
 	chain from_vm {
@@ -104,7 +108,7 @@ table $TABLE {
 		ip saddr $VM_NET jump from_vm
 		tcp dport $PORTS ct direction reply return
 		tcp dport $PORTS meta nfproto ipv6 drop
-		tcp dport $PORTS ip saddr != $SWITCH_IP drop
+		tcp dport $PORTS$only drop
 	}
 	chain forward {
 		type filter hook forward priority -10; policy accept;
@@ -186,4 +190,6 @@ done
 rules > "$STATE.rules"
 current > "$STATE.listing" || die "套用後讀不到 $TABLE"
 [ -s "$STATE.listing" ] || die "套用後讀不到 $TABLE"
-say "${why:+${why}，}已套用：VM（${VM_IP}，${VM_BRIDGE}）不能主動連出；主機只能連 VM 的 22 和 $PORTS 埠；$PORTS 埠只接受 ${SWITCH_IP}；不走 IPv6、不轉送"
+who="只接受 $SWITCH_IP"
+[ "$SWITCH_IP" != none ] || who="不接受任何連線"
+say "${why:+${why}，}已套用：VM（${VM_IP}，${VM_BRIDGE}）不能主動連出；主機只能連 VM 的 22 和 $PORTS 埠；$PORTS 埠${who}；不走 IPv6、不轉送"

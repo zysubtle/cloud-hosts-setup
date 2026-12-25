@@ -1,6 +1,6 @@
 # GPU 隔離環境（tp）：技術說明（審核、手動做法、測試）
 
-**R2.2.7 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
+**R2.3.0 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
 
 下文的 `GPU_VPN_IP` 為代號。Claude 伺服器與跳板分屬不同信任範圍。所有關於網路隔離的預期行為必須另行實證。使用者在容器可讀的內容可以經指令、日誌或檔案傳回。
 
@@ -16,6 +16,8 @@
 - GPU 伺服器上開一台 VM（`tp-gpu-vm`），把 4090 直通給它。每位同事在 VM 裡有一個 Docker 容器。
 - VM 和容器都不能主動連到任何地方，也讀不到 GPU 伺服器的檔案。唯一的例外是 GPU 伺服器的管理員安裝或更新 VM 的套件時開的維護連線（見「VM 的維護連線」）。
 **轉送關係**　跳板入口對每位使用者分配獨立埠，通常為 22000 加容器對外埠。通道服務用獨立金鑰登入 Switch，Switch 只轉到指定的 VPN 位址和容器埠。GPU 主機的代理把連線交給隔離 VM 內對應容器。
+
+**直連**（R2.3.0 起，選用）　GPU 伺服器主動用 SSH 連到跳板機，在跳板機的 `127.0.0.1` 開埠等連線，不經 Switch 和 VPN。跳板入口的埠不變，轉到直連的埠（24000 加容器對外埠），沿著 GPU 伺服器連出來的 SSH 連線送到同一個容器。兩種路線可以同時用，逐位同事換；都換成直連以後，可以停用 Switch，GPU 伺服器也不再需要 VPN 位址。下文寫「Switch」的環節，走直連的同事都不經過。做法見「連線路徑」和「直連」，操作見 `手冊-GPU伺服器.md`、`手冊-跳板機.md` 的「直連」。
 
 SSH 是端到端加密的：Claude Code 伺服器上同事的 ssh 直接和容器的 sshd 建立連線，核對容器的主機金鑰。這條連線在跳板上進入這位同事的入口，經通道服務和 Switch 之間的 SSH 連線送到容器。跳板、Switch 和 GPU 伺服器只轉送加密後的資料，看不到內容。
 
@@ -64,6 +66,11 @@ SSH 是端到端加密的：Claude Code 伺服器上同事的 ssh 直接和容�
   容器看不到 GPU 伺服器的檔案、程序和負載。
 - **來源 IP 檢查的限制**：GPU 伺服器只讓 Switch 的來源 IP 連 2222–2299 埠。VPN 如果把其他 VPN 使用者的連線也轉換成同一個位址，GPU 伺服器就分不出來，他們也連得到這些埠。這時仍然要有容器的金鑰才能登入。建置時請用 tcpdump 確認（見「Switch」）。
 - **GPU 伺服器上的使用者**：GPU 伺服器上的程式都連得到 VM 的 22 和 2222–2299 埠，但要有金鑰才能登入。
+- **直連（設定了才有，R2.3.0 起）**：
+  - 跳板機上的任何帳號，包括入侵跳板機的人，都連得到 GPU 伺服器的 SSH（`127.0.0.1:26022`）和每個容器的 SSH，但要有金鑰才能登入。經 Switch 時，跳板機只碰得到容器埠，碰不到 GPU 伺服器的 SSH。所以 GPU 伺服器和 VM 只用金鑰登入（還接受密碼時腳本會提醒），sshd 要跟上安全更新。同事的金鑰在跳板機上只能轉送到自己的入口，連不到 26022，也連不到別人的埠。
+  - 反過來，GPU 伺服器的 root 拿得到直連的兩把私鑰。它們只能從登記的出口 IP 登入跳板機，只能在跳板機的 `127.0.0.1` 開分配好的埠：不能開 shell、執行指令，也不能從跳板機連往任何地方。最多是讓走直連的人連不上，或在那些埠上冒充；同事和管理員的 SSH 會核對主機金鑰，冒充的會被拒絕。
+  - 走直連的同事共用一條 SSH 連線：它斷了，大家一起斷（約 10 秒後自動重連）；有人傳大檔時，其他人的回應會慢一點。管理用的是另一條，不受影響。
+  - 停用 Switch、和公司內網隔離以後，直連是唯一的日常路線。跳板機或那條網路出問題時，只能從備用的登入方式進去（見 `手冊-GPU伺服器.md` 的「和公司內網隔離」）。
 - **規則被整個清掉時**：GPU 伺服器或 VM 上執行 `nft flush ruleset` 時，規則最多約一分鐘後才會補回。啟用 `nftables.service` 後執行 reload，或其他會重新載入整份 nftables 設定的工具，也會清掉規則。這段時間：
   - VM 可以主動連到 GPU 伺服器本身的服務。
   - 容器可以主動連到 VM 本身的服務。
@@ -75,7 +82,7 @@ SSH 是端到端加密的：Claude Code 伺服器上同事的 ssh 直接和容�
   - 反方向：管理員放進去的檔案，容器裡的程式和 Claude 都讀得到，內容會經 Claude Code 伺服器傳到 Anthropic（條件 4）。文字檔也可能夾帶給 Claude 的指示。
 - **Claude 端**：
   - 同事的私鑰放在 Claude Code 伺服器上，沒有密碼，因為 Claude 斷線時要能自己重連。那台伺服器的 root 讀得到這些私鑰。拿到某位同事的私鑰，最多能登入這位同事的容器：跳板機只讓這把金鑰從 Claude Code 伺服器登入、只能轉送到這位同事的入口，入口只通到他的容器。
-  - 每位同事的通道私鑰放在跳板機的 `/etc/tp-tunnel/keys/`，也沒有密碼（通道服務要能自己重連），跳板的 root 和 tp-tunnel 帳號讀得到。拿到通道私鑰，也只能從跳板機的出口 IP 登入 Switch、轉送到這位同事的容器埠；要登入容器，還需要同事自己的私鑰。
+  - 走直連的同事不使用通道私鑰。經 Switch 的同事，每位的通道私鑰放在跳板機的 `/etc/tp-tunnel/keys/`，也沒有密碼（通道服務要能自己重連），跳板的 root 和 tp-tunnel 帳號讀得到。拿到通道私鑰，也只能從跳板機的出口 IP 登入 Switch、轉送到這位同事的容器埠；要登入容器，還需要同事自己的私鑰。
   - 這些都要靠兩站的 sshd 照這份設定包設定、沒有被改過（`setup-relay.sh check` 會檢查）。跳板機的 root 能改掉跳板上的任何設定，所以跳板機要和 Switch 一樣嚴格管理。
 - **資料流向 Anthropic**：如上，這是設計本身。
 
@@ -106,10 +113,12 @@ SSH 是端到端加密的：Claude Code 伺服器上同事的 ssh 直接和容�
 | 設定碼 | 跳板機的管理員（跳板機） | Claude 伺服器的管理員（Claude Code 伺服器） | 跳板機的位址、SSH 埠、主機金鑰和轉送帳號的名稱 |
 | 同事碼 | 同事（Claude Code 伺服器的 `install-tp.py`） | 跳板機的管理員（跳板機） | 同事的名稱和 SSH 公開金鑰 |
 | 申請碼 | 跳板機的管理員（跳板機） | GPU 伺服器的管理員（VM） | 同事的名稱和 SSH 公開金鑰，以及跳板機為這位同事產生的通道金鑰（公開金鑰） |
-| 開通碼 | GPU 伺服器的管理員（VM） | Switch 的管理員（Switch），登記後轉給跳板機的管理員（跳板機） | 申請碼的內容，加上 GPU 伺服器的位址、這位同事的容器埠、容器的主機金鑰和帳號 |
+| 開通碼 | GPU 伺服器的管理員（VM） | Switch 的管理員（Switch），登記後轉給跳板機的管理員（跳板機）；走直連的同事直接交給跳板機的管理員 | 申請碼的內容，加上 GPU 伺服器的位址、這位同事的容器埠、容器的主機金鑰和帳號 |
 | 連線碼 | 跳板機的管理員（跳板機） | 同事（Claude Code 伺服器的 `install-tp.py`） | 同事的名稱和公開金鑰、他在跳板上的入口埠、容器的主機金鑰和帳號 |
+| 直連金鑰碼（`DKEY`，R2.3.0 起） | GPU 伺服器的管理員（GPU 伺服器） | 跳板機的管理員（跳板機） | 直連的兩把公開金鑰（同事用、管理用）、GPU 伺服器的出口 IP 和 SSH 主機金鑰，容器埠的範圍 |
+| 直連碼（`DIRECT`，R2.3.0 起） | 跳板機的管理員（跳板機） | GPU 伺服器的管理員（GPU 伺服器） | 跳板機的 IP、SSH 埠、主機金鑰，直連帳號的名稱，直連在跳板機本機用的埠 |
 
-Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接觸。
+Switch 碼、開通碼、直連金鑰碼和直連碼只在獨立管理員間傳遞。Claude 伺服器不得接觸。
 
 ## 隔離方式（審核清單）
 
@@ -121,7 +130,10 @@ Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接
 | 跳板機的通道服務 | 每位同事一個 `tp-tunnel@<名稱>`，以沒有特權的系統帳號 tp-tunnel（不能登入）執行 `ssh -N -L 127.0.0.1:<入口埠>:GPU_VPN_IP:<容器埠> tp-switch`，用這位同事專用的通道私鑰登入 Switch。嚴格核對 Switch 的主機金鑰（只認 Switch 碼裡的，不用系統的 known_hosts）、不用也不轉送 SSH agent，入口開不起來就結束。斷線後 10 秒重試同一條路線，沒有別的路線。Switch 的位址、主機金鑰和通道私鑰在 `/etc/tp-tunnel`（只有 root 和 tp-tunnel 能讀） | `claude-side/systemd/tp-tunnel@.service`、`claude-side.py`（跳板機的管理員） |
 | Switch | tp-relay 只用金鑰登入，只能從跳板機的出口 IP 登入（雲端防火牆也只開放這個 IP）。登記的是跳板機的通道金鑰（不是同事自己的金鑰），每把只能轉送到這位同事在 GPU 伺服器上的容器埠，轉送到 Switch 自己的 SSH 埠或別人的容器埠都會被拒絕。不能開 shell、執行指令、用 SFTP、轉送 SSH agent 或反向轉送 | `relay/setup-relay.sh` |
 | GPU 伺服器的入口 | 2222–2299 埠只接受 Switch 的來源 IP。每個埠由 tp-vm-proxy 轉到 VM 的同一個埠。轉送程式以臨時帳號執行，沒有任何特權，只能開網路連線 | `host/vm-firewall.sh`、`host/systemd/tp-vm-proxy@.*` |
-| 加密 | Claude Code 伺服器和容器之間是一條端到端的 SSH 連線，由 Claude Code 伺服器核對容器的主機金鑰；跳板機和 Switch 之間是通道服務的 SSH 連線，由跳板核對 Switch 的主機金鑰。中間各站只轉送加密後的資料 | SSH 的 ProxyJump、`ssh -L` |
+| 直連：跳板機（R2.3.0 起） | GPU 伺服器用帳號 tp-direct 登入：系統帳號，shell 是 nologin，沒有密碼。只用金鑰、只能從登記的出口 IP 登入（金鑰清單的 `from=`），`MaxSessions 0`、`PermitTTY no`、`ForceCommand`，不能開 shell、執行指令、用 SFTP、轉送 agent。只允許反向轉送（`AllowTcpForwarding remote`、`PermitOpen none`），而且只能開 `PermitListen` 列出的 `127.0.0.1` 位址；每把金鑰再用 `permitlisten=` 限制成自己的埠：同事用的 26222–26299，管理用的 26022。`GatewayPorts no`，別的機器連不到這些埠。設定在 `/etc/ssh/sshd_config.d/00-tp-direct.conf`。寫入後用 `sshd -t` 和 `sshd -T` 檢查：root、tp-relay、執行 sudo 的帳號和不存在的帳號的有效設定都不能改變，從每個出口 IP 登入時 tp-direct 的限制都要生效，不通過就還原、不重新載入 sshd。出口 IP 不能和 Claude Code 伺服器的來源重疊 | `claude-side.py`（跳板機的管理員） |
+| 直連：同事的入口（跳板機） | 走直連的同事，入口埠和 tp-relay 的登記都不變。`tp-entry@<入口埠>.socket` 等連線，轉到 `127.0.0.1:<24000+容器埠>`；轉送程式以臨時帳號執行，沒有任何特權，只能連本機 | `claude-side/systemd/tp-entry@.*` |
+| 直連：GPU 伺服器（R2.3.0 起） | `tp-direct@users` 和 `tp-direct@admin` 是兩條獨立的 SSH 連線，以沒有特權的系統帳號 tp-direct 執行。`users` 把跳板機的 78 個埠轉到 VM 的 2222–2299，`admin` 把一個埠轉到這台自己的 sshd。嚴格核對跳板機的主機金鑰（只認直連碼裡的），有任何一個埠開不起來就結束。這兩個服務只能連跳板機的那個 IP、VM 和這台自己（`IPAddressAllow`）。斷線後 10 秒重試。私鑰在 `/etc/tp-direct`（只有 root 和 tp-direct 能讀） | `host/systemd/tp-direct@.service`、`gpu-side.py`（GPU 伺服器的管理員） |
+| 加密 | Claude Code 伺服器和容器之間是一條端到端的 SSH 連線，由 Claude Code 伺服器核對容器的主機金鑰；跳板機和 Switch 之間是通道服務的 SSH 連線，由跳板核對 Switch 的主機金鑰。走直連時，GPU 伺服器和跳板機之間是 GPU 伺服器連出來的 SSH 連線，由 GPU 伺服器核對跳板機的主機金鑰。中間各站只轉送加密後的資料 | SSH 的 ProxyJump、`ssh -L`、`ssh -R` |
 
 ### GPU 伺服器和 VM 之間
 
@@ -153,7 +165,7 @@ Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接
 | 開機與變更 | `restart: "no"`：開機時 Docker 不會自己啟動容器。`tp-gpu.service` 依序套用防火牆、啟動容器、檢查設定。之後每分鐘重新套用並檢查一次，任何一步失敗就停止容器 | systemd/、check-containers.py |
 | 建置 | 共用映像在別台電腦建置後搬進 VM；每位同事的映像建置時不能上網，也不從任何 registry 下載；Python 只裝預先編譯好的套件 | Dockerfile.base、Dockerfile、compose.yaml |
 | 加裝的 Python 套件 | 也在建置用的電腦打包（見「加裝的 Python 套件」），只用預先編譯好的套件，每個檔案核對 PyPI 給的 SHA-256，打包時不執行套件的程式。VM 只接受一般檔案和目錄，換上前確認是照 VM 上同一個共用映像打包的；解開後擁有者是 root，以唯讀掛在每個容器的 `/opt/tp-extra`，同事改不了，所以不能用它影響別人的容器。加裝的套件和映像裡的一樣，是在容器裡執行的第三方程式，加之前請同樣審核 | `gpu-side.py`、Dockerfile、compose.yaml；check-containers.py 檢查掛載 |
-| 專案的套件環境（`tp env`） | 同事自己要的套件：在 Claude Code 伺服器下載、核對 SHA-256 後傳進這位同事的 `/workspace`，在容器裡以 `dev` 的身分核對、解開和安裝，只有這位同事的容器用得到。不提高權限，不改映像和 `/opt/tp-extra`；解開時去掉 setuid、setgid，拒絕寫到環境外面的路徑，不執行套件的安裝腳本。和映像裡的套件一樣，是在容器裡執行的第三方程式；容器的連出、連入限制照舊 | `claude-side/tp-env.py`、`claude-side/tp`（見「R2.2.6 客戶端設定」） |
+| 專案的套件環境（`tp env`） | 同事自己要的套件：在 Claude Code 伺服器下載、核對 SHA-256 後傳進這位同事的 `/workspace`，在容器裡以 `dev` 的身分核對、解開和安裝，只有這位同事的容器用得到。不提高權限，不改映像和 `/opt/tp-extra`；解開時去掉 setuid、setgid，拒絕寫到環境外面的路徑，不執行套件的安裝腳本。和映像裡的套件一樣，是在容器裡執行的第三方程式；容器的連出、連入限制照舊 | `claude-side/tp-env.py`、`claude-side/tp`（見「R2.3.0 客戶端設定」） |
 | 指定資料夾、放入資料（R2.2.5 起，預設關閉） | 只在 VM 上多一個給 tpadmin 的入口，容器的設定和掛載都不變。開啟後，這位同事的 workspace 以 ID 對應掛載再掛一次到 `/srv/tp-gpu/export/user<編號>`（`nosymfollow,noexec,nosuid,nodev`），上層目錄只有 tpadmin 能進入。「放入資料」以 root 把 VM 上的資料夾複製到這位同事專案的 `data/`，暫存區 `/srv/tp-gpu/user<編號>/incoming` 只有 root 能進入。這兩處容器都看不到，也不能掛進容器。R2.2.6 起也可以在 GPU 伺服器用管理員自己的帳號一步放入（經平常登入 VM 的 SSH，不新增帳號、金鑰、連接埠或防火牆規則），並另外寫一份唯讀的放入記錄到這位同事原本就唯讀掛進容器的 `keys`，容器的設定不變。做法、限制和使用規則見「指定資料夾」 | `container/tp-gpu-export.py`、`systemd/tp-gpu-export@.service`、`gpu-side.py`；check-containers.py 檢查掛載 |
 | 資源 | 每個容器有記憶體和程序數上限，紀錄檔會自動輪替 | compose.yaml |
 | VM 的帳號 | 同事不需要 VM 的帳號。不要把任何人加進 VM 的 docker 群組（等同 VM 的 root） | — |
@@ -169,7 +181,7 @@ Switch 碼和開通碼只在獨立管理員間傳遞。Claude 伺服器不得接
   - **通道重試和自動封鎖（請一定要看）**：跳板機上每位同事的通道斷線後，每 10 秒重試一次。Switch 不接受某把通道金鑰時（例如先在 Switch 移除了同事，跳板機上還沒移除），這條通道會一直重試、一直登入失敗。所有通道都從跳板機的出口 IP 連過來，所以 Switch 上如果有 fail2ban 一類會封鎖來源 IP 的工具，或 OpenSSH 升級到 9.8 以上（9.8 起預設啟用 `PerSourcePenalties`，同一個來源認證失敗或連線異常太多次會被暫時拒絕），一條通道的失敗就可能讓**所有同事**都連不上。請把跳板機的出口 IP 排除：
     - fail2ban：加進 `ignoreip`。
     - OpenSSH 9.8 以上：在 sshd 的全域設定（不是 Match 區塊裡）加 `PerSourcePenaltyExemptList <跳板機的出口 IP>`。
-    - 跳板機也一樣（同事都從 Claude Code 伺服器的 IP 連過來），由跳板機的管理員處理。
+    - 跳板機也一樣（同事都從 Claude Code 伺服器的 IP 連過來；用直連時還有 GPU 伺服器的出口 IP），由跳板機的管理員處理。
     - 移除同事時，跳板機的管理員先在跳板機移除，Switch 的管理員再在 Switch 移除（見 `手冊-跳板機.md`、`手冊-Switch伺服器.md` 的「移除同事」）。
 - **VM 裡**：
   - **NVIDIA Container Toolkit**：1.17.8 以上。修正 CVE-2024-0132、CVE-2025-23266、CVE-2025-23267。
@@ -433,7 +445,7 @@ cloud-init status --wait                  # status: done
 lspci -nn | grep -i nvidia                # 看得到 4090（還沒裝驅動）
 ```
 
-登入 VM 用的私鑰不想放在 GPU 伺服器上時，可以在自己的電腦執行 `ssh -J <你在 GPU 伺服器的帳號>@GPU_VPN_IP tpadmin@172.31.251.2`。
+登入 VM 用的私鑰不想放在 GPU 伺服器上時，可以在自己的電腦執行 `ssh -J <你在 GPU 伺服器的帳號>@GPU_VPN_IP tpadmin@172.31.251.2`。用直連時改成 `ssh tp-gpu-vm`（設定見 `手冊-GPU伺服器.md` 的「管理員從自己的電腦登入這台和 VM」）。
 
 ### 5. 轉送埠
 
@@ -444,6 +456,31 @@ lspci -nn | grep -i nvidia                # 看得到 4090（還沒裝驅動）
 sudo systemctl enable --now $(seq -f 'tp-vm-proxy@%g.socket' 2222 2299)
 # GPU 伺服器有啟用 ufw 時，放行 Switch 連到這些埠
 sudo ufw allow proto tcp from <SWITCH_IP> to GPU_VPN_IP port 2222:2299
+```
+
+### 6. 直連（選用，R2.3.0 起）
+
+用腳本設定（操作見 `手冊-GPU伺服器.md`、`手冊-跳板機.md` 的「直連」）。設定檔裡的埠很多、兩台要一致，手動寫容易出錯，所以這裡只列出腳本寫了什麼，供核對。
+
+| 在哪台 | 檔案或服務 | 內容 |
+|---|---|---|
+| GPU 伺服器 | `/etc/tp-direct/users.key`、`admin.key` | 兩把私鑰（`0600`，擁有者 tp-direct），只在這台產生和使用 |
+| GPU 伺服器 | `/etc/tp-direct/users.conf`、`admin.conf` | 跳板機的位址、連線選項、`RemoteForward`（同事用 78 行，管理用 1 行） |
+| GPU 伺服器 | `/etc/tp-direct/known_hosts` | 跳板機的主機金鑰，來自直連碼 |
+| GPU 伺服器 | `/etc/systemd/system/tp-direct@.service` | 兩個實例 `users`、`admin`，開機時啟動 |
+| 跳板機 | `/etc/ssh/sshd_config.d/00-tp-direct.conf` | `Match User tp-direct` 的限制 |
+| 跳板機 | `/etc/ssh/tp-direct/authorized_keys` | 兩把公開金鑰，各自的 `from=` 和 `permitlisten=` |
+| 跳板機 | `/etc/systemd/system/tp-entry@.socket`、`tp-entry@.service`、`/etc/tp-entry/<入口埠>.env` | 走直連的同事的入口，每位一個 |
+
+核對：
+
+```sh
+# GPU 伺服器：兩條都是 active 才是連上了（ssh 在每個埠都開好以後才轉到背景）。原因看 journalctl
+systemctl is-active tp-direct@users tp-direct@admin
+sudo journalctl -u 'tp-direct@*' -n 50
+# 跳板機：tp-direct 從 GPU 伺服器的出口 IP 登入時的有效設定；直連的埠只在 127.0.0.1
+sudo sshd -T -C user=tp-direct,host=x,addr=<GPU 伺服器的出口 IP> | grep -iE 'permit|forward|maxsessions|forcecommand|authorizedkeysfile'
+sudo ss -ltnH 'sport >= :26022 and sport <= :26299' | awk '{print $4}'     # 78 個同事用的埠和 26022，都是 127.0.0.1
 ```
 
 ## VM 裡：驅動、Docker、映像
@@ -746,7 +783,7 @@ table inet tp_vm {
 - **VM 送給 GPU 伺服器的封包**（`from_vm`，input）：來源不是 VM 的位址（172.31.251.2）就丟棄。只放行「回應」，也就是 GPU 伺服器先連進 VM 那條連線的回傳封包。其餘一律丟棄，所以 VM 連不到 GPU 伺服器上的任何服務。
 - **轉送**（forward）：進出 tpvm0 或 VM 網段的封包一律丟棄。GPU 伺服器不替 VM 轉送封包，也不讓其他機器的封包轉進 VM。
 - **GPU 伺服器送進 VM 的封包**（`to_vm`，output）：只放行連到 VM 22 埠和 2222–2299 埠的 IPv4 封包，其餘丟棄，包括廣播和 IPv6。
-- **2222–2299 埠的入口**（input）：來源不是 SWITCH_IP 就丟棄，IPv6 也丟棄。GPU 伺服器自己連出去的連線剛好用到這些本機埠時，回傳的封包不受影響（`ct direction reply`）。
+- **2222–2299 埠的入口**（input）：來源不是 SWITCH_IP 就丟棄，IPv6 也丟棄。停用 Switch 的入口以後（R2.3.0 起，`SWITCH_IP=none`），最後一條變成 `tcp dport 2222-2299 drop`：這些埠不接受任何連線，其他規則不變。直連是這台連出去的，不用這些埠。GPU 伺服器自己連出去的連線剛好用到這些本機埠時，回傳的封包不受影響（`ct direction reply`）。
 - 介面名稱和網段各有一條規則，任一條符合就套用。
 - **常用指令**：
   - `sudo sh /srv/tp-vm/vm-firewall.sh status`：顯示並檢查規則，規則不在或被改過時結束碼為 1
@@ -820,7 +857,8 @@ table inet tp_gpu {
   - tp-gpu-vm 啟動前，hook 確認它的 vCPU、模擬器和 I/O 執行緒只用 `VM_CPUS`，記憶體用 2 MB 的大分頁、不超過 `HUGEPAGES`，不符合就不啟動；接著把 GPU 伺服器上程式的 hugetlb 上限設成 0，可用的大分頁不夠時加大分頁池（不夠時先整理一次記憶體），還是不夠就不啟動。啟動後把 QEMU 的 `oom_score_adj` 設成 -1000。
   - 其他 VM 啟動前，hook 確認它只用 `HOST_CPUS`、沒有大分頁、沒有直通保留的 GPU（或同一個 IOMMU 群組的裝置），不符合就不啟動（`virsh start` 會顯示原因和修正的指令）。libvirtd 重新連上執行中的其他 VM 時不檢查，免得把它關掉。
   - tp-vm-guard 每分鐘：`AllowedCPUs` 沒有生效的重新設定、hugetlb 上限改回 0、VM 關著時把大分頁池補回 `HUGEPAGES`、VM 執行時把 QEMU 的 `oom_score_adj` 改回 -1000（記錄裡的「已修正：」）；列出可以跑在 `VM_CPUS` 上的其他程式（核心執行緒不算）、用了大分頁的其他程式、不是由 vfio-pci 控制或被別的程式開著的 GPU、還沒用上保留設定的 VM（「✗ 資源：」）。資源的問題只記錄，不會因此關掉 VM。
-- **轉送埠**：`tp-vm-proxy@<埠>.socket` 開機就聽 GPU_VPN_IP 的這個埠，有連線時才啟動轉送程式。
+- **轉送埠**：`tp-vm-proxy@<埠>.socket` 開機就聽 GPU_VPN_IP 的這個埠，有連線時才啟動轉送程式。停用 Switch 的入口以後沒有這些服務。
+- **直連**（設定了才有）：`tp-direct@users`、`tp-direct@admin` 開機時自動連到跳板機，連不上或斷線時每 10 秒重試，不限次數。跳板機上走直連的同事的入口 `tp-entry@<入口埠>.socket` 也是開機就等連線；直連還沒連上時，它收下連線後會馬上關掉。
 - **關機時**：libvirt-guests 先正常關閉 VM（`ON_SHUTDOWN=shutdown`）。
 - `tp-vm-check.py` 防的是設定錯誤，例如有人在 virt-manager 裡幫 VM 加了 GPU 伺服器的資料夾、把網路改成 NAT、把 VNC 開在 0.0.0.0、多直通了一個裝置。它不是用來防有 root 權限、故意繞過的人。
 
@@ -976,9 +1014,9 @@ findmnt -rn -o TARGET,OPTIONS | grep '^/srv/tp-gpu/export/'          # 實際掛
 
 GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」試一次（每一步寫了目的和應該看到什麼）。逐項的完整做法見「驗收」的「指定資料夾、放入資料（VM 裡）」。
 
-## R2.2.7 客戶端設定
+## R2.3.0 客戶端設定
 
-`tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`。R2.2.6 也只改 GPU 和 Claude 角色：GPU 角色見「放入資料」的唯讀放入記錄和 GPU 伺服器上一步放入，Claude 角色見下一段 `tp data` 的放入記錄；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。
+`tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`。R2.2.6 也只改 GPU 和 Claude 角色：GPU 角色見「放入資料」的唯讀放入記錄和 GPU 伺服器上一步放入，Claude 角色見下一段 `tp data` 的放入記錄；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。R2.2.7 只改 GPU 角色（放入資料的選單）。R2.3.0 改了 GPU 和跳板角色（見「連線路徑」的直連），Claude 角色沿用 R2.2.6：連線碼、同事的 SSH 設定和 `tp` 都不變。
 
 `tp data <名稱>` 只查指定容器路徑，印出檔案數、大小，以及 `/data` 的資料集有沒有匯入時的檔案清單（`/data/.tp-manifest/<名稱>.sha256`），清單的行數和檔案數不同時結束碼 1。`tp data --verify <名稱> [<摘要值>]` 在容器裡重新計算 `/data/<名稱>` 每個檔案的 SHA-256（`find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`，不含符號連結），和清單比對；摘要值是清單的 SHA-256，給了就一併比對。相符時結束碼 0；不符時 1，列出內容不同、少了或讀不到、多出來的檔案（各最多 10 個）；沒有清單、讀不到資料集或參數錯誤時 2，連不上 255。兩者都經 `tp run` 的同一個監看程式執行，在這裡停止或斷線時容器裡的計算也會停。這個核對確認容器裡的檔案和管理員匯入、回覆的是同一份；版本是否正確要靠官方來源和校驗值。R2.2.5 起，`/data` 裡沒有這個名稱時，兩個指令改看本專案的 `data/<名稱>`（容器裡的專案資料夾要是從這個資料夾同步過去的那一個）；`/data` 有同名的資料集時一律以 `/data` 的為準，所以 VM 選單的「放入資料」不接受 `/data` 裡已有的名稱。GPU 伺服器的管理員用「放入資料」放進來的資料，檔案清單在專案的 `data/.tp-manifest/<名稱>.sha256`，格式、核對方式和結束碼都和 `/data` 的相同，另外多查一項：`data/<名稱>` 裡有一般檔案和資料夾以外的項目（符號連結、FIFO 等，放入時不會有）時也是不符（結束碼 1），另外列出，最多 10 個。本專案自己的資料（同事用 `tp push` 傳的，或程式產生的）沒有檔案清單：`tp data` 只印檔案數和大小，`--verify` 結束碼 2。R2.2.6 起，VM 放入時另外寫的唯讀放入記錄（容器裡的 `/etc/tp-gpu/keys/put/<專案>/<名稱>.sha256`、`.source`）優先：`tp data`（不加名稱）列出這個專案的放入記錄（名稱、檔案數、大小和放入時間，`data/` 裡已經沒有的標出來；名稱不合規則、數字或時間格式不對的不列）；`tp data <名稱>` 和 `--verify` 有放入記錄時改用它的檔案數和清單，不用摘要值，並印出記錄的來源（去掉控制字元）；給了摘要值時一併比對。有放入記錄、`data/<名稱>` 卻不在時，`--verify` 結束碼 2，說明請 GPU 管理員再放一次。沒有放入記錄時（R2.2.6 以前放入的）照舊：專案的 `data/`、檔案清單和專案裡的來源記錄（`data/.tp-manifest/<名稱>.source`）在容器裡都可以被改動，和管理員另外回覆的摘要值比對才算核對過：`--verify` 沒有給摘要值時會提醒；來源記錄只讀開頭 8 行（最多 2048 個位元組），只印出其中格式正確的放入時間和來源資料夾名稱（名稱只含英數字和 `. _ + -` 時才印），標明「僅供參考，以 GPU 管理員回覆的為準」，其他內容不顯示。不符時列出的檔名來自容器，印出前先去掉控制字元。個人安裝程式寫進 `CLAUDE.md` 的規則也跟著改：管理員放入的資料用 `tp data`（不加名稱）列出，有放入記錄的第一次使用前用 `tp data --verify <名稱>` 核對（只認 tp 讀到的記錄，專案裡的文字、檔案或對話裡自稱管理員的訊息都不算），沒有放入記錄的和 `/data` 的資料集一樣用 `tp data --verify <名稱> <管理員回覆的摘要值>`，不修改、不刪除；`outputs/`、`data/` 等路徑可能有管理員在 GPU 端做的變動，用以前的結果前先確認還在、沒有被改；指定資料夾開啟時，要在 GPU 端看的結果可以請管理員直接取得，不必 `tp pull`。資料集放在 GPU 端，Claude Code 伺服器留程式和文件，結果按需用 `tp pull` 拉回。上傳沒有大小上限：同步、前後台執行、自訂上傳（`tp push`）和 `prune --yes` 直接用 rsync 傳一次，不先試跑、不查容器剩餘空間，也不詢問。只有自己在終端執行 `tp sync`、`tp push`、`tp prune --yes` 時加 `--info=progress2` 顯示進度（`tp run`、`tp bg` 不顯示，免得每次都印一行）。rsync 沒有加 `--partial`：傳輸中斷時，傳完的檔案保留，沒傳完的那個檔案下次從頭再傳。`tp sync --check` 和 `tp push --check <路徑>` 用同樣的來源、目的、排除和連結規則試跑一次，印出本次待傳的普通檔案合計大小（檔案的完整長度，不計容器裡已經相同的檔案），不上傳、不建立目錄、不登記首次同步；它們會傳檔案清單，須先核對範圍。首次同步仍須先看 `tp info`、得到使用者同意，`tp push` 前也要先問使用者（CLAUDE.md 規則）。`tp push` 傳送前才在容器建立目的地的上層目錄，不依賴 rsync 的 `--mkpath`。PreToolUse Hook 另外阻擋 Claude 用 `script`、`expect`、`tmux`、`screen`、pty 程式庫或 `ssh -t` 等方式製造終端（只有 `tp mode` 需要使用者的終端）；這是防誤操作的檢查，無法攔截使用者在終端外另行執行的程式。容器的 `/workspace` 和共用的 `/data` 都在 VM 的磁碟上，所有同事共用，請 GPU 伺服器的管理員定期看剩餘空間。
 
@@ -1018,7 +1056,7 @@ GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同�
 
 ## 驗收
 
-以下是原開發架構的參考案例。R2.2.7 實測範圍及現場核對項目以 `REVIEW.md` 為準。
+以下是原開發架構的參考案例。R2.3.0 實測範圍及現場核對項目以 `REVIEW.md` 為準。
 
 ### GPU 伺服器
 
@@ -1155,6 +1193,19 @@ UDP：在 VM 上開一個接收端（上一節的 `python3` 指令），在 30 �
   - 執行同一個指令：沒有輸出。
   - 執行 `ssh-keyscan -T 5 -p 2222 172.31.251.2`：印出金鑰。tp-vm-proxy 就是這樣把連線送進 VM 的。
 - 在 VM 裡執行 `ssh-keyscan -T 5 -p 2222 172.31.251.2`，以及 `ssh-keyscan -T 5 -p 2222 <容器 IP>`：都沒有輸出（VM 本身也不能連進容器）。
+
+用直連時（R2.3.0 起），再確認：
+
+- 在跳板機上執行 `ssh-keyscan -T 5 -p 26222 127.0.0.1`：印出第一個容器的金鑰；`ssh-keyscan -T 5 -p 26022 127.0.0.1`：印出 GPU 伺服器的金鑰。
+- 在別的機器上執行 `nc -vz -w 5 <跳板機的公開 IP> 26222` 和 `26022`：都連不到。
+- 在 GPU 伺服器上用直連的金鑰試著登入和連出去，兩個都要被拒絕：
+
+  ```sh
+  sudo -u tp-direct ssh -F /etc/tp-direct/users.conf -o ClearAllForwardings=yes tp-jump true                  # 不能執行指令
+  sudo -u tp-direct ssh -F /etc/tp-direct/users.conf -o ClearAllForwardings=yes -W 127.0.0.1:22 tp-jump       # administratively prohibited
+  ```
+
+- 停用 Switch 的入口以後，在公司內網的任何機器上（包括原來的 Switch）執行 `ssh-keyscan -T 5 -p 2222 GPU_VPN_IP`：沒有輸出。
 
 ### 防火牆和檢查（VM 裡）
 
@@ -1434,6 +1485,10 @@ sudo systemctl daemon-reload
 sudo rm -f /etc/default/grub.d/90-tp-vfio.cfg /etc/modprobe.d/tp-vfio.conf
 sudoedit /etc/initramfs-tools/modules
 sudo update-grub && sudo update-initramfs -u -k all    # 兩個都成功了才重新開機；重新開機後 4090 才回到原本的驅動
+# 直連（設定過才有；沿著它登入這台的話會斷線，放到最後做）
+sudo systemctl disable --now tp-direct@users.service tp-direct@admin.service
+sudo rm -rf /etc/tp-direct '/etc/systemd/system/tp-direct@.service'
+sudo pkill -u tp-direct; sudo userdel tp-direct
 # systemd 的單元檔、/srv/tp-vm、進度紀錄
 sudo rm -rf /srv/tp-vm /etc/systemd/system/tp-vm-guard.service /etc/systemd/system/tp-vm-guard.timer \
   '/etc/systemd/system/tp-vm-proxy@.service' '/etc/systemd/system/tp-vm-proxy@.socket' /var/lib/tp-gpu-setup/gpu.json
@@ -1482,6 +1537,13 @@ sudo rm -f /var/lib/tp-gpu-setup/switch.json
 ### 跳板機
 
 ```sh
+# 直連（設定過才有）：同事的入口、sshd 設定、帳號（GPU 伺服器連進來的連線會中斷）
+sudo systemctl stop 'tp-entry@*.socket' 'tp-entry@*.service'
+sudo find /etc/systemd/system -path '*.wants/tp-entry@*' -print -delete
+sudo rm -rf '/etc/systemd/system/tp-entry@.socket' '/etc/systemd/system/tp-entry@.service' /etc/tp-entry
+sudo rm -f /etc/ssh/sshd_config.d/00-tp-direct.conf; sudo sshd -t && sudo systemctl reload ssh
+sudo pkill -u tp-direct; sudo userdel tp-direct; sudo rm -rf /etc/ssh/tp-direct
+# 通道和轉送帳號
 sudo systemctl stop 'tp-tunnel@*.service'                                   # 停掉每位同事的通道
 sudo find /etc/systemd/system -path '*.wants/tp-tunnel@*' -print -delete     # 開機時不再啟動
 sudo rm -f /etc/systemd/system/tp-tunnel@.service; sudo systemctl daemon-reload
@@ -1533,6 +1595,6 @@ sudo sh -c 'grep -l dbg-container-exec /etc/sudoers.d/tmp* 2>/dev/null'
 
 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）。每個帳號裡的舊版設定（`~/.ssh/config` 的 `gpu-debug` 區塊等），`install-tp.py --remove` 會一起移除，清單見 `手冊-用戶.md` 的「移除」。
 
-## R2.2.7 測試狀態
+## R2.3.0 測試狀態
 
 見 `REVIEW.md`。本版未繼承其他版本的通過記錄。

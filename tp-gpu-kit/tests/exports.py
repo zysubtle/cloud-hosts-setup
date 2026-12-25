@@ -722,8 +722,8 @@ class Export(VM):
             with patch.object(g, "menu_loop") as menu:
                 g.vm_role()
             (title, items), = [c.args for c in menu.call_args_list]
-            self.assertEqual((title, [k for k, _, _ in items]), ("VM", [str(i) for i in range(1, 14)]))
-            self.assertEqual(items[-1][1:], ("指定資料夾（GPU 管理員不用 sudo 讀寫同事的檔案）、放入資料", g.vm_export))
+            self.assertEqual((title, [k for k, _, _ in items]), ("VM", [str(i) for i in range(1, 15)]))
+            self.assertEqual(items[-2][1:], ("指定資料夾（GPU 管理員不用 sudo 讀寫同事的檔案）、放入資料", g.vm_export))
             before = self.out()
             with patch("builtins.input", side_effect=["13", "3", ""]):      # 13, then 3 (the status), then leave
                 g.vm_role()

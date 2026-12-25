@@ -101,8 +101,24 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"gpu": "R2.2.7", "claude": "R2.2.6", "jump": "R2.2.4",
+            self.assertEqual(meta["release"], {"gpu": "R2.3.0", "claude": "R2.2.6", "jump": "R2.3.0",
                                                "build": "R2.2.4"}.get(role, "R2.2.2"))
+            # R2.3.0：直連只放進跳板包和 GPU 包；Switch、build、Claude 包和以前的相同，不認得兩個新代碼
+            script = "claude-side.py" if role in ("jump", "claude") else "gpu-side.py"
+            direct = role in ("jump", "gpu")
+            for name in ("DIRECT_USER", "direct_account", "journal_tail"):
+                self.assertEqual(hasattr(mod, name), direct, (role, name))
+            self.assertEqual({"DKEY", "DIRECT"} <= set(mod.CODE_NAMES), direct, role)
+            for word in ("直連", "tp-direct", "tp-entry@", "DKEY"):
+                self.assertEqual(word in (kit/script).read_text(encoding="utf-8"),
+                                 direct and not (role == "gpu" and word == "tp-entry@"), (role, word))
+            for name in ("jp_direct", "direct_sshd", "entry_start", "jp_move"):
+                self.assertEqual(hasattr(mod, name), role == "jump", (role, name))
+            for name in ("gpu_direct", "direct_connect", "direct_drop_switch", "vm_admin_keys"):
+                self.assertEqual(hasattr(mod, name), role == "gpu", (role, name))
+            self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("tp-*@*") if "entry" in f.name or "direct" in f.name},
+                             {"jump": {"claude-side/systemd/tp-entry@.socket", "claude-side/systemd/tp-entry@.service"},
+                              "gpu": {"host/systemd/tp-direct@.service"}}.get(role, set()))
             if role in ("switch", "gpu", "build"):
                 # 補齊 Docker、建置前檢查只放進 build 包；Switch 包和 R2.2.2 相同
                 for name in ("build_ready", "build_base_ready", "build_site_ok", "BUILD_SITES"):
