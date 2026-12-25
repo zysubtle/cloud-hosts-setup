@@ -580,8 +580,9 @@ class Rehearsal:
         verify("direct: moving a colleague is refused while the connection is down",
                "維持經 Switch，沒有變更" in out and "path" not in jump_state()["users"]["one"] and self.works("one"))
         self.egress=G
-        out=call("gpu",["7","2",code,"y","",""])
-        verify("direct: both connections up",out.count("連上跳板機了")==2 and set(self.links)=={"users","admin"})
+        out=call("gpu",["7","2",code,"",""])        # the same code again: nothing to change, only connect again
+        verify("direct: both connections up",out.count("連上跳板機了")==2 and set(self.links)=={"users","admin"}
+               and "和這台現在的設定相同，不用換" in out)
         verify("direct: the jump sees both, and the GPU host's own key",
                all(x in call("jump",["13","",""]) for x in ("主機金鑰是 GPU 伺服器的","同事用的連線：連上了")))
         verify("direct: all 78 colleague ports and the admin port listen on the jump's loopback only",

@@ -1,0 +1,30 @@
+# GPU 伺服器：換直連的設定，連不上就自動換回原來的。由 gpu-side.py 的「直連」安裝、啟動。
+# 和管理員的 SSH 連線、gpu-side.py 都分開：那邊斷線、結束了，這裡照樣做完（步驟見 tp-direct-change.py 開頭的說明）。
+# 做到一半被停掉或重新開機，會再啟動、接著做；沒有變更要做時（下面兩個路徑都不在）不會啟動。
+# 狀態：sudo systemctl status tp-direct-change；記錄：sudo journalctl -u tp-direct-change
+[Unit]
+Description=tp GPU: change the direct connection, undo it if it does not connect
+# 不要排在 tp-direct@ 後面（After=）：連不到跳板機時，那兩條連線一直在重試，systemd 可能永遠等不到它們，就不啟動這一個
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=|/etc/tp-direct/request
+ConditionPathExists=|/etc/tp-direct/change.json
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /srv/tp-vm/tp-direct-change.py
+Restart=on-failure
+RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM
+RestartSec=5
+# 只寫得了直連的設定和單元檔，也沒有動網路設定（WireGuard、路由、防火牆）的權限。連線不在這裡連，由 tp-direct@ 連
+ProtectSystem=strict
+ReadWritePaths=/etc/tp-direct /etc/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

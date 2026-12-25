@@ -92,6 +92,7 @@ class Machine:
             verb, units = cmd[1], [x for x in cmd[2:] if not x.startswith("-")]
             if verb == "is-active":
                 return done(cmd, 0 if units[-1] in self.active else 3)
+            assert "tp-direct-change.service" not in units, "這裡沒有換設定的服務：用 direct_change.py 的 Host"
             if verb == "reload":
                 return done(cmd, self.reload_rc, "", "Job for ssh.service failed." if self.reload_rc else "")
             for u in units:
@@ -906,32 +907,12 @@ class Direct(unittest.TestCase):
         self.assertNotIn("switch_off", g.load_state())
         self.assertIn("tp-vm-proxy@2299.socket", h.active)
 
-    def test_kit_update(self):
-        """換新版的設定包：直連的服務改了才換、才重新連線；跳板機的位址照這台現在的設定。"""
-        h = self.gpu()
-        g, st = h.m, self.connected(h)
-        unit = h.path("/etc/systemd/system/tp-direct@.service")
-        want = unit.read_text()
-        self.assertEqual([x[1] for x in g.gpu_kit_plan(st)[0]], [])
-        unit.write_text(want.replace("RestartSec=10", "RestartSec=30"))
-        h.cmds.clear()
-        with patch.object(g, "gpu_status"):
-            self.assertIsNone(h.call(lambda: g.gpu_kit(st), "y")[1])
-        self.assertEqual(unit.read_text(), want)
-        self.assertEqual([x for x in h.cmds if "restart" in x],
-                         ["systemctl restart tp-direct@users.service", "systemctl restart tp-direct@admin.service"])
-        unit.write_text("# another note\n" + want)
-        h.cmds.clear()
-        with patch.object(g, "gpu_status"):
-            h.call(lambda: g.gpu_kit(st), "y")
-        self.assertEqual([x for x in h.cmds if "restart" in x], [])
-
     def test_remove_from_the_host(self):
         """移除直連、remove gpu：沒有設定過就沒有這一項；移除後不留金鑰、設定、服務和帳號。"""
         h = self.gpu()
         g = h.m
         self.assertEqual(g.direct_remove_items(), [])
-        self.assertEqual(g.direct_kit_files(), [])
+        self.assertEqual(g.gpu_kit_plan({})[0], [])
         for run in (lambda st: h.call(lambda: g.direct_drop(st), "y")[1], lambda st: h.call(g.direct_remove_items()[0][1])[1]):
             st = self.connected(h)
             h.accounts.add("tp-direct")
@@ -1032,25 +1013,6 @@ class Direct(unittest.TestCase):
         self.assertEqual((data["server"], data["port"]), ("172.31.251.2", 2222))
         jump = self.state("two", path="direct", switch=False)
         self.assertIsNone(self.jump.call(lambda: c.check_access_identity(jump, data))[1])
-
-    def test_connect_to_another_jump(self):
-        """一次只連一台跳板機：換成另一台時先說明後果，預設不換；同一台換了位址或金鑰時照原來的做。"""
-        h = self.gpu()
-        g, st = h.m, self.connected(h)
-        before = tree(h.root/"etc")
-        self.d["hostkey"], mine = key(), self.d["hostkey"]
-        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump="100.64.3.99"), "")
-        self.assertIsNone(why)
-        self.assertIn(f"現在連的是另一台跳板機 {JUMP}", out)
-        self.assertEqual((tree(h.root/"etc"), st["direct"]["jump"]["jump"]), (before, JUMP))
-        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump="100.64.3.99"), "y")
-        self.assertEqual((why, st["direct"]["jump"]["jump"]), (None, "100.64.3.99"))
-        self.assertIn("IPAddressAllow=100.64.3.99 ", h.path("/etc/systemd/system/tp-direct@.service").read_text())
-        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump=JUMP), "y")
-        self.assertNotIn("另一台跳板機", out)
-        self.d["hostkey"] = mine
-        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump=JUMP), "y")
-        self.assertEqual((why, "另一台跳板機" in out), (None, False))
 
     # ---- VM：選單 14 ----
 

@@ -13,7 +13,8 @@ HOST = ["host/" + s for s in (
     "tp-gpu-vm", "vm-firewall.sh", "tp-vm-check.py", "tp-vm-network.xml",
     "cloud-init/meta-data.yaml", "cloud-init/network-config.yaml", "cloud-init/user-data.yaml",
     "systemd/tp-vm-guard.service", "systemd/tp-vm-guard.timer", "systemd/tp-vm-proxy@.service",
-    "systemd/tp-vm-proxy@.socket", "systemd/tp-direct@.service")]
+    "systemd/tp-vm-proxy@.socket", "systemd/tp-direct@.service",
+    "tp-direct-change.py", "systemd/tp-direct-change.service")]
 BASE = ["container/" + s for s in ("Dockerfile.base", "entrypoint.sh", "sshd_config",
                                     "requirements.txt", "requirements-extra.txt")]
 VM = BASE + ["container/" + s for s in (
@@ -30,9 +31,10 @@ ROLES = {
     "build": ["gpu-side.py"] + BASE,
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
-# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles. The Switch
-# archive stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6.
-RELEASE = {role: {"gpu": "R2.3.1", "claude": "R2.2.6", "jump": "R2.3.1", "build": "R2.2.4"}.get(role, "R2.2.2")
+# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles; R2.3.2 changes
+# only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4, the Claude
+# archive to R2.2.6, the jump archive to R2.3.1.
+RELEASE = {role: {"gpu": "R2.3.2", "claude": "R2.2.6", "jump": "R2.3.1", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -76,8 +78,12 @@ DIRECT_ONLY_LINES = (
     "    if direct_status():                 # 只在 GPU 角色包：直連的狀態；Switch 的入口已經停用時不用看轉送埠\n"
     "        return\n",
     "    files += direct_kit_files()         # 只在 GPU 角色包：直連的服務\n",
-    '    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：直連的服務改了（兩條連線會斷一次）\n'
-    "        direct_restart()\n",
+    # R2.3.2: a changed service goes through tp-direct-change, like any other change of the direct connection
+    '    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：直連的服務改了\n'
+    '        say("  - 直連的服務改了：先試，再重新連線（同事和管理員的直連會斷一次）；連不上就自動換回原來的")\n',
+    "    stale = direct_kit_apart(stale, code)           # 只在 GPU 角色包：直連的服務改了的話最後才換\n",
+    '    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：和換直連的設定一樣，連不上會換回來\n'
+    "        direct_kit_unit(st)\n",
     "    direct_switch_off(st)       # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡\n",
     '        ("14", "登入這台 VM 的管理員公開金鑰（加入、移除：換管理員時用）", vm_admin_keys),\n',
     '    say("（只走直連的同事沒有在 Switch 登記過，不用請 Switch 的管理員移除）")\n',
@@ -177,6 +183,20 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
 5. 在 VM 選 1 貼上跳板給的 `APPLY`。`GRANT`：走直連的直接交給跳板管理員，經 Switch 的先交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+
+## R2.3.2 的變動
+
+改直連的設定時，連不上會自動換回原來的。貼上另一個 `DIRECT`、換金鑰，或選 6 時直連的服務有改，都由這台的服務 `tp-direct-change` 在背景做：
+
+1. 先試：原來的兩條連線不動，用新的設定另外登入跳板機。登入不了就到此為止，什麼都沒有變。
+2. 再換：兩條都登入、在跳板機上開好每一個埠、維持 20 秒，才覆寫原來的設定和金鑰。
+3. 沒連上就換回原來的設定、重新連線。原來的也連不回去時會直接說恢復失敗，並輪流試兩組，哪一組先連上就留下哪一組。
+
+你的 SSH 連線斷了、腳本停了，或這台重新開機，它都會自己做完，不用人守著。通常一兩分鐘，最多約 6 分鐘；再登入一次、執行腳本就會印出結果。第一次設定直連和以前一樣。只動 `/etc/tp-direct` 和直連的服務，不動 VPN（例如 WireGuard）、路由、防火牆、VM 和容器。
+
+已部署的：宿主機和 VM 都換上這個包（兩邊要同一版）。從 R2.3.1 或 R2.3.0 換來時，宿主機選 6、VM 選 12 都會說不用做什麼，正在用的直連不會中斷。跳板機照用 R2.3.1 的包。跳板機要換 IP 或 SSH 埠時，請對方等這台說換好了，再關掉原來的。
+
+步驟見 `手冊-GPU伺服器.md` 的「換設定時，連不上會自動換回來」。
 
 ## R2.3.1 的變動
 
@@ -420,6 +440,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.3.1 distribution: GPU and jump R2.3.1, Claude R2.2.6, build"
-          " R2.2.4, Switch R2.2.2)."
+    print(f"Created {len(ROLES)} independent archives (R2.3.2 distribution: GPU R2.3.2, jump R2.3.1, Claude R2.2.6,"
+          " build R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")
