@@ -113,13 +113,14 @@ class Rehearsal:
         self.feedback=[]
         self.entries={}          # tp-entry@<port>.socket on the jump: the real systemd-socket-proxyd
         self.links={}            # tp-direct@<kind> on the GPU host: the real ssh
+        self.stations={}         # the sshd of each machine
         self.egress=G
         self.vm_ports={}
 
     def station(self,role):
         d=self.machines[role]
         lab.run(["/usr/sbin/sshd","-t","-f",d/"sshd_config"])
-        return lab.launch("server-"+role,["/usr/sbin/sshd","-D","-e","-f",d/"sshd_config"])
+        self.stations[role]=lab.launch("server-"+role,["/usr/sbin/sshd","-D","-e","-f",d/"sshd_config"])
 
     def tunnel(self,action,name):
         current=self.tunnels.get(name)
@@ -147,7 +148,7 @@ class Rehearsal:
             f"ListenAddress {J}\nPort {self.ports['direct']}\nHostKey {d}/hostkey\nPidFile {d}/pid-direct\n"
             "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nStrictModes yes\n"
             f"UsePAM no\nUseDNS no\nAuthorizedKeysFile none\nInclude {d}/etc/ssh/sshd_config.d/00-tp-direct.conf\n")
-        self.direct_sshd=lab.launch("server-direct",["/usr/sbin/sshd","-D","-e","-f",self.direct_conf])
+        self.stations["direct"]=self.direct_sshd=lab.launch("server-direct",["/usr/sbin/sshd","-D","-e","-f",self.direct_conf])
 
     def direct_sessions(self):
         """sshd processes of connections to the direct station (never those of any other sshd here)."""
@@ -269,8 +270,10 @@ class Rehearsal:
                             ports=[int(x[9:14]) for x in cmd if re.fullmatch(r"tp-entry@\d{5}\.socket",x)]
                             return result(cmd,rc=max([self.entry(cmd[1],x) for x in ports] or [0]))
                         if cmd[0]=="systemctl":
-                            if role=="jump" and cmd[1]=="reload" and hasattr(self,"direct_sshd"):
-                                os.kill(self.direct_sshd.pid,1)          # the real sshd reads its files again
+                            running=[self.stations[x] for x in ("jump","direct") if x in self.stations]
+                            if role=="jump" and cmd[1]=="reload" and running:
+                                for x in running:
+                                    os.kill(x.pid,1)                     # the real sshd reads its files again
                                 time.sleep(.4)
                             if role=="jump" and cmd[1] in ("stop","disable") and len(cmd)>3 and "tp-tunnel@" in cmd[-1]:
                                 for x in cmd[3:]:
@@ -366,16 +369,21 @@ class Rehearsal:
 
     def perform(self):
         call=self.manage
-        jump=emitted(call("jump",["127.0.0.1","127.0.0.1","y",""],3),"JUMP")
+        out=call("jump",[""],3)
+        verify("jump: the first question is the route, and Enter changes nothing",
+               "走哪條路線" in out and "還沒選路線" in out
+               and json.loads((self.machines["jump"]/"var/lib/tp-gpu-setup/jump.json").read_text())=={"done":[],"profile":"TPGPU1"}
+               and not (self.machines["jump"]/"etc").exists())
+        jump=emitted(call("jump",["2","127.0.0.1","127.0.0.1","y",""],3),"JUMP")
         verify("JUMP from menu and stop pending SWITCH",True)
-        second=call("jump",[""],3)
+        second=call("jump",["",""],3)
         verify("same JUMP after restart before receiving SWITCH",codes(second,"JUMP")==[jump])
         call("switch",[""],3)
         sw=emitted(call("switch",[jump,"y",S,"",""]),"SWITCH")
         assert emitted(call("switch",["6",""]),"SWITCH")==sw
         verify("Switch menu 6 reproduces SWITCH",True)
         self.station("switch")
-        call("jump",[sw,"y",J,"","n"],3)
+        call("jump",["",sw,"y",J,"","n"],3)
         site=emitted(call("jump",[J,"","y",""]),"SITE")
         verify("jump resumes after SITE confirmation was deferred",
                emitted(call("jump",["8","y",""]),"SITE")==site)
@@ -505,10 +513,9 @@ class Rehearsal:
     def works(self,*names):
         return all(self.colleague(n).stdout=="REHEARSAL-OK" for n in names)
 
-    def direct(self,identities):
-        call=self.manage
-        gpu,jump=self.machines["gpu"],self.machines["jump"]
-        jump_state=lambda:json.loads((jump/"var/lib/tp-gpu-setup/jump.json").read_text())
+    def gpu_station(self):
+        """The GPU host as it was left by its own setup through the Switch, with its sshd and one administrator's key."""
+        gpu=self.machines["gpu"]
         shutil.copy(self.roles["gpu"]/"host/vm-firewall.sh",gpu/"srv/tp-vm/vm-firewall.sh")
         ufw=gpu/"bin/ufw"                      # only its presence matters here: gpu_host() answers for it
         ufw.write_text("#!/bin/sh\nexit 99\n")
@@ -524,6 +531,21 @@ class Rehearsal:
         self.station("gpu")
         (gpu/"var/lib/tp-gpu-setup/gpu.json").write_text(json.dumps({"profile":"TPGPU1","switch_ip":S,"vpn_server":G,
             "done":["check","packages","vfio","vfio_ok","network","switch_ip","guard","reserve","image","vm","handoff"]}))
+
+    def admin(self,keyfile,target=26022):
+        """An administrator logs in to the GPU host through the jump's admin port."""
+        known=self.w/"known-admin"
+        known.write_text("tp-gpu-host "+" ".join((self.machines["gpu"]/"hostkey.pub").read_text().split()[:2])+"\n")
+        return lab.run(["/usr/bin/ssh","-F","none","-p",target,"-i",keyfile,"-oIdentitiesOnly=yes","-oIdentityAgent=none",
+                        "-oHostKeyAlias=tp-gpu-host",f"-oUserKnownHostsFile={known}","-oGlobalKnownHostsFile=/dev/null",
+                        "-oStrictHostKeyChecking=yes","-oBatchMode=yes","-oConnectTimeout=8","127.0.0.1",
+                        "printf ADMIN-OK"],check=False)
+
+    def direct(self,identities):
+        call=self.manage
+        gpu,jump=self.machines["gpu"],self.machines["jump"]
+        jump_state=lambda:json.loads((jump/"var/lib/tp-gpu-setup/jump.json").read_text())
+        self.gpu_station()
         self.direct_station()
 
         # Two codes, the GPU host first
@@ -565,13 +587,7 @@ class Rehearsal:
         verify("direct: all 78 colleague ports and the admin port listen on the jump's loopback only",
                all(self.listening(26222+i) for i in range(78)) and self.listening(26022)
                and not self.listening(26222,J) and not self.listening(26022,J))
-        known=self.w/"known-admin"
-        known.write_text("tp-gpu-host "+" ".join((gpu/"hostkey.pub").read_text().split()[:2])+"\n")
-        def admin(keyfile,target=26022):
-            return lab.run(["/usr/bin/ssh","-F","none","-p",target,"-i",keyfile,"-oIdentitiesOnly=yes","-oIdentityAgent=none",
-                            "-oHostKeyAlias=tp-gpu-host",f"-oUserKnownHostsFile={known}","-oGlobalKnownHostsFile=/dev/null",
-                            "-oStrictHostKeyChecking=yes","-oBatchMode=yes","-oConnectTimeout=8","127.0.0.1",
-                            "printf ADMIN-OK"],check=False)
+        admin=self.admin
         verify("direct: admin login to the GPU host through the jump",admin(gpu/"admin").stdout=="ADMIN-OK")
         verify("direct: a colleague's key does not open the GPU host",
                admin(self.w/"home-one/.ssh/tp_gpu_ed25519").returncode!=0)
@@ -693,7 +709,7 @@ class Rehearsal:
                and not self.listening(2222,G) and self.works("one","two","three"))
         out=call("gpu",["3","4","1","" ])
         verify("direct: the Switch items explain themselves, the check still passes",
-               out.count("Switch 的入口已經停用")>=3 and out.count("連上跳板機了")==2)
+               out.count("這台不使用 Switch")>=3 and out.count("連上跳板機了")==2)
         out=call("jump",["5","",""])
         verify("direct: check without a Switch",out.count("經直連通到他的容器")==3 and "！" not in out)
         out=call("jump",[""])

@@ -101,7 +101,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"gpu": "R2.3.0", "claude": "R2.2.6", "jump": "R2.3.0",
+            self.assertEqual(meta["release"], {"gpu": "R2.3.1", "claude": "R2.2.6", "jump": "R2.3.1",
                                                "build": "R2.2.4"}.get(role, "R2.2.2"))
             # R2.3.0：直連只放進跳板包和 GPU 包；Switch、build、Claude 包和以前的相同，不認得兩個新代碼
             script = "claude-side.py" if role in ("jump", "claude") else "gpu-side.py"
@@ -112,9 +112,9 @@ class Audit(unittest.TestCase):
             for word in ("直連", "tp-direct", "tp-entry@", "DKEY"):
                 self.assertEqual(word in (kit/script).read_text(encoding="utf-8"),
                                  direct and not (role == "gpu" and word == "tp-entry@"), (role, word))
-            for name in ("jp_direct", "direct_sshd", "entry_start", "jp_move"):
+            for name in ("jp_direct", "direct_sshd", "entry_start", "jp_move", "jp_route"):
                 self.assertEqual(hasattr(mod, name), role == "jump", (role, name))
-            for name in ("gpu_direct", "direct_connect", "direct_drop_switch", "vm_admin_keys"):
+            for name in ("gpu_direct", "direct_connect", "direct_drop_switch", "vm_admin_keys", "no_switch", "direct_guard"):
                 self.assertEqual(hasattr(mod, name), role == "gpu", (role, name))
             self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("tp-*@*") if "entry" in f.name or "direct" in f.name},
                              {"jump": {"claude-side/systemd/tp-entry@.socket", "claude-side/systemd/tp-entry@.service"},
@@ -440,8 +440,10 @@ class Audit(unittest.TestCase):
             self.assertIsNotNone(g.server_error(bad))
         addr = "172.22.0.6"
         g.ROLE = g.STATE_NAME = "gpu"
-        with patch.object(g,"ask",return_value=addr),patch.object(g,"local_ipv4s",return_value=[addr]),patch.object(g,"yes",return_value=True):
+        with patch.object(g,"ask",return_value=addr),patch.object(g,"local_ipv4s",return_value=[addr]),patch.object(g,"yes",return_value=True), \
+             patch.object(g,"choose",return_value="2") as route:         # a new host is asked for its path first
             g.configure_server({})
+        self.assertEqual(route.call_count,1)
         self.assertEqual(g.load_state()["vpn_server"],addr)
         self.assertEqual(os.stat(g.state_file("gpu")).st_mode & 0o777,0o600)
         text = g.kit_text("host/systemd/tp-vm-proxy@.socket",[("@TP_VPN_ADDR@",g.SERVER)])

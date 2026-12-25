@@ -30,9 +30,9 @@ ROLES = {
     "build": ["gpu-side.py"] + BASE,
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
-# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 changes the GPU and jump roles. The Switch archive
-# stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6.
-RELEASE = {role: {"gpu": "R2.3.0", "claude": "R2.2.6", "jump": "R2.3.0", "build": "R2.2.4"}.get(role, "R2.2.2")
+# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles. The Switch
+# archive stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6.
+RELEASE = {role: {"gpu": "R2.3.1", "claude": "R2.2.6", "jump": "R2.3.1", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -63,7 +63,14 @@ EXPORT_ONLY_LINES = (
 DIRECT_ONLY_BLOCK = ("# ==== 直連的代碼和帳號", "# " + "=" * 70 + "\n# VM（tp-gpu-vm）\n")
 DIRECT_ONLY_LINES = (
     '        ("7", "直連（這台主動連到跳板機，不經 Switch）", lambda: gpu_direct(st)),\n',
-    "    direct_switch_off(st)               # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡\n",
+    # R2.3.1: a first installation that never had a Switch
+    "    if no_switch(st):                   # 只在 GPU 角色包：從頭就不使用 Switch 時，沒有 VPN 位址要填\n"
+    "        return\n",
+    "    direct_next(st)                     # 只在 GPU 角色包：從頭就不使用 Switch、還沒設定直連時提醒\n",
+    "    if direct_switch_off(st, again):    # 只在 GPU 角色包：不使用 Switch 時，第一次設定跳過，之後停在這裡\n"
+    "        return\n",
+    "    if direct_guard(st):                # 只在 GPU 角色包：不使用 Switch 時不裝轉送埠\n"
+    "        return\n",
     "    st = direct_firewall(st)            # 只在 GPU 角色包：Switch 的入口已經停用時 SWITCH_IP 是 none\n",
     "    direct_vm_hint(st)                  # 只在 GPU 角色包：設定了直連時的寫法\n",
     "    if direct_status():                 # 只在 GPU 角色包：直連的狀態；Switch 的入口已經停用時不用看轉送埠\n"
@@ -73,9 +80,23 @@ DIRECT_ONLY_LINES = (
     "        direct_restart()\n",
     "    direct_switch_off(st)       # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡\n",
     '        ("14", "登入這台 VM 的管理員公開金鑰（加入、移除：換管理員時用）", vm_admin_keys),\n',
-    '    say("  （走直連的同事，或已經不使用 Switch：直接交給跳板機的管理員，跳過第 1 步。對方給申請碼時會說走哪條路線）")\n',
     '    say("（只走直連的同事沒有在 Switch 登記過，不用請 Switch 的管理員移除）")\n',
     "    items += direct_remove_items()      # 只在 GPU 角色包：直連的服務、金鑰和帳號\n")
+# Wording in shared functions that names both paths since R2.3.1: (new, old). render() puts the old one back in the
+# Switch and build archives.
+DIRECT_ONLY_TEXT = (
+    ('"跳板機的管理員；經 Switch 的同事，先給 Switch 的管理員登記")\n'
+     '    say("接下來看這位同事走哪條路線（跳板機的管理員給申請碼時會說）：")\n'
+     '    say("  - 直連：直接交給跳板機的管理員，在跳板機上選「開通同事」貼上，會產生連線碼給"\n'
+     """        f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")\n"""
+     '    say("  - 經 Switch：先交給 Switch 的管理員，在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）；"\n'
+     '        "登記好後再轉給跳板機的管理員。")\n',
+     '"Switch 的管理員，再轉給跳板機的管理員")\n'
+     '    say("接下來：")\n'
+     '    say("  1. 交給 Switch 的管理員：在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）。")\n'
+     '    say("  2. Switch 的管理員登記好後，把開通碼轉給跳板機的管理員：對方在跳板機上選「開通同事」貼上，會產生連線碼給"\n'
+     """        f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")\n"""),
+    ("不用重建；{why}。下面是新的開通碼：", "不用重建；{why}。Switch 要用下面的開通碼登記："))
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -88,22 +109,39 @@ COMMANDS = {
 CARDS = {
     "jump": """## 第一次交接
 
+上方指令先問這台到 GPU 伺服器走哪條路線。路線設定好以前，再執行一次可以改選。
+
+**1　直連（不需要 Switch）**
+
+1. 請 GPU 伺服器的管理員先產生 `DKEY`（那台要先換上 R2.3.1 的包）。還沒拿到時按 Enter 離開，重跑同一指令會從這裡繼續。
+2. 填這台跳板看到的 Claude 伺服器來源（向網管核對），貼上 `DKEY`，再填 GPU 伺服器連到這台用的公開 IP 和 SSH 埠。印出 `DIRECT`：先在雲端防火牆開放 GPU 伺服器的出口 IP，再交給 GPU 管理員。
+3. 填 Claude 伺服器連到本跳板要用的位址和 SSH 埠。確認無誤後只把 `SITE` 交給 Claude 管理員。進入選單後，8 重印 `SITE`；13 看兩條連線有沒有連上，也可以重印 `DIRECT`。
+4. 兩條都連上以後，選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員，對方把 `GRANT` 直接交回來。選 2 核實後只把 `ACCESS` 交給本人。GPU 伺服器上原本就有容器的同事，要用原來的名稱登記，才會接回自己的容器。
+
+**2　經 Switch**
+
 1. 先填這台跳板看到的 Claude 伺服器來源，再填 Switch 看到的跳板出口。兩項都要向網管核對。把 `JUMP` 單獨交給 Switch 管理員。等候期間可按 Enter 離開，重跑同一指令會再顯示原碼。
 2. 收到 `SWITCH` 後，向對方核對主機指紋。接著填 Claude 伺服器連到本跳板要用的位址和 SSH 埠。確認無誤後只把 `SITE` 交給 Claude 管理員。進入選單後，7 重印 `JUMP`，8 重印 `SITE`。
 3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
 
 選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
 
+## R2.3.1 的變動
+
+全新的跳板機第一次設定時可以直接選直連，全程不需要 Switch、`JUMP` 和 `SWITCH`；做完的設定和停用 Switch 以後的跳板機相同，之後也可以再加上 Switch（選 9）。只有直連時，選單不列出只和 Switch 有關的項目。
+
+已經設定好的跳板機：獨立解壓這個包，執行上方指令一次。不會問路線，現有的同事、通道和代碼都不變。
+
 ## R2.3.0 的變動
 
-新增「直連」（選 13）：GPU 伺服器主動用 SSH 連到這台，同事和管理員的連線沿著它進來，不經 Switch 和 VPN。預設不啟用；同事一位一位換，隨時可以換回 Switch，兩種路線可以同時用。
+新增「直連」（選 13）：GPU 伺服器主動用 SSH 連到這台，同事和管理員的連線沿著它進來，不經 Switch 和 VPN。不設定就和以前一樣；同事一位一位換，隨時可以換回 Switch，兩種路線可以同時用。
 
 已部署的跳板機：獨立解壓這個包，執行上方指令一次，選單多一項 13。現有的同事、通道和代碼都不變，不用重貼任何代碼。
 
 - 和 GPU 管理員交換兩個代碼，順序是 GPU 伺服器先：對方產生 `DKEY`（直連金鑰碼）→ 這台選 13、再選 1 貼上，回傳 `DIRECT`（直連碼）。先在雲端防火牆開放 GPU 伺服器的出口 IP 連到這台的 SSH 埠。
 - 這台新增帳號 `tp-direct`：只接受那兩把金鑰、只能從登記的 IP 登入、只能在這台的 127.0.0.1 開固定的埠；不能開 shell、執行指令，也不能從這台連往任何地方。設定寫在 `/etc/ssh/sshd_config.d/00-tp-direct.conf`，套用前比對其他帳號的有效設定，有不同就還原。
 - 換某位同事的路線時，他正在執行的 `tp run` 會中斷，`tp bg` 不受影響；入口埠、連線碼和 Claude 伺服器上的設定都不變。
-- 全部同事都換成直連以後，才選「停用 Switch」。停用前先做一份這台的雲端快照：這一版重新設定跳板機時仍然要貼 Switch 碼。
+- 全部同事都換成直連以後，才選「停用 Switch」。停用前先做一份這台的雲端快照：這台壞了時用它還原，同事不用重新開通。
 
 步驟見 `手冊-跳板機.md` 的「直連」。
 
@@ -134,18 +172,30 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 """,
     "gpu": """## 宿主機、VM 與首位同事
 
-1. 開始前核對可用主控台、GPU 作業停機時段、磁碟、KVM、IOMMU 和 VM 管理公鑰。和 Switch 管理員確認同一個 GPU 宿主機 VPN 私網 IPv4，VM 也填此值。把構建機的 `tp-gpu-base.tar.gz` 放在管理帳號家目錄，和安裝目錄分開，核對 SHA-256。
-2. 若選「現在偵測」，等出現等待訊息，通知 Switch 管理員在 3 分鐘內選 5。核對實際來源才確認。宿主機重啟後回到本目錄重跑原指令。宿主機選單 2 可再看進入 VM 的指令。
+1. 開始前核對可用主控台、GPU 作業停機時段、磁碟、KVM、IOMMU 和 VM 管理公鑰。第一次執行先選路線，宿主機和 VM 選一樣的：選直連時不需要 Switch 和 VPN 位址；經 Switch 時，和 Switch 管理員確認同一個 GPU 宿主機 VPN 私網 IPv4，VM 也填此值。把構建機的 `tp-gpu-base.tar.gz` 放在管理帳號家目錄，和安裝目錄分開，核對 SHA-256。
+2. 經 Switch 時，若選「現在偵測」，等出現等待訊息，通知 Switch 管理員在 3 分鐘內選 5。核對實際來源才確認。選直連時沒有這一步，做完後選 7 接上跳板機（見下面 R2.3.1 的變動）。宿主機重啟後回到本目錄重跑原指令。宿主機選單 2 可再看進入 VM 的指令。
 3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
-5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+5. 在 VM 選 1 貼上跳板給的 `APPLY`。`GRANT`：走直連的直接交給跳板管理員，經 Switch 的先交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+
+## R2.3.1 的變動
+
+可以和全新的跳板機、全新的 Claude 伺服器搭配，從頭就只用直連，不需要 Switch。
+
+- 已部署的宿主機和 VM：換上這個包就好，不會問路線。VM、容器、檔案、防火牆和這台的 VPN（例如 WireGuard）都不動。宿主機選 7、再選 1 產生 `DKEY` 交給新的跳板機，收到 `DIRECT` 後選 2 貼上，兩條都要連上。
+- 原本就有容器的同事用原來的名稱登記。在 VM 選 1 貼上 `APPLY` 時會問是否換成新的金鑰，核對指紋後選 y：容器和檔案都留著，原來的金鑰馬上失效。名稱不同會變成另一個空的容器。
+- 一次只連一台跳板機：已經連著另一台時，貼上新的 `DIRECT` 會先提醒，預設不換。
+- 還沒換過去的同事，經原來的 Switch 照常使用。沒有人經 Switch 以後，選 7、再選 3 關掉它的入口。
+- 全新的宿主機和 VM：第一次執行時選直連，不問 VPN 位址、不找 Switch 的來源 IP，也不裝轉送埠。
+
+已經是 R2.3.0 的，宿主機選 6、VM 選 12 都會說不用做什麼。步驟見 `手冊-GPU伺服器.md` 的「直連」。
 
 ## R2.3.0 的變動
 
-新增「直連」（宿主機選 7）：這台主動用兩條 SSH 連到跳板機，一條給同事用，一條只給管理員登入這台用，不經 Switch 和 VPN。預設不啟用；設定時不動 VM、容器和防火牆，經 Switch 的同事照常使用。VM 選單新增 14：加入、移除登入 VM 的管理員公開金鑰，換管理員時不用重建 VM。
+新增「直連」（宿主機選 7）：這台主動用兩條 SSH 連到跳板機，一條給同事用，一條只給管理員登入這台用，不經 Switch 和 VPN。不設定就和以前一樣；設定時不動 VM、容器和防火牆，經 Switch 的同事照常使用。VM 選單新增 14：加入、移除登入 VM 的管理員公開金鑰，換管理員時不用重建 VM。
 
 - 和跳板機的管理員交換兩個代碼，順序是這台先：選 7、再選 1 產生 `DKEY`（直連金鑰碼）→ 對方回傳 `DIRECT`（直連碼）→ 這台選 2 貼上。這台要連得到跳板機的公網 IP 和 SSH 埠。
-- 同事都換成直連、跳板機停用 Switch 以後，這台才選 3「停用 Switch 的入口」：停掉轉送埠，防火牆改成這些埠不接受任何連線。之後這台不需要 VPN 位址，可以和公司內網隔離。
+- 沒有同事經 Switch 以後，這台才選 3「停用 Switch 的入口」：停掉轉送埠，防火牆改成這些埠不接受任何連線。之後這台不需要 VPN 位址，可以和公司內網隔離。
 
 已部署的：宿主機和 VM 都換上這個包（做法和 R2.2.6 的相同，兩邊要同一版）。宿主機選 6 會列出換上新的 `vm-firewall.sh` 和「防火牆的規則改了：重新套用」：改的只有腳本，算出來的規則和原來一樣，連線不會中斷。VM 選 12 會說不用做什麼。不用重建映像、不用重新啟動 VM 或容器。
 
@@ -304,6 +354,8 @@ def render(rel, role):
         text = cut(text, *DIRECT_ONLY_BLOCK)
         for line in DIRECT_ONLY_LINES:
             text = once(text, line, "")
+        for new, old in DIRECT_ONLY_TEXT:
+            text = once(text, new, old)
     if rel == "claude-side.py":
         # Omit entire functions on the opposite side. Markers are checked by index().
         text = cut(text, "def detect_role(", "def main(argv):")
@@ -368,6 +420,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.3.0 distribution: GPU and jump R2.3.0, Claude R2.2.6, build"
+    print(f"Created {len(ROLES)} independent archives (R2.3.1 distribution: GPU and jump R2.3.1, Claude R2.2.6, build"
           " R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

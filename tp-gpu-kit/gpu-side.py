@@ -1405,6 +1405,8 @@ def configure_server(st):
     if TEST and os.environ.get("TP_TEST_SERVER"):
         SERVER = os.environ["TP_TEST_SERVER"]
         return
+    if no_switch(st):                   # 只在 GPU 角色包：從頭就不使用 Switch 時，沒有 VPN 位址要填
+        return
     if not value or SET_SERVER:
         first = ask("GPU 伺服器在 VPN 上的私網 IPv4（各後端角色必須相同）", check=server_error)
         if ROLE == "gpu" and first not in local_ipv4s():
@@ -1652,6 +1654,7 @@ def gpu_role():
         ("vm", f"建立並啟動 VM {VM_NAME}", gpu_vm),
         ("handoff", "等 VM 開機，印出進 VM 繼續設定的指令", gpu_handoff),
     ])
+    direct_next(st)                     # 只在 GPU 角色包：從頭就不使用 Switch、還沒設定直連時提醒
     mismatch = gpu_server_mismatch()
     if mismatch:
         warn(mismatch + "。")
@@ -1922,7 +1925,8 @@ def check_switch_ip(v):
 
 
 def gpu_switch_ip(st, again=False):
-    direct_switch_off(st)               # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡
+    if direct_switch_off(st, again):    # 只在 GPU 角色包：不使用 Switch 時，第一次設定跳過，之後停在這裡
+        return
     mismatch = gpu_server_mismatch()
     if mismatch:
         raise Fail(mismatch)
@@ -2011,6 +2015,8 @@ def set_shell_vars(path, values):
 
 
 def gpu_guard(st):
+    if direct_guard(st):                # 只在 GPU 角色包：不使用 Switch 時不裝轉送埠
+        return
     busy = ports_in_use()
     if busy:
         raise Fail(f"{PORT_FIRST}–{PORT_LAST} 埠要留給同事的容器（轉送埠；防火牆也會讓這些埠只接受 Switch 連進來），"
@@ -2796,7 +2802,9 @@ def code_summary(kind, d):
         return [f"跳板機：{d['jump']}，SSH 埠 {d['port']}，主機金鑰指紋 {fingerprint(d['hostkey'])}",
                 f"直連帳號：{d['user']}",
                 f"在跳板機本機等連線的埠：同事用從 {d['listen']} 起，管理用 {d['admin']}"]
-    return _code_summary(kind, d)
+    # 上面那一段三個檔案共用、不改它：走直連時通道金鑰用不到，只在這裡換說明
+    return [x.replace("（跳板機上的通道服務用它登入 Switch）", "（經 Switch 時用它登入 Switch，走直連時用不到）")
+            for x in _code_summary(kind, d)]
 
 
 def direct_account():
@@ -2830,6 +2838,7 @@ def journal_tail(unit, n=8):
 # ssh 在每個埠都開好以後才轉到背景，所以服務「active」就是真的連上了；斷線或連不上時每 10 秒重試。
 # 跳板機的管理員把同事都換成直連以後，Switch 的入口（tp-vm-proxy@、防火牆的 SWITCH_IP）可以停用：
 # st["switch_off"]。之後這台不需要 VPN 位址，可以和公司內網隔離。
+# 全新的 GPU 伺服器和 VM 第一次設定時就選直連的話，也是 st["switch_off"]，只是沒有 st["vpn_server"]、st["switch_ip"]。
 DIRECT_DIR = "/etc/tp-direct"
 DIRECT_UNIT = "tp-direct@.service"
 DIRECT_LINKS = (("users", "同事用"), ("admin", "管理用"))
@@ -2850,6 +2859,70 @@ DIRECT_HINTS = [
     (("Connection closed", "Connection reset"),
      "跳板機中斷了連線：可能擋下了這台的出口 IP（例如 fail2ban），或跳板機的 SSH 有問題"),
 ]
+
+
+def no_switch(st):
+    """從頭就不使用 Switch 時回傳 True。全新的 GPU 伺服器或 VM（一步都還沒做）先問走哪條路線；設定過的不問，照原來的。
+    這時 SERVER 只用在兩個地方：印登入 GPU 伺服器的指令，和填開通碼的格式（走直連的同事，跳板機不看它）。"""
+    global SERVER
+    if ROLE not in ("gpu", "vm") or SET_SERVER and not st.get("switch_off"):
+        return False
+    if not st.get("done") and not st.get("vpn_server"):
+        c = choose("跳板機和這台 GPU 伺服器之間走哪條路線？（GPU 伺服器和 VM 要選一樣的）", [
+            ("1", "直連：GPU 伺服器主動用 SSH 連到跳板機，不需要 Switch 和 VPN"),
+            ("2", "經 Switch：Switch 經 VPN 連到 GPU 伺服器")])
+        if c == "q":
+            raise Stop("還沒選路線")
+        if c == "1":
+            st["switch_off"] = 1
+        else:
+            st.pop("switch_off", None)
+        save_state(st)
+    if st.get("vpn_server") or not st.get("switch_off"):
+        return False
+    if SET_SERVER:
+        raise Fail("這台從頭就不使用 Switch，沒有 VPN 位址要設定")
+    SERVER = VM_IP if ROLE == "vm" else next((a for a in local_ipv4s() if a != HOST_VM_IP), VM_IP)
+    return True
+
+
+def direct_next(st):
+    if st.get("switch_off") and not direct_jump(st):
+        say("這台不使用 Switch，要設定直連，同事和管理員才連得進來：選 7，先產生直連金鑰碼交給跳板機的管理員。")
+
+
+def direct_guard(st):
+    """gpu_guard 在不使用 Switch 時的做法：不裝轉送埠 tp-vm-proxy@、不加 ufw 的規則，防火牆不接受任何連到
+    PORT_FIRST–PORT_LAST 的連線；其他的都相同。有使用 Switch 時什麼都不做，回傳 False。"""
+    if not st.get("switch_off"):
+        return False
+    say("接下來會：")
+    say("  - 把 vm-firewall.sh、tp-vm-check.py 放到 /srv/tp-vm（只有 root 能修改）")
+    say(f"  - 寫入 /etc/default/tp-vm-firewall（SWITCH_IP=none：這台的 {PORT_FIRST}–{PORT_LAST} 埠不接受任何連線），"
+        "套用 GPU 伺服器的防火牆")
+    say("  - 安裝 libvirt hook：VM 每次啟動前先套用防火牆、檢查設定")
+    say("  - 啟用 tp-vm-guard.timer：每分鐘檢查一次，有問題就關掉 VM")
+    say("  - 關機時先正常關閉 VM（/etc/default/libvirt-guests 的 ON_SHUTDOWN=shutdown；直通 GPU 的 VM 不能暫停保存）")
+    others = [x for x in domains() if x != VM_NAME]
+    if others:
+        warn(f"libvirt-guests 的設定是整台共用的：這台其他的 VM（{'、'.join(others)}）關機時也會改成正常關閉，"
+             "不再是暫停保存")
+    if not yes("執行？"):
+        raise Stop("選擇先不執行")
+    mkdir("/srv/tp-vm")
+    for f in ("vm-firewall.sh", "tp-vm-check.py"):
+        install_file(os.path.join(KIT, "host", f), f"/srv/tp-vm/{f}")
+    gpu_firewall(st)
+    mkdir("/etc/libvirt/hooks")
+    mkdir("/etc/libvirt/hooks/qemu.d")
+    if install_file(os.path.join(KIT, "host", "tp-gpu-vm"), "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755):
+        run(["systemctl", "restart", "libvirtd"])       # 第一次放 hook 後要重新啟動，libvirt 才會用它
+    for u in ("tp-vm-guard.service", "tp-vm-guard.timer"):
+        install_file(os.path.join(KIT, "host", "systemd", u), f"/etc/systemd/system/{u}")
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "tp-vm-guard.timer"])
+    set_shell_vars("/etc/default/libvirt-guests", {"ON_SHUTDOWN": "shutdown", "SHUTDOWN_TIMEOUT": "120"})
+    return True
 
 
 def direct_unit(kind):
@@ -3002,9 +3075,11 @@ def direct_begin(st):
     save_state(st)
     code_show("DKEY", {"from": v, "users": direct_pub("users"), "admin": direct_pub("admin"), "hostkey": hostkey,
                        "first": PORT_FIRST, "last": PORT_LAST}, "跳板機的管理員")
-    say("請跳板機的管理員在跳板機上執行 claude-side.py，選「直連」的「設定或更新直連」貼上。")
+    say("請跳板機的管理員在跳板機上執行 claude-side.py 貼上：第一次設定的跳板機，路線選「直連」就會問；"
+        "已經設定好的，選「直連」的「設定或更新直連」。")
     if direct_jump(st):
-        say("這台已經有直連碼：對方貼上以後會自己連上，不用再做什麼（對方說跳板機的位址也改了時，再貼他新的直連碼）。")
+        say(f"這台已經設定連到 {direct_jump(st)['jump']}：那台貼上以後會自己連上，不用再做什麼。"
+            "要換成另一台跳板機，或對方說位址改了時，再貼他新的直連碼。")
     else:
         say("對方會回傳一個直連碼：拿到後在這裡選「貼上直連碼」。")
 
@@ -3050,17 +3125,23 @@ def direct_connect(st):
     say("  3. 兩條都開機時自動連上，斷線會自己重連；嚴格核對跳板機的主機金鑰，不符合就不連線。")
     say("不動 VM、容器和防火牆；經 Switch 的同事不受影響。")
     direct_password_warning()
-    if direct_jump(st):
-        say("已經連著的直連會重新連線：沿著管理用的連線登入這台的話會斷線，約 10 秒後再登入一次。")
-    if not yes("執行？"):
-        return
+    old = direct_jump(st)
+    if old and old["hostkey"] != j["hostkey"] and old["jump"] != j["jump"]:
+        warn(f"這台現在連的是另一台跳板機 {old['jump']}。一次只連一台：換過去以後，經原來那台走直連的同事和管理員都會連不上。")
+        if not yes(f"改連到 {j['jump']}？", False):
+            return
+    else:
+        if old:
+            say("已經連著的直連會重新連線：沿著管理用的連線登入這台的話會斷線，約 10 秒後再登入一次。")
+        if not yes("執行？"):
+            return
     direct_write(j)
     st["direct"] = dict(st["direct"], jump=j)
     save_state(st)
     say("連到跳板機…")
     direct_restart()
     if direct_state(st):
-        say("接下來請跳板機的管理員在「直連」選「換某位同事的路線」，先換一位測試的同事。")
+        say("告訴跳板機的管理員連上了。全新的跳板機：接著開通同事；原本經 Switch 的：在「直連」選「換某位同事的路線」，先換一位測試的同事。")
 
 
 def direct_firewall(st):
@@ -3068,9 +3149,14 @@ def direct_firewall(st):
     return dict(st, switch_ip="none") if st.get("switch_off") else st
 
 
-def direct_switch_off(st):
-    if st.get("switch_off"):
-        raise Fail("Switch 的入口已經停用，不用設定這一項。要再用 Switch 的話，先到「直連」選「恢復 Switch 的入口」")
+def direct_switch_off(st, again=True):
+    """不使用 Switch 時停在這裡；第一次設定時（again 是 False）回傳 True，跳過這一步。"""
+    if not st.get("switch_off"):
+        return False
+    if again:
+        raise Fail("這台不使用 Switch，不用設定這一項。以前用過、要再用的話，先到「直連」選「恢復 Switch 的入口」")
+    ok("這台不使用 Switch，不用找")
+    return True
 
 
 def switch_sessions():
@@ -3083,7 +3169,7 @@ def switch_sessions():
 def direct_drop_switch(st):
     """停用 Switch 的入口：轉送埠、防火牆和 ufw 裡允許 Switch 的規則。之後這台可以和公司內網隔離。"""
     if st.get("switch_off"):
-        say("Switch 的入口已經停用。")
+        say("這台已經不使用 Switch。")
         return
     if not direct_jump(st) or not direct_state(st):
         raise Fail("直連要兩條都連上，才能停用 Switch 的入口")
@@ -3094,7 +3180,7 @@ def direct_drop_switch(st):
         warn(f"現在還有 {n} 條經 Switch 進來的連線：停用後會中斷。請先和跳板機的管理員確認同事都換成直連了")
     say(f"接下來會停掉轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST} 並刪除它的單元檔；防火牆改成這些埠不接受任何連線；"
         "ufw 有允許 Switch 的規則時也刪掉。VM、容器和直連都不動。")
-    if not yes("跳板機的管理員已經停用 Switch 了。現在停用這台的入口？", False):
+    if not yes("沒有同事經 Switch 進來了（跳板機已經停用 Switch，或從頭就沒有）。現在停用這台的入口？", False):
         return
     stop_vm_proxies()
     for f in ["/etc/systemd/system/tp-vm-proxy@.service", "/etc/systemd/system/tp-vm-proxy@.socket",
@@ -3118,6 +3204,8 @@ def direct_restore_switch(st):
     if not st.get("switch_off"):
         say("Switch 的入口沒有停用。")
         return
+    if not st.get("vpn_server") or not st.get("switch_ip"):
+        raise Fail("這台從頭就不使用 Switch，沒有可以恢復的入口")
     if SERVER not in local_ipv4s():
         raise Fail(f"這台已經沒有 {SERVER} 這個 VPN 位址，不能恢復 Switch 的入口")
     if not yes(f"恢復轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}，防火牆只接受 {st['switch_ip']}？"):
@@ -3148,7 +3236,7 @@ def direct_remove():
 
 def direct_drop(st):
     if st.get("switch_off"):
-        raise Fail("Switch 的入口已經停用，直連是唯一的路線。先選「恢復 Switch 的入口」")
+        raise Fail("這台不使用 Switch，直連是唯一的路線。以前用過 Switch 的話，先選「恢復 Switch 的入口」")
     say("會停掉兩條連線，刪除它們的金鑰、設定和帳號 tp-direct。走直連的同事會連不上；你是沿著直連登入這台的話，"
         "移除後會斷線，而且要用別的路線才登得進來。")
     if not yes("跳板機的管理員已經把同事都換回 Switch 了。移除直連？", False):
@@ -3182,7 +3270,7 @@ def direct_status():
         direct_state(st)
         direct_password_warning()
     if st.get("switch_off"):
-        say("Switch 的入口已經停用：沒有轉送埠，防火牆也不接受連到這些埠的連線")
+        say("這台不使用 Switch：沒有轉送埠，防火牆也不接受連到這些埠的連線")
     return bool(st.get("switch_off"))
 
 
@@ -3201,7 +3289,7 @@ def gpu_direct(st):
     menu_loop("直連（這台主動連到跳板機，不經 Switch）", [
         ("1", "產生直連金鑰碼，交給跳板機的管理員（第一次設定、出口 IP 改了、換金鑰）", lambda: direct_begin(st)),
         ("2", "貼上直連碼，連到跳板機", lambda: direct_connect(st)),
-        ("3", "停用 Switch 的入口（跳板機已經停用 Switch 以後）", lambda: direct_drop_switch(st)),
+        ("3", "停用 Switch 的入口（沒有同事經 Switch 以後）", lambda: direct_drop_switch(st)),
         ("4", "恢復 Switch 的入口", lambda: direct_restore_switch(st)),
         ("5", "移除直連", lambda: direct_drop(st)),
     ])
@@ -3771,12 +3859,12 @@ def show_grant(u, reg):
         u["hostkey"] = hk
         reg_save(reg)
     code_show("GRANT", {"name": u["name"], "key": u["key"], "tunnel": u["tunnel"], "server": SERVER,
-                        "port": u["port"], "hostkey": hk, "user": CONTAINER_USER}, "Switch 的管理員，再轉給跳板機的管理員")
-    say("接下來：")
-    say("  （走直連的同事，或已經不使用 Switch：直接交給跳板機的管理員，跳過第 1 步。對方給申請碼時會說走哪條路線）")
-    say("  1. 交給 Switch 的管理員：在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）。")
-    say("  2. Switch 的管理員登記好後，把開通碼轉給跳板機的管理員：對方在跳板機上選「開通同事」貼上，會產生連線碼給"
+                        "port": u["port"], "hostkey": hk, "user": CONTAINER_USER}, "跳板機的管理員；經 Switch 的同事，先給 Switch 的管理員登記")
+    say("接下來看這位同事走哪條路線（跳板機的管理員給申請碼時會說）：")
+    say("  - 直連：直接交給跳板機的管理員，在跳板機上選「開通同事」貼上，會產生連線碼給"
         f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")
+    say("  - 經 Switch：先交給 Switch 的管理員，在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）；"
+        "登記好後再轉給跳板機的管理員。")
 
 
 def vm_add():
@@ -3829,7 +3917,7 @@ def vm_add():
                 why = "跳板機換了通道金鑰" if u.get("tunnel") else "記下跳板機的通道金鑰（上一版登記的同事沒有）"
                 u["tunnel"] = tunnel
                 reg_save(reg)
-                ok(f"{name} 已經有容器了（{u['port']} 埠），不用重建；{why}。Switch 要用下面的開通碼登記：")
+                ok(f"{name} 已經有容器了（{u['port']} 埠），不用重建；{why}。下面是新的開通碼：")
             else:
                 ok(f"{name} 已經有容器了（{u['port']} 埠）。再印一次開通碼：")
             show_grant(u, reg)

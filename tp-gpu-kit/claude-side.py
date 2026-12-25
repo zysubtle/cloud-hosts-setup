@@ -10,7 +10,7 @@
                                           移除這台的 tp 設定（也清掉舊版 GPU 偵錯工具 dbg-* 留下的）
 
 每一步執行前，會先說明要改什麼並詢問；執行的指令和結果記在 /var/log/tp-gpu-setup.log。
-需要別人的資料（Switch 碼、設定碼）時，腳本會先停下來。進度存在 /var/lib/tp-gpu-setup/，
+需要別人的資料（Switch 碼、直連金鑰碼、設定碼）時，腳本會先停下來。進度存在 /var/lib/tp-gpu-setup/，
 之後再執行一次，就從停下來的地方繼續。設定都完成後再執行，會出現選單（登記同事等）。
 
 只用 Python 標準函式庫（Ubuntu 22.04 的 Python 3.10 以上）。
@@ -1424,7 +1424,9 @@ def code_summary(kind, d):
         return [f"跳板機：{d['jump']}，SSH 埠 {d['port']}，主機金鑰指紋 {fingerprint(d['hostkey'])}",
                 f"直連帳號：{d['user']}",
                 f"在跳板機本機等連線的埠：同事用從 {d['listen']} 起，管理用 {d['admin']}"]
-    return _code_summary(kind, d)
+    # 上面那一段三個檔案共用、不改它：走直連時通道金鑰用不到，只在這裡換說明
+    return [x.replace("（跳板機上的通道服務用它登入 Switch）", "（經 Switch 時用它登入 Switch，走直連時用不到）")
+            for x in _code_summary(kind, d)]
 
 
 def direct_account():
@@ -1453,32 +1455,45 @@ def journal_tail(unit, n=8):
 # ======================================================================
 # 跳板機
 # ======================================================================
+JUMP_STEPS = ("claude", "from", "relay", "site")            # 進度紀錄裡步驟的名稱
+ROUTES = {"direct": "直連", "switch": "經 Switch"}
+
 
 def jump_role():
     begin("jump", "跳板機")
     st = load_state()
-    steps = [
-        ("claude", "Claude Code 伺服器的 IP：轉送帳號只接受從那台登入", jp_claude),
-        ("from", "跳板機的出口 IP：產生跳板碼，交給 Switch 的管理員", jp_from),
-        ("relay", "貼上 Switch 碼：準備通道服務（由這台連到 Switch）、建立轉送帳號 tp-relay（只能轉到同事的入口埠）",
-         jp_relay),
-        ("site", "產生設定碼，交給 Claude Code 伺服器", jp_site),
-    ]
-    jp_upgrade_names(st, [k for k, _, _ in steps])
+    jp_upgrade_names(st, JUMP_STEPS)
     offer_remove_other_kits()
     if "relay" in st["done"] and not st.get("tunnel"):
         # 舊版由 Claude Code 伺服器直接和 Switch 做 SSH 握手：改成這台的通道服務，重新做這兩步
         say("這一版改成：這台跳板上的通道服務主動連到 Switch（由這台核對 Switch 的主機金鑰），")
         say("每位同事一個本機入口埠，只通到他的容器；設定碼和同事的 SSH 設定裡不再有 Switch。")
-        say("要再貼一次 Switch 碼、產生新的設定碼；每位同事要重新開通（同事碼 → 申請碼 → 開通碼 → 連線碼）。")
+        say("要再貼一次 Switch 碼（或改選直連）、產生新的設定碼；每位同事要重新開通（同事碼 → 申請碼 → 開通碼 → 連線碼）。")
         st["done"] = [k for k in st["done"] if k not in ("relay", "site")]
+        st.pop("switch", None)          # 舊版的 Switch 碼內容不同，不能沿用
         save_state(st)
-    if "from" in st["done"] and "relay" not in st["done"] and st.get("from"):
+    route = jp_route(st)
+    if route == "switch" and "from" in st["done"] and "relay" not in st["done"] and st.get("from"):
         say("等待 Switch 碼。以下是原來的跳板碼，需要時可再交給 Switch 的管理員。")
         jp_show_from(st)
     jp_refresh_notes(st)
-    run_steps(st, steps)
+    # 兩條路線的 relay 這一步都會建立轉送帳號 tp-relay；直連沒有 from 這一步
+    run_steps(st, [("claude", "Claude Code 伺服器的 IP：轉送帳號只接受從那台登入", jp_claude)] + ([
+        ("relay", "貼上直連金鑰碼：準備直連（由 GPU 伺服器連到這台）、建立轉送帳號 tp-relay（只能轉到同事的入口埠）",
+         lambda st: jp_direct_setup(st, first=True)),
+    ] if route == "direct" else [
+        ("from", "跳板機的出口 IP：產生跳板碼，交給 Switch 的管理員", jp_from),
+        ("relay", "貼上 Switch 碼：準備通道服務（由這台連到 Switch）、建立轉送帳號 tp-relay（只能轉到同事的入口埠）",
+         jp_relay),
+    ]) + [("site", "產生設定碼，交給 Claude Code 伺服器", jp_site)])
+    if "route" in st:
+        # 第一次設定剛做完。之後走哪條路線看 st["switch"]、st["direct"]；只用直連的，紀錄和停用 Switch 以後的跳板機相同
+        st.pop("route")
+        st["done"] = list(JUMP_STEPS)
+        save_state(st)
     jp_claude_source_missing(st)
+    if route == "direct" and entry_free(DIRECT_OFFSET + st["direct"]["first"]):
+        say("直連現在沒有連上，連上以後才能開通同事：請 GPU 伺服器的管理員貼上直連碼。選 13 看狀態，也可以再印一次直連碼。")
     say("新增同事：選 1 貼上同事碼，把申請碼交給 GPU 伺服器的管理員；拿到開通碼"
         + ("（Switch 的管理員登記後轉來；走直連的由 GPU 伺服器的管理員直接交來）" if st.get("switch") and st.get("direct")
            else "（Switch 的管理員登記後轉來）" if st.get("switch") else "（GPU 伺服器的管理員直接交來）")
@@ -1493,14 +1508,33 @@ def jump_role():
         ("7", "再印一次跳板碼", lambda: jp_show_from(st)),
         ("8", "再印一次設定碼", lambda: jp_show_site(st)),
         ("9", "Switch 碼換了（貼上新的 Switch 碼）" if st.get("switch") else "再加上 Switch（貼上 Switch 碼）",
-         lambda: jp_relay(st, again=True)),
+         lambda: jp_switch(st)),
         ("10", "Claude Code 伺服器的 IP 改了", lambda: jp_claude_changed(st)),
         ("11", "跳板機的出口 IP 改了（產生新的跳板碼）", lambda: jp_from(st, again=True)),
         ("12", "這台跳板的位址或 SSH 埠改了（產生新的設定碼）", lambda: jp_site(st)),
         ("13", "直連（GPU 伺服器主動連到這台，不經 Switch）", lambda: jp_direct(st)),
     ]
-    # 停用 Switch 以後，下次執行時不列出只和 Switch 有關的兩項（跳板碼）
+    # 不使用 Switch 時（從頭就沒有，或停用以後下次執行時），不列出只和 Switch 有關的兩項（跳板碼）
     menu_loop("跳板機", [m for m in menu if st.get("switch") or m[0] not in ("7", "11")])
+
+
+def jp_route(st):
+    """這台到 GPU 伺服器的路線："direct"（直連）或 "switch"（經 Switch）。第一次設定時選；那條路線還沒設定好以前
+    （例如還在等對方的代碼），每次執行都可以改選。設定好以後不再問：另一條路線從選單加上，也從選單停用。"""
+    if "relay" in st["done"]:
+        return "direct" if st.get("direct") and not st.get("switch") else "switch"
+    now = st.get("route") or ("switch" if st.get("from") else None)
+    c = choose("這台到 GPU 伺服器走哪條路線？"
+               + (f"（上次選了{ROUTES[now]}，還沒設定好；直接按 Enter 照舊）" if now else ""),
+               [("1", "直連：GPU 伺服器主動用 SSH 連到這台，不需要 Switch"),
+                ("2", "經 Switch：這台連到 Switch，再由 Switch 經 VPN 連到 GPU 伺服器")])
+    if c == "q" and not now:
+        raise Stop("還沒選路線")
+    route = {"1": "direct", "2": "switch"}.get(c, now)
+    if route != st.get("route"):
+        st["route"] = route
+        save_state(st)
+    return route
 
 
 def jp_upgrade_names(st, keys):
@@ -1657,6 +1691,14 @@ def tunnel_conf_text(t):
     ])
 
 
+def tunnel_dirs():
+    """帳號 tp-tunnel 和 /etc/tp-tunnel。每位同事的通道金鑰放在這裡；只用直連時也要有：申請碼、開通碼的格式裡有它。回傳 gid。"""
+    _, gid = tunnel_account()
+    for d in (TUNNEL_DIR, f"{TUNNEL_DIR}/keys", f"{TUNNEL_DIR}/users"):
+        mkdir(d, 0o750, 0, gid)
+    return gid
+
+
 def tunnel_setup(t):
     """帳號 tp-tunnel、/etc/tp-tunnel（Switch 的位址和主機金鑰）、通道服務的 unit 檔。回傳設定是否改了。"""
     src = os.path.join(KIT, "claude-side", "systemd", TUNNEL_UNIT)
@@ -1664,10 +1706,7 @@ def tunnel_setup(t):
         raise Fail(f"找不到 {src}：請重新取得完整的跳板專用包")
     if not shutil.which("ssh"):
         raise Fail("這台沒有 ssh 指令：請先安裝 openssh-client（sudo apt-get install openssh-client）")
-    _, gid = tunnel_account()
-    mkdir(TUNNEL_DIR, 0o750, 0, gid)
-    mkdir(f"{TUNNEL_DIR}/keys", 0o750, 0, gid)
-    mkdir(f"{TUNNEL_DIR}/users", 0o750, 0, gid)
+    gid = tunnel_dirs()
     changed = _put(f"{TUNNEL_DIR}/ssh_config", tunnel_conf_text(t).encode(), 0o640, 0, gid)
     changed = _put(f"{TUNNEL_DIR}/known_hosts", f"tp-switch {t['hostkey']}\n".encode(), 0o640, 0, gid) or changed
     changed = install_file(src, f"/etc/systemd/system/{TUNNEL_UNIT}") or changed
@@ -1865,6 +1904,33 @@ def tunnels_restart(st):
             tunnel_report(name, r, u["entry"])
 
 
+def relay_plan(n, st, rng):
+    """轉送帳號那兩項要做什麼，從第 n 項開始列。"""
+    say(f"  {n}. 用 setup-relay.sh 建立轉送帳號 tp-relay：只能從 {st['claude']} 登入，只能轉送到這台的入口埠 {rng}"
+        "（每位同事的金鑰只能到自己的入口埠），不能轉送到 Switch 或其他地方。")
+    say("     它只改 tp-relay 這個帳號的 sshd 設定；套用前會比對 root 和其他帳號的有效設定，有任何不同就還原。")
+    say(f"  {n + 1}. 寫入 {CLAUDE_SOURCE_CONF}：從 {st['claude']} 只能登入 tp-relay，不能登入這台的其他帳號（包括 root）；"
+        "寫入後檢查實際生效的設定，不通過就還原。")
+
+
+def relay_account(st, rng):
+    """建立或更新轉送帳號 tp-relay；從 Claude Code 伺服器只能登入它。"""
+    relay_prune(expand_dest(rng))
+    relay_setup(st["claude"], [rng])
+    jp_claude_source(st, st["claude"])
+
+
+def jp_switch(st):
+    """選單 9：Switch 碼換了；這台不使用 Switch 時是再加上它，要先給 Switch 的管理員跳板碼，對方才能產生 Switch 碼。"""
+    if not st.get("switch"):
+        if st.get("from"):
+            say("先把下面的跳板碼交給 Switch 的管理員，對方才能產生 Switch 碼（這台的出口 IP 改了的話，加上 Switch 以後再從選單改）。")
+            jp_show_from(st)
+        else:
+            jp_from(st)
+    jp_relay(st, again=True)
+
+
 def jp_relay(st, again=False):
     data = code_read("SWITCH", "貼上 Switch 碼（還沒拿到就直接按 Enter，先離開）：")
     if not data:
@@ -1889,20 +1955,14 @@ def jp_relay(st, again=False):
     say(f"  1. 帳號 {TUNNEL_USER}（系統帳號，不能登入）和 {TUNNEL_DIR}：Switch 的位址、主機金鑰（Switch 碼裡的），")
     say(f"     以及之後每位同事的通道私鑰，都只放在這台，只有 root 和 {TUNNEL_USER} 能讀。")
     say(f"  2. 通道服務 {TUNNEL_UNIT}：開通同事時才為那位同事啟動，由這台主動連到 Switch，嚴格核對它的主機金鑰。")
-    say(f"  3. 用 setup-relay.sh 建立轉送帳號 tp-relay：只能從 {st['claude']} 登入，只能轉送到這台的入口埠 {rng}"
-        "（每位同事的金鑰只能到自己的入口埠），不能轉送到 Switch 或其他地方。")
-    say("     它只改 tp-relay 這個帳號的 sshd 設定；套用前會比對 root 和其他帳號的有效設定，有任何不同就還原。")
-    say(f"  4. 寫入 {CLAUDE_SOURCE_CONF}：從 {st['claude']} 只能登入 tp-relay，不能登入這台的其他帳號（包括 root）；"
-        "寫入後檢查實際生效的設定，不通過就還原。")
+    relay_plan(3, st, rng)
     if not yes("執行？"):
         if again:
             return
         raise Stop("選擇先不執行")
     remove_old_proxy(st)
     tunnel_setup(data)
-    relay_prune(expand_dest(rng))
-    relay_setup(st["claude"], [rng])
-    jp_claude_source(st, st["claude"])
+    relay_account(st, rng)
     st["switch"] = data
     st["tunnel"] = 1
     save_state(st)
@@ -1966,8 +2026,11 @@ def site_data(st):
 
 def jp_site(st):
     ips = local_ipv4s()
+    guess = ips[0] if len(ips) == 1 else None
+    if st.get("direct") and not is_private(st["claude"]):
+        guess = st["direct"]["jump"]        # Claude Code 伺服器從公開 IP 連來：和 GPU 伺服器一樣，連的是這台的公開 IP
     say("同事的 SSH 設定會寫這台跳板的位址：要填 Claude Code 伺服器連到這台用的 IP 或主機名稱。")
-    host = ask("這台跳板的位址", st.get("hop1") or (ips[0] if len(ips) == 1 else None), check=check_host)
+    host = ask("這台跳板的位址", st.get("hop1") or guess, check=check_host)
     port = int(ask("這台跳板的 SSH 埠", st.get("hop1_port") or local_ssh_port(), check=check_port))
     candidate = dict(st, hop1=host, hop1_port=port)
     jp_show_site(candidate)
@@ -2450,7 +2513,9 @@ def check_direct(st, d):
     if from_overlap(d["from"], st["claude"]):
         raise Fail(f"GPU 伺服器的出口 IP（{d['from']}）和 Claude Code 伺服器的來源（{st['claude']}）重疊："
                    f"從那裡只能登入 {relay_user()}，直連會連不上。請和網路管理員核對這兩個 IP")
-    check_separation(dict(st, direct=d, hop1_key=local_hostkey()), t)
+    # 這台的位址：設定碼裡的（第一次設定時還沒有），和 GPU 伺服器連過來用的（還沒問時沒有）
+    for host in dict.fromkeys(x for x in (st.get("hop1"), d.get("jump")) if x):
+        check_separation(dict(st, direct=d, hop1=host, hop1_key=local_hostkey()), t)
 
 
 def direct_links(d):
@@ -2624,7 +2689,7 @@ def jp_move(st):
     """一位同事換路線：先確認新的路線可以用才換；換了不通，或中途中斷，就回到原本的路線。"""
     direct_need(st)
     if not st.get("switch"):
-        say("這台已經不使用 Switch：每位同事都走直連。")
+        say("這台不使用 Switch：每位同事都走直連。")
         return
     users = dict(granted(st))
     for name, u in users.items():
@@ -2678,20 +2743,28 @@ def jp_move(st):
     raise Fail(f"{name} 沒有換路線" + ("，原本的路線已經恢復" if back == "ok" else "；原本的路線也還沒通，請選「檢查設定」"))
 
 
-def jp_direct_setup(st):
+def jp_direct_setup(st, first=False):
+    """設定或更新直連。first：這台第一次設定、選了直連。這時沒有「貼上 Switch 碼」那一步，它建立的轉送帳號等也在這裡做；
+    沒做完要丟出 Stop，不能直接返回（不然這一步會記成完成）。"""
     old = st.get("direct") or {}
-    data = code_read("DKEY", "貼上直連金鑰碼（GPU 伺服器的管理員產生的；" + ("沒有新的就" if old else "還沒拿到就") + "直接按 Enter）：")
+    if first:
+        say("請 GPU 伺服器的管理員在那台執行 gpu-side.py gpu，選「直連」的「產生直連金鑰碼」，把直連金鑰碼給你。")
+    data = code_read("DKEY", "貼上直連金鑰碼（GPU 伺服器的管理員產生的；" + ("沒有新的就" if old else "還沒拿到就") + "直接按 Enter"
+                     + ("，先離開）：" if first and not old else "）："))
     if not data:
-        if not old or not yes("金鑰照舊，只改這台的 IP 或 SSH 埠？", False):
+        if first and not old:
+            raise Stop("等 GPU 伺服器的管理員給的直連金鑰碼")
+        if not old or not first and not yes("金鑰照舊，只改這台的 IP 或 SSH 埠？", False):
             return
         data = {k: old[k] for k in CODE_FIELDS["DKEY"]}
     check_direct(st, data)
     say("GPU 伺服器會主動連到這台。要填它連過來用的 IP（在雲端的話是這台的公開 IP；只能填 IP，不能填主機名稱）：")
-    known = old.get("jump") or (st["hop1"] if valid_ipv4(st["hop1"]) and not is_private(st["hop1"]) else None)
+    known = old.get("jump") or next((x for x in (st.get("hop1"), *local_ipv4s()) if valid_ipv4(x) and not is_private(x)), None)
     ip = ask("GPU 伺服器連到這台用的 IP", known, check=lambda v: None if valid_ipv4(v) else "要是 IPv4 位址，例如 203.0.113.10")
     port = int(ask("GPU 伺服器連到這台用的 SSH 埠", old.get("port") or local_ssh_port(), check=check_port))
     d = dict(data, jump=ip, port=port)
-    if not old:
+    check_direct(st, d)
+    if not old and not os.path.exists(P(DIRECT_CONF)):      # 檔案在的話，是上次沒做完：開著那些埠的可能就是直連
         admin, users = direct_listen(d)
         busy = [a for a in admin + users if not entry_free(int(a.rsplit(":", 1)[1]))]
         if busy:
@@ -2702,11 +2775,20 @@ def jp_direct_setup(st):
     say(f"     只能在這台的 {ENTRY_HOST} 開直連的埠等連線：不能開 shell、執行指令，也不能從這台連往任何地方。")
     say(f"     管理用的金鑰只能開 {DIRECT_ADMIN}，同事用的只能開 {DIRECT_OFFSET + d['first']}–{DIRECT_OFFSET + d['last']}。")
     say(f"  2. sshd 設定 {DIRECT_CONF}：套用前比對 root、{relay_user()} 和其他帳號的有效設定，有任何不同就還原。")
-    say("  3. 入口的單元檔 tp-entry@：同事換成直連時才會啟用。")
+    say("  3. 入口的單元檔 tp-entry@：" + ("開通同事時才會為他啟用。" if first else "同事換成直連時才會啟用。"))
+    if first:
+        relay_plan(4, st, entry_range(d))
+        say(f"  6. 帳號 {TUNNEL_USER}（系統帳號，不能登入）和 {TUNNEL_DIR}：放每位同事的通道金鑰。申請碼、開通碼的格式裡有它，走直連時不用來連線。")
     if st.get("switch"):
         say("同事現在的連線不受影響。之後再逐一選誰換成直連。")
     if not yes("執行？"):
+        if first:
+            raise Stop("選擇先不執行")
         return
+    if first:
+        remove_old_proxy(st)
+        tunnel_dirs()
+        relay_account(st, entry_range(d))
     direct_account()
     direct_sshd(d)
     entry_setup()
@@ -2714,6 +2796,10 @@ def jp_direct_setup(st):
         say("金鑰換了：中斷用舊金鑰連上的直連，GPU 伺服器會用新的金鑰重新連上。")
         run(["pkill", "-u", DIRECT_USER], check=False)
     st["direct"] = d
+    if first:
+        st["tunnel"] = 1
+        for u in st.get("users", {}).values():
+            u["path"] = "direct"
     save_state(st)
     jp_show_direct(st)
     say(f"請先在雲端防火牆（安全群組）開放 {d['from']} 連到這台的 {port}/tcp，再把直連碼交給 GPU 伺服器的管理員。")
@@ -2766,7 +2852,7 @@ def jp_admin_login(st):
 def jp_drop_switch(st):
     d = direct_need(st)
     if not st.get("switch"):
-        say("這台已經不使用 Switch。")
+        say("這台不使用 Switch。")
         return
     left = [n for n, u in granted(st) if not on_direct(u)]
     if left:
@@ -2815,7 +2901,7 @@ def remove_entries():
 def jp_drop_direct(st):
     direct_need(st)
     if not st.get("switch"):
-        raise Fail("這台只剩直連這條路線，移除以後同事都連不上。要移除這台全部的 tp 設定，執行 claude-side.py remove jump")
+        raise Fail("這台只有直連這條路線，移除以後同事都連不上。要移除這台全部的 tp 設定，執行 claude-side.py remove jump")
     left = [n for n, u in granted(st) if on_direct(u)]
     if left:
         raise Fail(f"還有同事走直連：{'、'.join(left)}。先選「換某位同事的路線」把他們換回 Switch")
@@ -2877,7 +2963,7 @@ def jp_direct(st):
     """選單 13。"""
     if st.get("direct"):
         direct_state(st)
-    menu_loop("直連（GPU 伺服器主動連到這台，不經 Switch）", [
+    menu = [
         ("1", "設定或更新直連（貼上直連金鑰碼 → 直連碼交給 GPU 伺服器的管理員）", lambda: jp_direct_setup(st)),
         ("2", "換某位同事的路線（經 Switch ↔ 直連）", lambda: jp_move(st)),
         ("3", "GPU 伺服器的出口 IP 改了", lambda: jp_direct_ip(st)),
@@ -2885,7 +2971,10 @@ def jp_direct(st):
         ("5", "管理員從自己的電腦登入 GPU 伺服器和 VM 的設定", lambda: jp_admin_login(st)),
         ("6", "停用 Switch（同事都換成直連以後）", lambda: jp_drop_switch(st)),
         ("7", "移除直連（回到只經 Switch）", lambda: jp_drop_direct(st)),
-    ])
+    ]
+    # 不使用 Switch 時不列出要有兩條路線才用得到的三項
+    menu_loop("直連（GPU 伺服器主動連到這台，不經 Switch）",
+              [m for m in menu if st.get("switch") or not st.get("direct") or m[0] not in ("2", "6", "7")])
 
 
 def claude_source_text(frm):

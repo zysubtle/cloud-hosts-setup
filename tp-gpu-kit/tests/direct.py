@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""直連（R2.3.0）：跳板機、GPU 伺服器和 VM 各自的設定、檢查、停用和移除。整條連線的演練在 handoff.py。
+"""直連：跳板機、GPU 伺服器和 VM 各自的設定、檢查、停用和移除，以及第一次設定就選直連（R2.3.1）。
+整條連線的演練在 handoff.py（從 Switch 換過來）和 direct_first.py（從頭就沒有 Switch）。
 
 No root and no real service: systemd, the accounts and the logs are simulated. The sshd settings are checked with the
 real sshd -t/-T, the ssh settings with the real ssh -G, and the firewall rules come from the real script."""
@@ -448,7 +449,7 @@ class Direct(unittest.TestCase):
         st = self.state("one", path="direct")
         self.assertIn("還有同事走直連：one", j.call(lambda: c.jp_drop_direct(st))[1])
         st.pop("switch")
-        self.assertIn("只剩直連這條路線", j.call(lambda: c.jp_drop_direct(st))[1])
+        self.assertIn("只有直連這條路線", j.call(lambda: c.jp_drop_direct(st))[1])
         st = self.state("one")
         self.assertIsNone(j.call(lambda: (c.direct_account(), c.direct_sshd(self.d), c.entry_setup()))[1])
         out, why = j.call(lambda: c.jp_drop_direct(st), "y")
@@ -548,6 +549,212 @@ class Direct(unittest.TestCase):
             for x in ("hostname 172.31.251.2", "user tpadmin", "proxyjump tp-gpu-host"):
                 self.assertIn(x, got["tp-gpu-vm"])
             self.assertIn(f"\ntp-gpu-host {self.d['hostkey']}\n", out)
+
+    # ---- 跳板機：第一次設定就選直連（R2.3.1）----
+
+    def dkey(self, **change):
+        return self.jump.m.code_encode("DKEY", {k: v for k, v in dict(self.d, **change).items() if k not in ("jump", "port")})
+
+    def first(self, *answers, links=("down", "down"), busy=()):
+        """執行一次 claude-side.py jump，步驟和選單都照實際的走。busy 是這台本機已經有人等連線的埠。"""
+        j, c = self.jump, self.jump.m
+        with patch.object(c, "begin", lambda name, title: c.deployment_state(name)), \
+                patch.object(c, "tunnel_account", lambda: (j.accounts.add("tp-tunnel"), (os.getuid(), os.getgid()))[1]), \
+                patch.object(c, "direct_links", return_value=links), patch.object(c, "verify_hostkey", return_value=True), \
+                patch.object(c, "entry_free", lambda port: port not in busy):
+            return j.call(c.jump_role, *answers)
+
+    def code(self, out, kind):
+        """輸出裡的那一種代碼的內容；沒有印就是 None，印好幾次要是同一個。"""
+        found = set(re.findall(rf"^TPGPU1-{kind}-\S+$", out, re.M))
+        self.assertLessEqual(len(found), 1, kind)
+        return self.jump.m.code_decode(found.pop(), kind)[1] if found else None
+
+    SWITCH_CODE = dict(switch="192.0.2.20", port=22, server="192.0.2.30", first=2222, last=2299)
+
+    def switch_code(self):
+        data = dict(self.SWITCH_CODE, hostkey=self.jump.m.ssh_key(key()))
+        return data, self.jump.m.code_encode("SWITCH", data)
+
+    @unittest.skipUnless(os.path.exists(SSHD), "needs the OpenSSH server binary (sshd -t/-T only)")
+    def test_first_setup_direct(self):
+        """全新的跳板機選直連：不問、不做和 Switch 有關的事；停在哪裡就從哪裡繼續，沒答應以前什麼都不寫。"""
+        j, c = self.jump, self.jump.m
+        start = tree(j.root/"etc")
+        out, why = self.first("")
+        self.assertEqual((why, c.load_state()), ("還沒選路線", {"done": [], "profile": "TPGPU1"}))
+        out, why = self.first("1", CLAUDE, "")
+        self.assertIn("直連金鑰碼", why)
+        self.assertEqual((c.load_state()["done"], c.load_state()["route"]), (["claude"], "direct"))
+        self.assertEqual([x for x in re.findall(r"^  [✓·] (.*)$", out, re.M) if "Switch" in x or "跳板碼" in x], [])
+        out, why = self.first("", self.dkey(), JUMP, "", "n")
+        self.assertIn("上次選了直連，還沒設定好", out)
+        self.assertEqual(why, "選擇先不執行")
+        self.assertNotIn("direct", c.load_state())
+        for change, text in (({"from": JUMP}, "和這台跳板的位址相同"), ({"from": CLAUDE}, "重疊"),
+                             ({"hostkey": j.hostkey}, "主機金鑰和跳板或 Switch 的重複"), ({"admin": self.d["users"]}, "同一把金鑰")):
+            with self.subTest(change=change):
+                late = [JUMP, ""] if text.startswith(("和這台", "主機金鑰")) else []
+                self.assertIn(text, self.first("", self.dkey(**change), *late)[1])
+        self.assertIn("已經有別的程式在用", self.first("", self.dkey(), JUMP, "", busy={26250})[1])
+        self.assertEqual((tree(j.root/"etc"), j.accounts), (start, set()))
+        # 做完：設定碼的位址預設是 GPU 伺服器連過來的同一個公開 IP
+        out, why = self.first("", self.dkey(), JUMP, "2200", "y", "", "", "y", "")
+        self.assertIsNone(why, out)
+        self.assertEqual(self.code(out, "DIRECT"), dict(jump=JUMP, port=2200, hostkey=j.hostkey, user="tp-direct",
+                                                        listen=26222, admin=26022))
+        self.assertEqual(self.code(out, "SITE"), dict(hop1=JUMP, hop1_port=22, hop1_key=j.hostkey, user=USER))
+        self.assertIsNone(self.code(out, "JUMP"))
+        self.assertIn("直連現在沒有連上", out)
+        self.assertIn("開放 " + EGRESS, out)
+        st = c.load_state()
+        self.assertEqual(st, {"profile": "TPGPU1", "done": ["claude", "from", "relay", "site"], "tunnel": 1, "claude": CLAUDE,
+                              "claude_source": CLAUDE, "direct": dict(self.d, port=2200), "hop1": JUMP, "hop1_port": 22,
+                              "hop1_key": j.hostkey})
+        self.assertEqual(j.accounts, {"tp-tunnel", "tp-direct"})
+        relay = [x for x in j.effective(USER, CLAUDE) if x.startswith("permitopen ")]
+        self.assertEqual(relay, ["permitopen " + " ".join(f"127.0.0.1:{24222 + i}" for i in range(78))])
+        self.assertIn("allowusers " + USER, j.effective("root", CLAUDE))
+        self.assertEqual(sorted(x for x in tree(j.root/"etc") if "/keys/" not in x and x not in start), [
+            "ssh/sshd_config.d/00-tp-claude-source.conf", "ssh/sshd_config.d/00-tp-direct.conf",
+            "ssh/sshd_config.d/00-tp-relay.conf", "ssh/tp-direct/authorized_keys", "ssh/tp-relay/authorized_keys",
+            "systemd/system/tp-entry@.service", "systemd/system/tp-entry@.socket"])
+        self.assertTrue(j.path("/etc/tp-tunnel/keys").is_dir())
+        self.assertEqual([x for x in j.cmds if "tp-tunnel@" in x or "keyscan" in x or "tp-switch" in x], [])
+        # 再執行一次：不再問路線，直接進選單；連上以後就不再提醒
+        before = tree(j.root)
+        out, why = self.first("", busy={26222})
+        self.assertIsNone(why)
+        self.assertNotIn("走哪條路線", out)
+        self.assertNotIn("直連現在沒有連上", out)
+        self.assertEqual(tree(j.root), before)
+
+    def test_first_setup_changes_route(self):
+        """還沒設定好以前可以改選另一條，兩個方向都可以；先前填的不用重填。"""
+        j, c = self.jump, self.jump.m
+        out, why = self.first("2", CLAUDE, JUMP, "")
+        self.assertIn("等 Switch 的管理員給的 Switch 碼", why)
+        self.assertEqual(self.code(out, "JUMP"), {"from": JUMP})
+        out, why = self.first("", "")
+        self.assertEqual((self.code(out, "JUMP"), "上次選了經 Switch" in out), ({"from": JUMP}, True))
+        out, why = self.first("1", "")
+        self.assertIsNone(self.code(out, "JUMP"))
+        self.assertIn("直連金鑰碼", why)
+        out, why = self.first("", self.dkey(), JUMP, "", "y", "", "", "y", "")
+        self.assertIsNone(why, out)
+        st = c.load_state()
+        self.assertEqual((st["done"], st["direct"]["jump"], st["from"]), (["claude", "from", "relay", "site"], JUMP, JUMP))
+        self.assertFalse({"switch", "route"} & set(st))
+
+    def test_first_setup_changes_to_switch(self):
+        j, c = self.jump, self.jump.m
+        self.first("1", CLAUDE, "")
+        data, code = self.switch_code()
+        out, why = self.first("2", JUMP, code, "y", "", "", "y", "")
+        self.assertIsNone(why, out)
+        st = c.load_state()
+        self.assertEqual((st["done"], st["switch"], st["tunnel"]), (["claude", "from", "relay", "site"], data, 1))
+        self.assertFalse({"direct", "route"} & set(st))
+        self.assertFalse(j.path(c.DIRECT_CONF).exists() or j.path("/etc/systemd/system/tp-entry@.socket").exists())
+        self.assertTrue(j.path("/etc/systemd/system/tp-tunnel@.service").exists())
+
+    def test_first_setup_interrupted(self):
+        """做到一半中斷：再執行一次就做完。GPU 伺服器早就有這台的直連碼時，中斷以後它會自己先連上，那些埠不算別的程式。"""
+        j, c = self.jump, self.jump.m
+
+        def fresh():
+            for f in tree(j.root):
+                if "tp-" in f and "sshd_config" not in Path(f).name:
+                    (j.root/f).unlink()
+
+        for name, busy in (("relay_setup", ()), ("direct_sshd", ()), ("entry_setup", (26022, 26222, 26299)), ("jp_show_direct", ())):
+            with self.subTest(name=name):
+                fresh()
+                with patch.object(c, name, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self.first("1", CLAUDE, self.dkey(), JUMP, "", "y")
+                self.assertEqual(c.load_state()["done"], ["claude"])
+                # 直連的設定已經記下時不用再貼：直接按 Enter 沿用，IP 和埠也一樣
+                again = ("",) if "direct" in c.load_state() else (self.dkey(),)
+                out, why = self.first("", *again, "" if len(again[0]) == 0 else JUMP, "", "y", "", "", "y", "", busy=busy)
+                self.assertIsNone(why, out)
+                self.assertEqual(c.load_state()["done"], ["claude", "from", "relay", "site"])
+                self.assertEqual(j.path(c.DIRECT_CONF).read_text(), c.direct_conf_text(c.load_state()["direct"]))
+        # 停在產生設定碼以前：轉送帳號已經有了，從 Claude 伺服器也已經只能登入它；再執行一次只剩設定碼，不再問路線
+        fresh()
+        with patch.object(c, "jp_site", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.first("1", CLAUDE, self.dkey(), JUMP, "", "y")
+        self.assertEqual(c.load_state()["done"], ["claude", "relay"])
+        self.assertIn("allowusers " + USER, j.effective("root", CLAUDE))
+        self.assertNotIn("allowusers " + USER, j.effective("root", EGRESS))
+        out, why = self.first("", "", "y", "")
+        self.assertIsNone(why, out)
+        self.assertNotIn("走哪條路線", out)
+        self.assertEqual((c.load_state()["done"], self.code(out, "SITE")["hop1"]), (["claude", "from", "relay", "site"], JUMP))
+
+    def test_add_switch_later(self):
+        """只有直連的跳板機再加上 Switch：先印跳板碼；還沒拿到 Switch 碼時什麼都不變；加上以後走直連的同事不受影響。"""
+        j, c = self.jump, self.jump.m
+        st = self.state("one", path="direct", switch=False)
+        st.pop("from")
+        c.save_state(st)
+        with patch.object(c, "tunnel_account", return_value=(os.getuid(), os.getgid())), \
+                patch.object(c, "verify_hostkey", return_value=True):
+            before = tree(j.root/"etc")
+            out, why = j.call(lambda: c.jp_switch(st), JUMP, "")
+            self.assertEqual((why, self.code(out, "JUMP"), tree(j.root/"etc")), (None, {"from": JUMP}, before))
+            self.assertNotIn("switch", c.load_state())
+            data, code = self.switch_code()
+            out, why = j.call(lambda: c.jp_switch(st), code, "y")
+            self.assertIsNone(why, out)
+        self.assertEqual(self.code(out, "JUMP"), {"from": JUMP})
+        self.assertEqual((c.load_state()["switch"], c.load_state()["users"]["one"]["path"]), (data, "direct"))
+        self.assertIn("tp-entry@24222.socket", j.active)
+        self.assertEqual([x for x in j.cmds if "tp-tunnel@one" in x], [])
+
+    def test_older_installs(self):
+        """以前設定好的跳板機：不問路線、步驟和紀錄都不變；還在等 Switch 碼的，直接按 Enter 就和以前一樣。"""
+        j, c = self.jump, self.jump.m
+        for what in ("switch", "both", "direct", "dropped"):
+            with self.subTest(what=what):
+                st = self.state("one", path="direct" if what in ("direct", "dropped") else None, switch=what in ("switch", "both"))
+                if what == "switch":
+                    st.pop("direct")
+                st["profile"] = "TPGPU1"
+                c.save_state(st)
+                with patch.dict(os.environ, j.env):
+                    j.path(c.CLAUDE_SOURCE_CONF).write_text(c.claude_source_text(CLAUDE))
+                with patch.object(c, "claude_source") as source:
+                    out, why = self.first("", links=("ok", "ok"), busy={26222})
+                self.assertEqual((why, source.called, c.load_state()), (None, False, st))
+                self.assertNotIn("走哪條路線", out)
+                self.assertNotIn("· ", out)
+                self.assertEqual("7. 再印一次跳板碼" in out, what in ("switch", "both"))
+        for name, st, want in (("waiting", {"done": ["claude", "from"], "claude": CLAUDE, "from": JUMP}, ("", "")),
+                               ("claude only", {"done": ["claude"], "claude": CLAUDE}, ("2", JUMP, ""))):
+            with self.subTest(name=name):
+                c.save_state(dict(st, profile="TPGPU1"))
+                out, why = self.first(*want)
+                self.assertIn("等 Switch 的管理員給的 Switch 碼", why)
+                self.assertEqual((self.code(out, "JUMP"), c.load_state()["done"]), ({"from": JUMP}, ["claude", "from"]))
+
+    def test_very_old_install(self):
+        """沒有通道服務的舊版：重新做這一步時兩條路線都可以選，舊的 Switch 碼內容不沿用。"""
+        j, c = self.jump, self.jump.m
+        old = {"profile": "TPGPU1", "done": ["claude", "from", "relay", "site"], "claude": CLAUDE, "from": JUMP, "hop1": JUMP,
+               "hop1_port": 22, "hop1_key": j.hostkey, "switch": {"switch": "192.0.2.20", "port": 22, "hostkey": key()},
+               "proxy_port": 24022, "users": {"one": {"key": key()}}}
+        data, code = self.switch_code()
+        for answers, route in (((self.dkey(), "", ""), "direct"), ((code,), "switch")):
+            with self.subTest(route=route):
+                c.save_state(json.loads(json.dumps(old)))
+                j.cmds.clear()
+                out, why = self.first("1" if route == "direct" else "2", *answers, "y", "", "", "y", "")
+                self.assertIsNone(why, out)
+                st = c.load_state()
+                self.assertEqual((st["done"], st["tunnel"], "proxy_port" in st), (["claude", "from", "relay", "site"], 1, False))
+                self.assertEqual((st.get("switch"), "direct" in st), (None, True) if route == "direct" else (data, False))
+                self.assertEqual(st["users"]["one"].get("path"), "direct" if route == "direct" else None)
+                self.assertTrue([x for x in j.cmds if "disable --now tp-switch-proxy@24022" in x])
 
     # ---- GPU 伺服器：選單 7 ----
 
@@ -680,7 +887,7 @@ class Direct(unittest.TestCase):
         # 和內網隔離以後：VPN 位址沒有了
         h.addresses = ["192.168.50.4"]
         for fn in (lambda: g.gpu_switch_ip(st, again=True), lambda: g.gpu_server(st)):
-            self.assertIn("Switch 的入口已經停用", h.call(fn)[1])
+            self.assertIn("這台不使用 Switch", h.call(fn)[1])
         self.assertIsNone(g.gpu_server_mismatch())
         self.assertIn("不用做什麼", h.call(lambda: g.gpu_kit(st))[0])
         h.path("srv/tp-vm/vm-firewall.sh").write_text("old\n")
@@ -742,6 +949,108 @@ class Direct(unittest.TestCase):
                               ("PasswordAuthentication no\nKbdInteractiveAuthentication no\n", False)):
             h.sshd(first=first)
             self.assertEqual("這台的 SSH 接受密碼登入" in h.call(h.m.direct_password_warning)[0], warned, first)
+
+    # ---- GPU 伺服器和 VM：從頭就沒有 Switch（R2.3.1）----
+
+    def test_installed_host_is_not_asked(self):
+        """已經設定過的 GPU 伺服器和 VM：不問路線，位址照原來的；停用過 Switch 入口的也一樣。"""
+        h = self.gpu()
+        g = h.m
+        for role in ("gpu", "vm"):
+            g.ROLE = role
+            for extra in ({}, {"switch_off": 1}):
+                for steps in ([], ["check"], ["check", "handoff"]):
+                    st, g.SERVER = {"done": steps, "vpn_server": "10.1.2.9", "switch_ip": SWITCH, **extra}, ""
+                    before = json.dumps(st, sort_keys=True)
+                    self.assertEqual(h.call(lambda: g.configure_server(st)), ("", None))
+                    self.assertEqual((g.SERVER, json.dumps(st, sort_keys=True)), ("10.1.2.9", before))
+        # 有 Switch 的：不使用 Switch 時才走的兩個分支都不進去，什麼都不說、不問、不做
+        got = []
+        self.assertEqual(h.call(lambda: got.extend((g.direct_guard({"switch_ip": SWITCH}),
+                                                    g.direct_switch_off({"switch_ip": SWITCH}, False)))), ("", None))
+        self.assertEqual((got, h.cmds), ([False, False], []))
+
+    def test_new_host_without_switch(self):
+        """全新的 GPU 伺服器選直連：不問 VPN 位址、不找 SWITCH_IP、不裝轉送埠；其他的都裝，防火牆不接受連到那些埠的連線。"""
+        h = self.gpu()
+        g = h.m
+        h.path("srv/tp-vm/vm-firewall.sh").unlink()
+        g.SERVER, st = "", g.load_state()
+        self.assertEqual(h.call(lambda: g.configure_server(st), "")[1], "還沒選路線")
+        self.assertEqual(st, {"done": []})
+        h.addresses = ["172.31.251.1", "192.168.50.4", VPN]
+        out, why = h.call(lambda: g.configure_server(st), "1")
+        self.assertEqual((why, g.SERVER, g.load_state()), (None, "192.168.50.4", {"done": [], "switch_off": 1}))
+        st["done"].append("check")
+        out, why = h.call(lambda: (g.configure_server(st), g.gpu_switch_ip(st), g.gpu_guard(st)), "y")
+        self.assertIsNone(why, out)
+        self.assertEqual(h.path("/etc/default/tp-vm-firewall").read_text(), "SWITCH_IP=none\nPORTS=2222-2299\n")
+        self.assertEqual(sorted(p.name for p in h.path("/etc/systemd/system").iterdir() if p.is_file()),
+                         ["tp-vm-guard.service", "tp-vm-guard.timer"])
+        self.assertTrue(h.path("/etc/libvirt/hooks/qemu.d/tp-gpu-vm").stat().st_mode & 0o111)
+        self.assertTrue(all(h.path(f"/srv/tp-vm/{f}").exists() for f in ("vm-firewall.sh", "tp-vm-check.py")))
+        self.assertIn("ON_SHUTDOWN=shutdown", h.path("/etc/default/libvirt-guests").read_text())
+        self.assertIn("tp-vm-guard.timer", h.active)
+        self.assertEqual([x for x in h.cmds if "tp-vm-proxy" in x or x.startswith(("ufw", "tcpdump"))], [])
+        self.assertIn(f"sh {h.root}/srv/tp-vm/vm-firewall.sh apply", h.cmds)
+        self.assertEqual([x[1] for x in g.gpu_kit_plan(st)[0]], [])
+        # 選單裡只和 Switch 有關的項目：說明原因，不改任何東西
+        before = tree(h.root)
+        for fn in (lambda: g.gpu_switch_ip(st, again=True), lambda: g.gpu_server(st), lambda: g.direct_drop(st)):
+            self.assertIn("這台不使用 Switch", h.call(fn)[1])
+        self.assertIn("從頭就不使用 Switch", h.call(lambda: g.direct_restore_switch(st))[1])
+        self.assertIn("已經不使用 Switch", h.call(lambda: g.direct_drop_switch(st))[0])
+        with patch.object(g, "SET_SERVER", True):
+            self.assertIn("沒有 VPN 位址要設定", h.call(lambda: g.configure_server(st))[1])
+        self.assertEqual(tree(h.root), before)
+        # 設定直連以前提醒，設定以後不提醒
+        self.assertIn("選 7", h.call(lambda: g.direct_next(st))[0])
+        self.assertIsNone(h.call(lambda: g.direct_begin(st), EGRESS)[1])
+        self.assertIsNone(h.call(lambda: g.direct_connect(st), self.direct_code(h), "y")[1])
+        self.assertEqual(h.call(lambda: g.direct_next(st)), ("", None))
+        # 選了經 Switch 的照原來的問 VPN 位址
+        g.save_state({"done": []})
+        st = g.load_state()
+        h.addresses = ["10.1.2.9"]
+        self.assertIsNone(h.call(lambda: g.configure_server(st), "2", "10.1.2.9", "y")[1])
+        self.assertEqual((g.SERVER, st), ("10.1.2.9", {"done": [], "vpn_server": "10.1.2.9"}))
+
+    def test_new_vm_without_switch(self):
+        """全新的 VM 選直連：開通碼照樣產生得出來，只有直連的跳板機收得下。"""
+        h = self.gpu()
+        g, c = h.m, self.jump.m
+        g.ROLE = g.STATE_NAME = "vm"
+        st, g.SERVER = g.load_state(), ""
+        self.assertIsNone(h.call(lambda: g.configure_server(st), "1")[1])
+        self.assertEqual((g.SERVER, g.load_state()), ("172.31.251.2", {"done": [], "switch_off": 1}))
+        u = {"n": 1, "name": "one", "key": key(), "tunnel": key(), "port": 2222, "hostkey": key(), "active": True}
+        with patch.object(g, "read_hostkey", return_value=u["hostkey"]), patch.object(g, "verify_container_access"):
+            out, why = h.call(lambda: g.show_grant(u, {"users": [u]}))
+        self.assertIsNone(why, out)
+        self.assertIn("- 直連：直接交給跳板機的管理員", out)
+        data = self.code(out, "GRANT")
+        self.assertEqual((data["server"], data["port"]), ("172.31.251.2", 2222))
+        jump = self.state("two", path="direct", switch=False)
+        self.assertIsNone(self.jump.call(lambda: c.check_access_identity(jump, data))[1])
+
+    def test_connect_to_another_jump(self):
+        """一次只連一台跳板機：換成另一台時先說明後果，預設不換；同一台換了位址或金鑰時照原來的做。"""
+        h = self.gpu()
+        g, st = h.m, self.connected(h)
+        before = tree(h.root/"etc")
+        self.d["hostkey"], mine = key(), self.d["hostkey"]
+        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump="100.64.3.99"), "")
+        self.assertIsNone(why)
+        self.assertIn(f"現在連的是另一台跳板機 {JUMP}", out)
+        self.assertEqual((tree(h.root/"etc"), st["direct"]["jump"]["jump"]), (before, JUMP))
+        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump="100.64.3.99"), "y")
+        self.assertEqual((why, st["direct"]["jump"]["jump"]), (None, "100.64.3.99"))
+        self.assertIn("IPAddressAllow=100.64.3.99 ", h.path("/etc/systemd/system/tp-direct@.service").read_text())
+        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump=JUMP), "y")
+        self.assertNotIn("另一台跳板機", out)
+        self.d["hostkey"] = mine
+        out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h, jump=JUMP), "y")
+        self.assertEqual((why, "另一台跳板機" in out), (None, False))
 
     # ---- VM：選單 14 ----
 
