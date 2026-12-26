@@ -61,6 +61,8 @@ class Machine:
                   patch.object(self.m, "direct_account", lambda: (self.accounts.add("tp-direct"), (os.getuid(), os.getgid()))[1])):
             p.start()
             test.addCleanup(p.stop)
+        if hasattr(self.m, "direct_ids"):       # 只在 GPU 角色
+            self.m.direct_ids = lambda: (os.getuid(), os.getgid())
 
     def sshd(self, first="", last="", include=True):
         self.config.write_text(f"{first}HostKey {self.root}/etc/ssh/hostkey\nPidFile {self.root}/pid\nUsePAM no\n"
@@ -107,6 +109,9 @@ class Machine:
                     self.active.add(u)
                 elif verb == "stop" or (verb == "disable" and "--now" in cmd):
                     self.active -= {x for x in self.active if re.fullmatch(re.escape(u).replace(r"\*", ".*"), x)}
+        elif name == "ssh":
+            assert cmd[1:3] == ["-G", "-F"], cmd
+            return subprocess.run(cmd, capture_output=True, text=True)
         elif name == "journalctl":
             return done(cmd, 0, self.journal.get(cmd[cmd.index("-u") + 1], ""))
         elif name == "getent":
@@ -118,21 +123,21 @@ class Machine:
         return done(cmd)
 
     def call(self, fn, *answers):
-        """執行 fn，依序輸入 answers（要剛好用完）。回傳 (輸出, 錯誤訊息或 None)。"""
+        """執行 fn，依序輸入 answers（要剛好用完；也可以是一個函式：從問題得到回答）。回傳 (輸出, 錯誤訊息或 None)。"""
         out, left, why = io.StringIO(), list(answers), None
 
         def reply(prompt=""):
             out.write(prompt + "\n")
             if not left:
                 raise EOFError
-            return left.pop(0)
+            return left[0](prompt) if callable(left[0]) else left.pop(0)
         with patch.dict(os.environ, self.env), patch("builtins.input", reply), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(out):
             try:
                 fn()
             except (self.m.Fail, self.m.Stop) as e:
                 why = str(e)
-        if left:
+        if left and not callable(left[0]):
             raise AssertionError(f"沒有用到的輸入 {left}：\n{out.getvalue()}")
         return out.getvalue(), why
 
@@ -781,7 +786,7 @@ class Direct(unittest.TestCase):
 
         def code(out):
             return g.code_decode(re.search(r"^TPGPU1-DKEY-\S+$", out, re.M)[0], "DKEY")[1]
-        self.assertIn("還沒有直連的金鑰", h.call(lambda: g.direct_connect(st))[1])
+        self.assertIn("直連的金鑰還沒有產生", h.call(lambda: g.direct_connect(st))[1])
         out, why = h.call(lambda: g.direct_begin(st), "10.1.2.3", "n", "gpu.example.com", EGRESS)
         self.assertIsNone(why, out)
         first = code(out)
@@ -809,7 +814,7 @@ class Direct(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertIn(text, h.call(lambda: g.direct_connect(st), self.direct_code(h, **change))[1])
         self.assertNotIn("jump", st["direct"])
-        self.assertEqual([x for x in h.cmds if x.startswith("systemctl")], [])
+        self.assertEqual([x for x in h.cmds if x.startswith("systemctl") and "is-active" not in x], [])
         with patch.object(g, "keyscan", return_value=[]):
             out, why = h.call(lambda: g.direct_connect(st), self.direct_code(h))
         self.assertIn("可能跳板機的雲端防火牆還沒開放", out)
@@ -854,6 +859,10 @@ class Direct(unittest.TestCase):
                 ("error: ssh: connect to host 100.64.3.20 port 22: Connection timed out", "雲端防火牆沒有開放"),
                 ("error: ssh: connect to host 100.64.3.20 port 22: Connection refused", "SSH 埠不對"),
                 ("error: kex_exchange_identification: Connection closed by remote host", "fail2ban"),
+                # 這台自己的檔案有問題，不是跳板機拒絕
+                ("Can't open user config file /etc/tp-direct/users.conf: Permission denied", "這台的 ssh 用不了直連的設定檔"),
+                ("/etc/tp-direct/users.conf: line 9: Bad configuration option: compresion", "這台的 ssh 用不了直連的設定檔"),
+                ("/etc/tp-direct/users.conf: terminating, 1 bad configuration options", "這台的 ssh 用不了直連的設定檔"),
                 ("fatal: something new", None)):
             with self.subTest(line=line):
                 h.journal["tp-direct@users.service"] = noise.format(line)
@@ -863,6 +872,8 @@ class Direct(unittest.TestCase):
                 self.assertEqual("  → " in out, bool(want))
                 if want:
                     self.assertIn(want, out)
+                # 跳板機明確拒絕的，才不再試（見 direct_request 的 refused）
+                self.assertEqual(any(p in line for pats, _ in g.DIRECT_HINTS[:2] for p in pats), "publickey" in line or "Host key" in line)
 
     def test_switch_off_and_back(self):
         """停用 Switch 的入口，之後 VPN 位址也沒有了：檢查、換新版設定包照樣能用；位址還在時可以恢復。"""

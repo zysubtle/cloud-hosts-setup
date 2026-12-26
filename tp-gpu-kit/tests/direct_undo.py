@@ -26,8 +26,9 @@ import time
 from unittest.mock import patch
 
 KIT = Path(__file__).resolve().parents[1]
-SCENARIOS = ("refused", "port", "back", "kill", "terminate", "power", "keys", "dead", "stuck")
+SCENARIOS = ("refused", "port", "back", "kill", "terminate", "power", "keys", "dead", "stuck", "once", "damaged", "undone", "lostkey", "unusable")
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "")
+ENABLED = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"systemd/user"       # where "enable" puts its links
 KINDS = ("users", "admin")
 ME = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
 sys.dont_write_bytecode = True
@@ -48,9 +49,17 @@ for name, t in units.items():
     t = re.sub(r"\btp-direct(?=(-try)?@)", TAG, t.replace("multi-user.target", "default.target"))
     (U/name).write_text(t.replace("[Service]\n", f"[Service]\nEnvironment=TP_SETUP_TEST={R} TP_DIRECT_SCALE={SCALE}\n"))
 '''
+# "deny" holds "<n> <arguments>": the n-th request like that from now on is not accepted; all others are
 WRAP = r'''#!/usr/bin/python3 -I
-import subprocess, sys
-name = sys.argv[0].rsplit("/", 1)[1]
+import os, subprocess, sys
+name, line, deny = sys.argv[0].rsplit("/", 1)[1], " ".join(sys.argv[1:]), "%(R)s/deny"
+if name == "systemctl":
+    with open("%(R)s/calls", "a") as f: f.write(line + "\n")
+    n, what = open(deny).read().split(" ", 1) if os.path.exists(deny) else (0, "")
+    if line == what:
+        os.remove(deny)
+        if n == "1": sys.exit("Failed to restart unit: Transport endpoint is not connected")
+        with open(deny, "w") as f: f.write(f"{int(n) - 1} {what}")
 if sys.argv[1] == "daemon-reload": subprocess.run(["/usr/bin/python3", "-I", "%(R)s/map.py"], check=True)
 r = subprocess.run(["/usr/bin/" + name, "--user", *[a.replace("tp-direct", "%(TAG)s") for a in sys.argv[1:]]],
                    capture_output=True, text=True)
@@ -144,6 +153,8 @@ class Lab:
         for f in ("systemctl", "journalctl"):
             (r/"bin"/f).write_text(WRAP % values)
             (r/"bin"/f).chmod(0o755)
+        for f in ("ss", "ssh"):
+            (r/"bin"/f).symlink_to("/usr/bin/" + f)
         gpu = Sshd(self, "gpu")
         os.environ.update(TP_SETUP_TEST=str(r), TP_DIRECT_USER=ME, TP_RELAY_SSHD_CONFIG=str(gpu.d/"conf"),
                           PATH=f"{r}/bin:{os.environ['PATH']}")
@@ -159,6 +170,7 @@ class Lab:
         self.check("first setup: both connections are up, with their ports open on the jump host",
                    self.up() == [*KINDS] and all(map(self.listening, (self.port_a, self.port_a + 77, self.port_a + 79))), out)
         self.check("first setup installs nothing for later changes", not (r/"srv/tp-vm/tp-direct-change.py").exists())
+        self.unit = r/"etc/systemd/system/tp-direct@.service"
         self.before, self.since = self.files(), self.entered()
 
     def boot(self, n):
@@ -168,7 +180,7 @@ class Lab:
         """Also what an earlier run left behind when it was killed."""
         sh("systemctl", "--user", "disable", "--now", f"{self.tag}-change.service", *(f"{self.tag}@{k}.service" for k in KINDS), check=False)
         sh("systemctl", "--user", "stop", f"{self.tag}*", check=False)
-        for p in self.units.rglob(f"{self.tag}*"):
+        for p in (*self.units.rglob(f"{self.tag}*"), *ENABLED.rglob(f"{self.tag}*")):     # "disable" does nothing for a missing unit
             p.unlink()
         sh("systemctl", "--user", "daemon-reload", check=False)
         sh("systemctl", "--user", "reset-failed", f"{self.tag}*", check=False)
@@ -178,14 +190,20 @@ class Lab:
         for p in self.procs:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(p.pid, signal.SIGTERM)
+        for p in self.procs:
+            p.wait(10)                          # sshd removes its own pid file
         shutil.rmtree(self.root)
 
     # -- the script --
 
     def call(self, fn, *answers):
+        """answers: what is typed, one after the other; or a function from the question to the answer."""
         left, out = list(answers), io.StringIO()
 
         def reply(prompt=""):
+            if left and callable(left[0]):
+                print(prompt)
+                return left[0](prompt)
             print(prompt + (left[0][:12] if left else ""))
             if not left:
                 raise EOFError
@@ -200,6 +218,10 @@ class Lab:
 
     def paste(self, jump, *answers, port=0):
         return self.call(lambda: self.g.direct_connect(self.st), jump.code(port), *answers)
+
+    def agree(self, jump):
+        """Paste, and say yes to every question, whatever this version of the script asks."""
+        return self.call(lambda: self.g.direct_connect(self.st), lambda prompt: jump.code() if "貼上直連碼" in prompt else "y")
 
     def leave(self, jump, port=0):
         """Paste, and lose the session (and the script) as soon as the change has been handed over."""
@@ -217,7 +239,8 @@ class Lab:
         return {k: " ".join(sh("ssh-keygen", "-y", "-f", self.d/f"{k}.key{new}").stdout.split()[:2]) for k in KINDS}
 
     def files(self):
-        return {p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file() and p.name != "last.json"}
+        return {**{p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file() and p.name != "last.json"},
+                "unit": self.unit.read_bytes() if self.unit.exists() else b""}
 
     def show(self, unit, *names):
         r = sh("systemctl", "--user", "show", "-p", ",".join(names), unit).stdout
@@ -236,6 +259,13 @@ class Lab:
     def listening(self, port):
         with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 1):
             return True
+        return False
+
+    def login(self, port):
+        """What an administrator on the jump host gets from this port: the GPU host's sshd answers through the tunnel."""
+        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 3) as s:
+            s.settimeout(5)
+            return s.recv(20).startswith(b"SSH-2.0-")
         return False
 
     def last(self):
@@ -275,7 +305,8 @@ class Lab:
     def restored(self, label):
         self.check(f"{label}: the original settings are back and both connections are up again",
                    self.files() == self.before and self.up() == [*KINDS] and self.last()["result"] == "back"
-                   and self.listening(self.port_a) and self.listening(self.port_a + 79))
+                   and self.listening(self.port_a) and self.login(self.port_a + 79))
+        self.check(f"{label}: no connection is left on the new jump host", not self.listening(self.port_b))
         self.check(f"{label}: nothing of the change is left", self.clean())
 
 
@@ -367,7 +398,7 @@ def dead(lab):
     lab.wait(lambda: not lab.up(), 20, "the end of the original connections")
     out = lab.paste(lab.b, "y")
     lab.check("the original jump host is gone, the new one refuses: no claim that anything was restored",
-              "本來就沒有連上" in out and "兩組設定都連不上" in out and "✓ 已經恢復" not in out, out)
+              "本來就沒有連上" in out and "沒有一組設定是兩條都連上的" in out and "✓ 已經恢復" not in out, out)
     time.sleep(70*lab.scale)
     lab.check("still trying both", lab.phase() == "wait" and lab.up() == [])
     lab.b.accept(**lab.keys())
@@ -392,6 +423,102 @@ def stuck(lab):
     lab.check("changed to the new jump host", lab.last()["result"] == "new" and lab.up() == [*KINDS] and lab.clean())
     for s in quiet:
         s.close()
+
+
+def once(lab):
+    """The new jump host's port for the administrators is taken. While the change is being undone, systemd does not accept the
+    request to restart the users' connection, one single time. (R2.3.2 left users on the new and admin on the original jump host.)"""
+    lab.b.accept(**lab.keys())
+    (lab.root/"deny").write_text("2 restart --no-block tp-direct@users.service")     # the first moves it, the second is the undo
+    (lab.root/"calls").unlink()
+    with lab.taken(lab.port_b + 79):
+        out = lab.paste(lab.b, "y")
+    lab.check("one request to systemd failed while undoing", not (lab.root/"deny").exists(), out)
+    lab.restored("one request failed")
+    lab.check("it says so, and that both are back", "！systemd 沒有接受重新啟動同事用連線的要求" in out and "✓ 已經恢復原來的設定：兩條都連回" in out, out)
+    asked = (lab.root/"calls").read_text().splitlines()
+    lab.check("asked again for the users' connection only, the administrators' one was not interrupted again",
+              [asked.count(f"restart --no-block tp-direct@{k}.service") for k in KINDS] == [3, 2], "\n".join(asked))
+    since = lab.entered()
+    out = lab.call(lambda: lab.g.direct_state(lab.st))
+    lab.check("the status: both connected", out.count("連上跳板機了") == 2, out)
+    time.sleep(12*lab.scale)
+    lab.check("and they stay", lab.entered() == since)
+
+
+def damaged(lab):
+    """Both connections are up, but a file they were started with is gone. Another code is pasted, and that jump host refuses both
+    keys: no first setup over the original settings. (R2.3.2 lost both connections.)"""
+    for f in (lab.d/"users.conf", lab.d/"admin.conf", lab.d/"known_hosts", lab.unit):
+        f.unlink()
+        if f == lab.unit:                       # as any package does that is installed meanwhile
+            sh(lab.root/"bin/systemctl", "daemon-reload")
+        out = lab.agree(lab.b)
+        lab.check(f"without {f.name}: not changed, and the original connections were never interrupted",
+                  lab.entered() == lab.since and lab.up() == [*KINDS] and lab.login(lab.port_a + 79), out)
+        lab.check(f"without {f.name}: it says what is missing, and puts it back",
+                  f.name in out and "這台設定過直連，但是有檔案不能用了" in out and lab.files() == lab.before
+                  and "✗ 沒有換。原來的設定和連線都沒有動過" in out, out)
+    os.kill(int(lab.show(f"{lab.tag}@users.service", "MainPID")[0]), signal.SIGTERM)
+    lab.wait(lambda: lab.up() == [*KINDS] and lab.entered()[0] != lab.since[0], 20*lab.scale + 5, "a new users' connection")
+    lab.check("with the service file back, systemd reconnects a dropped connection again", lab.listening(lab.port_a))
+
+
+def undone(lab):
+    """A file is gone, and the new jump host accepts the logins but not the administrators' port: changed, and changed back."""
+    lab.b.accept(**lab.keys())
+    (lab.d/"known_hosts").unlink()
+    with lab.taken(lab.port_b + 79):
+        lab.agree(lab.b)
+    lab.restored("without known_hosts")
+    lab.unit.unlink()
+    lab.agree(lab.b)
+    lab.check("without the service file: changed when the new jump host works", lab.last()["result"] == "new" and lab.up() == [*KINDS]
+              and lab.listening(lab.port_b) and lab.login(lab.port_b + 79) and lab.clean())
+
+
+def lostkey(lab):
+    """The key of the users' connection is gone, the connection still up: nothing to put back, so a new pair, beside what is there."""
+    (lab.d/"users.key").unlink()
+    left = lab.files()
+    out = lab.agree(lab.b)
+    lab.check("another jump host: refused, nothing touched", "stopped:" in out and "users.key" not in lab.files()
+              and (lab.files(), lab.entered()) == (left, lab.since), out)
+    out = lab.call(lambda: lab.g.direct_begin(lab.st), lambda prompt: "")
+    code = lab.g.code_decode(re.search(r"^TPGPU1-DKEY-\S+$", out, re.M)[0], "DKEY")[1]
+    new = {k: code[k] for k in KINDS}
+    lab.check("new keys are only put aside", new == lab.keys(".new") and lab.entered() == lab.since
+              and (lab.d/"admin.key").read_bytes() == lab.before["admin.key"] and not (lab.d/"users.key").exists(), out)
+    lab.a.accept(**new)
+    lab.a.cut()
+    lab.wait(lambda: lab.phase() is None, 90*lab.scale + 10, "the new keys")
+    lab.check("the jump host accepts them: both connections use the new keys", lab.up() == [*KINDS] and lab.keys() == new
+              and lab.login(lab.port_a + 79) and lab.clean())
+    lab.b.accept(**new)
+    out = lab.agree(lab.b)
+    lab.check("now the other jump host works", "✓ 直連換好了" in out and lab.up() == [*KINDS] and lab.login(lab.port_b + 79), out)
+
+
+def unusable(lab):
+    """Both connections are up and every file is there, but ssh would not take them any more when it starts again: a line it does not
+    know, and a key that others may read. The new jump host lets one connection in, not the other: changed back, so they are needed."""
+    def takes(kind):
+        return "Authenticated to" in sh("ssh", "-v", "-F", str(lab.d/f"{kind}.conf"), "-o", "ClearAllForwardings=yes", "-T", "tp-jump", "true",
+                                        check=False).stderr
+    lab.b.accept(**lab.keys())
+    lab.check("ssh takes the files of both connections", takes("users") and takes("admin"))
+    with open(lab.d/"admin.conf", "a", encoding="utf-8") as f:
+        f.write("  Compresion yes\n")
+    (lab.d/"users.key").chmod(0o644)
+    lab.check("now it takes neither, and the connections that are up do not notice",
+              not takes("users") and not takes("admin") and lab.entered() == lab.since and lab.up() == [*KINDS])
+    with lab.taken(lab.port_b + 79):
+        out = lab.agree(lab.b)
+    lab.check("it says which files, and what is wrong with them", "admin.conf：ssh 讀不懂（line" in out and "compresion" in out
+              and "users.key：擁有者或權限不對" in out, out)
+    (lab.d/"admin.conf.tp-bak").unlink(missing_ok=True)
+    lab.restored("with files that ssh would not take")
+    lab.check("ssh takes the files of both connections again", takes("users") and takes("admin"))
 
 
 def stop(number, _):
@@ -420,6 +547,7 @@ def main():
         finally:
             lab.close()
         return
+    made = [d for d in (ENABLED/"default.target.wants", ENABLED, ENABLED.parent) if not d.exists()]
     logs = {n: tempfile.TemporaryFile("w+") for n in names}
     runs = {n: subprocess.Popen([sys.executable, "-IB", __file__, "--one", n, *(["--real-time"] if scale == 1 else [])],
                                 stdin=subprocess.DEVNULL, stdout=logs[n], stderr=subprocess.STDOUT) for n in names}
@@ -431,6 +559,9 @@ def main():
             p.terminate()
         for p in runs.values():
             p.wait()
+        for d in made:
+            with contextlib.suppress(OSError):
+                d.rmdir()
     for n in names:
         logs[n].seek(0)
         text = logs[n].read()

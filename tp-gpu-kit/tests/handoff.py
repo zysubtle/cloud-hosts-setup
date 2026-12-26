@@ -190,12 +190,16 @@ class Rehearsal:
         """tp-direct@<kind>: the unit's ssh command without -f -y. It counts as active once every port listens."""
         current=self.links.get(kind)
         port={"users":26222,"admin":26022}[kind]
+        up=bool(current and current.poll() is None and self.listening(port))
         if action=="is-active":
-            return 0 if current and current.poll() is None and self.listening(port) else 3
+            return 0 if up else 3
+        assert action in ("restart","start","enable","stop","disable"),action
+        if action=="enable" or action=="start" and up:
+            return 0                               # systemd leaves a running service alone
         if current:
             lab.stop(self.links.pop(kind))
             time.sleep(.3)                     # the jump notices and frees the ports
-        if action=="restart":
+        if action in ("restart","start"):
             d=self.machines["gpu"]
             unit=(d/"etc/systemd/system/tp-direct@.service").read_text()
             assert f"IPAddressAllow={J} {V} 127.0.0.1" in unit.replace("172.31.251.2",V)
@@ -341,7 +345,11 @@ class Rehearsal:
             units=[x for x in cmd[2:] if x.startswith("tp-direct@")]
             if units:
                 kinds=[x[10:].split(".")[0] for x in units]
-                return result(cmd,rc=max(self.link("is-active" if cmd[1]=="is-active" else cmd[1],k) for k in kinds))
+                if cmd[1]=="show":                 # the status: which ssh runs; ss below says where it is connected to
+                    assert cmd[2:4]==["-p","ActiveState,MainPID,InvocationID"] and len(kinds)==1,cmd
+                    pid=self.links[kinds[0]].pid if self.link("is-active",kinds[0])==0 else 0
+                    return result(cmd,f"ActiveState={'active' if pid else 'activating'}\nMainPID={pid}\nInvocationID={pid or ''}\n")
+                return result(cmd,rc=max(self.link(cmd[1],k) for k in kinds))
             if cmd[1]=="disable" and "tp-vm-proxy@2222.socket" in cmd:
                 for n in self.ends:
                     lab.stop(self.ends[n][1])
@@ -362,6 +370,10 @@ class Rehearsal:
             if cmd[1]=="delete":
                 self.ufw_deleted=cmd[2:]
             return result(cmd,f"ufw allow from {S} to {G} port 2222:2299 proto tcp\n" if cmd[1:]==["show","added"] else "")
+        if cmd[:2]==["ss","-Htnp"]:
+            return result(cmd,sp.run(["/usr/bin/ss",*cmd[1:]],capture_output=True,text=True,check=True).stdout)    # the real connections
+        if cmd[:3]==["ssh","-G","-F"]:                                  # does ssh understand the settings; connects to nothing
+            return sp.run(["/usr/bin/ssh",*cmd[1:]],capture_output=True,text=True)
         if cmd[0] in ("virsh","python3","getent","ss","useradd","usermod","pkill","userdel"):
             return result(cmd)
         assert os.path.basename(cmd[0]) in ("sshd","ssh-keygen","ssh-keyscan"),cmd
@@ -550,7 +562,7 @@ class Rehearsal:
 
         # Two codes, the GPU host first
         early=call("gpu",["7","2","",""])
-        verify("direct: no key yet, nothing to connect with","還沒有直連的金鑰" in early and not self.links)
+        verify("direct: no key yet, nothing to connect with","直連的金鑰還沒有產生" in early and not self.links)
         dkey=emitted(call("gpu",["7","1",G,"y","",""]),"DKEY")
         verify("direct: DKEY repeats with the same keys",
                emitted(call("gpu",["7","1",G,"y","n","",""]),"DKEY")==dkey)

@@ -1,6 +1,6 @@
 # GPU 隔離環境（tp）：技術說明（審核、手動做法、測試）
 
-**R2.3.2 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
+**R2.3.3 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
 
 下文的 `GPU_VPN_IP` 為代號。Claude 伺服器與跳板分屬不同信任範圍。所有關於網路隔離的預期行為必須另行實證。使用者在容器可讀的內容可以經指令、日誌或檔案傳回。
 
@@ -492,6 +492,9 @@ sudo ufw allow proto tcp from <SWITCH_IP> to GPU_VPN_IP port 2222:2299
 # GPU 伺服器：兩條都是 active 才是連上了（ssh 在每個埠都開好以後才轉到背景）。原因看 journalctl
 systemctl is-active tp-direct@users tp-direct@admin
 sudo journalctl -u 'tp-direct@*' -n 50
+# GPU 伺服器：每一條實際連著的位址（ssh 只在啟動時讀設定檔，設定檔裡寫的不一定是現在連著的）。跳板機的 IP 和埠那一行；
+# 172.31.251.2 和 127.0.0.1 的是從跳板機轉送進來的
+for k in users admin; do sudo ss -Htnp state established | grep "pid=$(systemctl show -p MainPID --value tp-direct@$k),"; done
 # 跳板機：tp-direct 從 GPU 伺服器的出口 IP 登入時的有效設定；直連的埠只在 127.0.0.1
 sudo sshd -T -C user=tp-direct,host=x,addr=<GPU 伺服器的出口 IP> | grep -iE 'permit|forward|maxsessions|forcecommand|authorizedkeysfile'
 sudo ss -ltnH 'sport >= :26022 and sport <= :26299' | awk '{print $4}'     # 78 個同事用的埠和 26022，都是 127.0.0.1
@@ -506,17 +509,34 @@ sudo ss -ltnH 'sport >= :26022 and sport <= :26299' | awk '{print $4}'     # 78 
 
 | 階段 | 做什麼 | 接下來 |
 |---|---|---|
-| `try` | 記下原來哪幾條連著（剛好在重新連線時最多等 60 秒）。用臨時的 `tp-direct-try@` 登入新的位址，兩把金鑰各一次，不開埠；明確被拒絕就不再試 | 都登入得了 → `new`；不行 → 結束，沒有變更 |
+| `try` | 記下原來哪幾條連著（剛好在重新連線時最多等 60 秒）。用臨時的 `tp-direct-try@` 登入新的位址，兩把金鑰各一次，不開埠；明確被拒絕就不再試。只換金鑰時不登入（跳板機還不收新的），只確認換得了：原來的設定檔都在、systemd 會照做、讀得到兩條連線的狀態 | 都登入得了 → `new`；換金鑰、換得了 → `wait`；不行 → 結束，沒有變更 |
 | `new` | 換同事用的，連上後換管理用的；每條最多等 60 秒，最後兩條一起維持 20 秒 | 成功 → `keep`；失敗、中途停掉或重新開機 → `old` |
-| `old` | 換回原來的設定、重新連線，最多等 90 秒，連上後維持 10 秒 | 原來連著的都連回來 → 結束；沒有 → 說明恢復失敗，到 `wait` |
-| `wait` | 兩組輪流試，每組 60 秒（被拒絕時 20 秒），直到有一組連上。只連上一條時不動它，另一條照樣重試。維持不到 20 秒就斷的不算連上；一直這樣的話，5 分鐘後也換另一組 | 新的連上 → `keep`；原來的連上 → 結束 |
+| `old` | 換回原來的設定、重新連線，最多等 90 秒，連上後維持 10 秒 | 兩條都重新啟動過、原來連著的都連回來 → 結束；沒有 → 說明恢復失敗，到 `wait` |
+| `wait` | 兩組輪流試，每組 60 秒（被拒絕時 20 秒），直到有一組連上。只連上一條時不動它，另一條照樣重試：只要它還連著，就一直停在這一組，重新開機以後也是。維持不到 20 秒就斷的不算連上；一直這樣的話，5 分鐘後也換另一組 | 新的連上 → `keep`；原來的連上 → 結束 |
 | `keep` | 把新的設定、`known_hosts` 和私鑰改成正式的檔案，刪掉準備用的 | 結束 |
 
+- **怎樣算換過了**（R2.3.3 起）：一條連線換成另一組設定有三步，分開記在 `change.json`，停在哪一步都接得下去。設定檔的內容對、服務是 `active`，都不表示換過了：可能還是原來那一次執行，用的是換以前的設定。
+  1. 設定檔換好了：`at` 記下每一條的設定檔現在是哪一組。
+  2. systemd 接受了重新啟動的要求：`todo` 裡這一條的 `step` 從 `ready` 變成 `asked`。
+  3. 服務用這個設定檔啟動過了：看到這一條的 `InvocationID` 和換設定檔時的（`run`）不同，才從 `todo` 刪掉。
+
+  還在 `todo` 裡的，不管要求失敗、逾時還是沒有下文，都每 5 秒再要求一次；不在裡面的不動，所以已經換好的那一條不會跟著中斷。還有一條在 `todo` 裡，就不會說換好了或恢復了。換到一半又換回來、而它其實一直沒有重新啟動過的話，用的本來就是原來的設定，也不會重新啟動它。R2.3.2 留下的 `change.json` 沒有這些記錄：接手時把要求過、之後卻沒有再連上過的那一條再重新啟動一次。選 6 換上新的 `tp-direct-change.py` 時，還沒有結果的變更馬上由新的程式接著做，換到一半的會先換回原來的設定。
+
+  開始換的時候也不假設連著的就是設定檔裡的那一台：`gpu-side.py` 用 `ss` 看兩條連線實際連著的位址，不同的連同是哪一次執行記進 `apart`。這種連線換過去又換回來時一定重新啟動；沒有動到的就讓它連著，結果裡也說它「沒有動過」，不說它連回原來的了。
 - **怎樣算連上**：ssh 登入成功、每一個 `RemoteForward` 都開好以後服務才是 `active`（`ExitOnForwardFailure yes`、`Type=forking`），再維持上面的時間。從 GPU 伺服器只看得到這裡；埠後面的容器通不通，由跳板機選「檢查」確認。
 - **不會兩邊都沒有**：原來的設定檔、單元檔複製到 `/etc/tp-direct/old`，私鑰和 `known_hosts` 在 `keep` 以前不動。設定檔一次整個換掉並寫進磁碟；不管停在哪一步，正在用的設定檔指到的主機金鑰和私鑰都是完整的一組。連線只會重新啟動，不會只是停掉。換的時候 `IPAddressAllow` 同時有新舊兩個位址。
-- **換金鑰**：新的是 `users.key.new`、`admin.key.new`，從 `wait` 開始，先用原來的；跳板機改收新的、原來的連不上時才輪到新的。
+- **換金鑰**：新的是 `users.key.new`、`admin.key.new`。先在 `try` 確認換得了，到 `wait` 以後 `gpu-side.py` 才印出新的直連金鑰碼（R2.3.3 起）：對方貼上以後原來的金鑰就沒有用了，全靠這個服務換過去；它沒有接手或換不了的話，新的金鑰刪掉、不印。在 `wait` 先用原來的；跳板機改收新的、原來的連不上時才輪到新的。兩條都用新的連上、還在維持 20 秒的時候，不接受另一個直連碼。
 - **限制**：這個服務寫得了的只有 `/etc/tp-direct` 和 `/etc/systemd/system`，沒有改網路設定的權限（`CapabilityBoundingSet` 沒有 `CAP_NET_ADMIN`），只執行 `systemctl` 和 `journalctl`，只碰 `tp-direct@`、`tp-direct-try@`。
-- 結果在 `/etc/tp-direct/last.json`，下次執行 `gpu-side.py` 時印出來。過程：`sudo journalctl -u tp-direct-change`。磁碟滿了、結果寫不下來時，`gpu-side.py` 會說沒有留下結果；連線不受影響，有空間以後服務會接著做完。
+- **原來的設定要完整才換**（R2.3.3 起）：換不回來的話就不換。`gpu-side.py` 把這台分成三種（`direct_check()`）：
+
+  | 狀態 | 怎樣算 | 貼上直連碼時 |
+  |---|---|---|
+  | 第一次設定 | 檔案不齊全，而且沒有設定過的跡象。只產生過金鑰、停在第一次寫檔案的時候都算 | 直接寫入、啟動 |
+  | 完整 | `known_hosts`、`users.conf`、`admin.conf`、`tp-direct@.service` 都在，內容完整、位址對得上，`ssh -G` 讀得懂；兩把私鑰都讀得出來；照擁有者和權限，帳號 `tp-direct` 都讀得到，私鑰別人讀不到 | 上面的步驟 |
+  | 設定過，但是不完整 | 不符合上面任何一項，但是有任何一樣設定過的跡象：`gpu.json` 記下的直連碼、`last.json`、還沒有結果的變更、服務設成開機時啟動，或有一條正連著 | 先補回來才換；不補就不換，連著的不動 |
+
+  補設定檔時先核對：直連碼要和還在的設定檔、`known_hosts`、服務，以及兩條連線實際連著的位址都對得上，才照它寫入有問題的那幾個。只是擁有者、權限不對的，改回來就好，不用直連碼。都不重新啟動；`tp-direct@.service` 不見過的話另外執行 `systemctl start`，對連著的沒有影響，只啟動這段時間斷掉、systemd 不再重試的。換金鑰和選 6 也先經過同樣的檢查：不完整時不換金鑰、不換直連的服務；`tp-direct@.service` 不見了又補不回來、還有連線連著時，選 6 整個停下來，因為換其他檔案時的 `daemon-reload` 會讓連著的斷線以後不再重試。`tp-direct-change.py` 開始換以前自己也再核對一次原來的檔案。
+- 結果在 `/etc/tp-direct/last.json`，下次執行 `gpu-side.py` 時印出來。過程：`sudo journalctl -u tp-direct-change`。換好或換回來以後磁碟才滿、只差結果寫不下來的話，`gpu-side.py` 會說沒有留下結果，連線不受影響。換到一半就滿了的話，每一步都要先記進 `change.json` 才做，所以要等有空間才會接著換好或換回來：在那之前服務每 5 秒再試一次，連線停在那時的樣子：可能只有一條連著，也可能兩條連著不同的跳板機。換以前先看 `df -h /`。
 
 ## VM 裡：驅動、Docker、映像
 
@@ -1049,7 +1069,7 @@ findmnt -rn -o TARGET,OPTIONS | grep '^/srv/tp-gpu/export/'          # 實際掛
 
 GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」試一次（每一步寫了目的和應該看到什麼）。逐項的完整做法見「驗收」的「指定資料夾、放入資料（VM 裡）」。
 
-## R2.3.2 客戶端設定
+## R2.3.3 客戶端設定
 
 `tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`。R2.2.6 也只改 GPU 和 Claude 角色：GPU 角色見「放入資料」的唯讀放入記錄和 GPU 伺服器上一步放入，Claude 角色見下一段 `tp data` 的放入記錄；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。R2.2.7 只改 GPU 角色（放入資料的選單）。R2.3.0 改了 GPU 和跳板角色（見「連線路徑」的直連），Claude 角色沿用 R2.2.6：連線碼、同事的 SSH 設定和 `tp` 都不變。
 
@@ -1091,7 +1111,7 @@ GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同�
 
 ## 驗收
 
-以下是原開發架構的參考案例。R2.3.2 實測範圍及現場核對項目以 `REVIEW.md` 為準。
+以下是原開發架構的參考案例。R2.3.3 實測範圍及現場核對項目以 `REVIEW.md` 為準。
 
 ### GPU 伺服器
 
@@ -1252,6 +1272,7 @@ UDP：在 VM 上開一個接收端（上一節的 `python3` 指令），在 30 �
   3. GPU 伺服器貼上這個直連碼。應該看到同事用的連上了，管理用的沒有連上（跳板機上的埠還被佔用），接著「✓ 已經恢復原來的設定：兩條都連回 <跳板機的 IP>:<原來的埠> 了」，全程約兩分鐘。沿著直連登入的話中間會斷線，等兩分鐘再登入、執行腳本，會印出同樣的結果。
   4. 不執行第 2 步，再貼一次同一個直連碼：應該看到「✓ 直連換好了」。
   5. 跳板機照第 1 步把埠填回原來的，印出直連碼，GPU 伺服器貼上換回來；看到「✓ 直連換好了」以後，再關掉跳板機的 2200。
+  6. 試一次設定檔不見了（R2.3.3 起）。在 GPU 伺服器執行 `sudo mv /etc/tp-direct/admin.conf /root/`，再執行腳本：進主選單時應該提醒選 7，選 7 應該列出「/etc/tp-direct/admin.conf：不見了」並問「現在補回來？」，按 Enter 補回來。`sudo cmp /etc/tp-direct/admin.conf /root/admin.conf` 沒有輸出就是和原來相同，最後刪掉 `/root/admin.conf`。前後各執行一次 `systemctl show -p ActiveEnterTimestamp tp-direct@users tp-direct@admin`，時間應該相同：兩條連線都沒有斷過。
 
 ### 防火牆和檢查（VM 裡）
 
@@ -1534,7 +1555,7 @@ sudo update-grub && sudo update-initramfs -u -k all    # 兩個都成功了才�
 # 直連（設定過才有；沿著它登入這台的話會斷線，放到最後做）
 sudo systemctl disable --now tp-direct-change.service      # 先停它，不然它可能又把連線啟動起來；沒有裝的話會說找不到
 sudo systemctl disable --now tp-direct@users.service tp-direct@admin.service
-sudo rm -rf /etc/tp-direct /etc/systemd/system/tp-direct@.service /etc/systemd/system/tp-direct-try@.service /etc/systemd/system/tp-direct-change.service
+sudo rm -rf /etc/tp-direct /etc/systemd/system/tp-direct@.service{,.tp-bak} /etc/systemd/system/tp-direct-try@.service /etc/systemd/system/tp-direct-change.service
 sudo pkill -u tp-direct; sudo userdel tp-direct
 # systemd 的單元檔、/srv/tp-vm、進度紀錄
 sudo rm -rf /srv/tp-vm /etc/systemd/system/tp-vm-guard.service /etc/systemd/system/tp-vm-guard.timer \
@@ -1642,6 +1663,6 @@ sudo sh -c 'grep -l dbg-container-exec /etc/sudoers.d/tmp* 2>/dev/null'
 
 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）。每個帳號裡的舊版設定（`~/.ssh/config` 的 `gpu-debug` 區塊等），`install-tp.py --remove` 會一起移除，清單見 `手冊-用戶.md` 的「移除」。
 
-## R2.3.2 測試狀態
+## R2.3.3 測試狀態
 
 見 `REVIEW.md`。本版未繼承其他版本的通過記錄。

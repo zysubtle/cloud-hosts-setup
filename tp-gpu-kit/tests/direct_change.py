@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""直連：換設定、換金鑰、換新版的服務，連不上時自動換回原來的（R2.3.2，host/tp-direct-change.py）。
+"""直連：換設定、換金鑰、換新版的服務，連不上時自動換回原來的（R2.3.2 起，host/tp-direct-change.py）。
 真的 ssh 和 sshd 的演練在 direct_undo.py。
 
 The real script and the real program run against a simulated systemd, simulated jump hosts and a simulated clock, so
-every moment can be tried, including a crash or a power cut before each single step. No root, no real service."""
+every moment can be tried: a crash or a power cut before each single step, and each single request that systemd does not
+accept, or accepts without answering (R2.3.3). No root, no real service."""
 import contextlib
 import errno
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -31,7 +33,24 @@ LINKS = tuple(f"tp-direct@{k}.service" for k in KINDS)
 CHANGE = "tp-direct-change.service"
 OTHER = "100.64.3.99"
 TP = 990                # 帳號 tp-direct 的 uid、gid（測試時不是 root，擁有者記在檔案的 xattr 裡）
+HOWS = ("killed", "power cut", "shutdown")
+DEAF = ("refused", "late", "hung", "lost", "deaf")      # 要求 systemd 做的事沒有成功
+FAULTS = ("disk full", *DEAF)                   # 程式沒有停掉，是這台出了問題（見 World.run）
+A_GONE = ("old dies", "drops", "old dead", "replaced")      # 換的時候，原來的跳板機也連不上（見 stories）
 STANDARD = ["admin.conf", "admin.key", "known_hosts", "last.json", "users.conf", "users.key"]
+UNIT = "/etc/systemd/system/tp-direct@.service"
+# 設定過以後哪些檔案不能用了（寫法見 lose）。前一組補得回來；LOST_KEYS 的私鑰補不回來
+DAMAGE = {"users.conf": ["users.conf"], "admin.conf": ["admin.conf"], "known_hosts": ["known_hosts"], "service": [UNIT],
+          "both settings": ["users.conf", "admin.conf"], "all but the keys": ["users.conf", "admin.conf", "known_hosts", UNIT],
+          "half of users.conf": ["~users.conf"], "half of admin.conf": ["~admin.conf"], "half of known_hosts": ["~known_hosts"],
+          "half of the service": ["~" + UNIT], "a mistake in users.conf": ["? users.conf"], "a mistake in admin.conf": ["? admin.conf"],
+          "a line of admin.conf": ["-IdentityFile admin.conf"], "another line of users.conf": ["-UserKnownHostsFile users.conf"],
+          "users.conf put back by root": ["!0:0:640 users.conf"], "admin.conf only for root": ["!0:990:600 admin.conf"],
+          "known_hosts only for root": ["!0:0:600 known_hosts"], "users.key put back by root": ["!0:0:600 users.key"],
+          "admin.key open to others": ["!990:990:640 admin.key"], "the folder": ["!0:0:750 /etc/tp-direct/"],
+          "all kinds": ["admin.conf", "? users.conf", "!0:0:640 known_hosts", "!0:0:600 admin.key"]}
+WHY = {"": "不見了", "~": "不完整", "-": "不完整", "?": "ssh 讀不懂（line", "!": "擁有者或權限不對"}
+LOST_KEYS = {"users.key": ["users.key"], "admin.key": ["admin.key"], "both keys": ["users.key", "admin.key"], "half of users.key": ["~users.key"]}
 
 
 class Killed(BaseException):
@@ -54,6 +73,7 @@ class Jump:
 class Unit:
     def __init__(self):
         self.state, self.enter, self.due, self.step, self.ports, self.jump, self.used = "inactive", 0.0, None, None, [], None, None
+        self.run = ""           # InvocationID：每次真的啟動時換一個；等著重試時還是上一次的
 
 
 class World:
@@ -64,6 +84,13 @@ class World:
         self.jumps, self.units, self.loaded, self.messages, self.calls, self.events = {}, {}, {}, [], [], []
         self.pubs, self.steps, self.stop_at, self.limit, self.watch = {}, 0, None, None, lambda: None
         self.silent = False     # systemctl 沒有回應
+        self.faults, self.trouble = {}, None    # 程式做到第幾步時這台出什麼問題（FAULTS）：見 step、reply
+        self.fault = lambda args: None      # 也可以指定哪些 systemctl 要求會出問題
+        self.deaf = 0           # systemd 不接受任何要求，到這個時間為止
+        self.nameless = False   # systemctl show 沒有 InvocationID
+        self.torn = False       # 這個測試弄丟了設定檔：服務啟動時讀不到，算連不上（平常不應該發生，直接當成錯誤）
+        self.blind = False      # ss 看不出連著哪一台
+        self.runs, self.needless = 0, []    # needless：重新啟動了本來就用著現在這組設定、連著的連線：(時間, 服務)
         self.full = 0           # 磁碟滿了，到這個時間為止
         self.ups = []           # 每一次連上：(時間, 服務)
         self.trace, self.changed, self.how, self.down = None, True, "killed", False
@@ -141,18 +168,20 @@ class World:
         text = self.loaded[template + ".service"] if text is None else text
         path = self.path(re.search(r"^ExecStart=/usr/bin/ssh -F (\S+) -f -N -y tp-jump$", text, re.M)[1].replace("%i", kind))
         conf = path.read_text()
+        if self.torn:
+            subprocess.run(["ssh", "-G", "-F", str(path), "tp-jump"], capture_output=True, check=True)
 
         def get(key):
             return re.findall(rf"^  {key} (.*)$", conf, re.M)
         key, hosts = Path(get("IdentityFile")[0]), Path(get("UserKnownHostsFile")[0])
-        assert stat.S_IMODE(key.stat().st_mode) == 0o600 and self.owner(key) == (TP, TP), key
         for p in {path, path.parent, hosts, hosts.parent, key}:
-            assert self.readable(p), (p, oct(p.stat().st_mode), self.owner(p))
+            mode, owner = stat.S_IMODE(p.stat().st_mode), self.owner(p)
+            if not self.readable(p) or p == key and (mode, owner) != (0o600, (TP, TP)):
+                raise PermissionError(errno.EACCES, f"Can't open user config file: Permission denied ({owner}, {mode:o})", str(p))
         return dict(host=get("HostName")[0], port=int(get("Port")[0]), pub=self.pub(key), kind=kind,
                     hostkey=hosts.read_text().removeprefix("tp-jump ").strip(),
                     listen=[int(x.split()[0].rsplit(":", 1)[1]) for x in get("RemoteForward")],
-                    allowed=re.search(r"^IPAddressAllow=(.*)$", text, re.M)[1].split(),
-                    again="\nRestart=always\n" in text)
+                    allowed=re.search(r"^IPAddressAllow=(.*)$", text, re.M)[1].split())
 
     def outcome(self, name, s=None):
         """這次連線的結果：(幾秒後, 訊息或 None 表示連上, 設定)。"""
@@ -175,7 +204,14 @@ class World:
     def start(self, name):
         u = self.units.setdefault(name, Unit())
         self.halt(name)
-        delay, message, s = self.outcome(name)
+        self.runs += 1
+        u.run = f"{self.runs:032x}"
+        try:
+            delay, message, s = self.outcome(name)
+        except (OSError, IndexError, subprocess.CalledProcessError) as e:
+            if not self.torn:
+                raise
+            delay, message, s = 1, f"fatal: {e}", None
         u.state, u.due, u.step = "activating", self.now + delay, ("result", message, s)
 
     def halt(self, name):
@@ -208,12 +244,13 @@ class World:
                   + [f"{name}: Control process exited, code=exited, status=255/EXCEPTION", f"{name}: Failed with result 'exit-code'.",
                      f"Failed to start {name} - tp GPU: direct SSH connection to the jump host."]):
             self.messages.append((self.now, name, x))
-        return self.drop(name, s["again"])
+        return self.drop(name)
 
-    def drop(self, name, again=True):
+    def drop(self, name):
+        """斷線了。照 systemd 現在讀到的單元檔決定要不要重試：單元檔不見了、又重新讀取過的話，就不會再啟動。"""
         self.halt(name)
-        u = self.units[name]
-        u.state, u.due, u.step = ("activating", self.now + 10, "again") if again else ("failed", None, None)
+        u, text = self.units[name], self.loaded.get(re.sub(r"@.*(?=\.)", "@", name), "")
+        u.state, u.due, u.step = ("activating", self.now + 10, "again") if "\nRestart=always\n" in text else ("failed", None, None)
 
     def kick(self, jump, message="Connection to the jump closed."):
         """跳板機中斷了所有直連（換金鑰，或它關掉了）。"""
@@ -229,6 +266,24 @@ class World:
     def up(self):
         return [k for k, n in zip(KINDS, LINKS) if n in self.units and self.units[n].state == "active"]
 
+    def where(self):
+        """兩條連線真正連著的是哪一台；沒有連著的是 None。"""
+        return [self.units[n].jump if n in self.units and self.units[n].state == "active" else None for n in LINKS]
+
+    def pid(self, name):
+        u = self.units.get(name, Unit())
+        return 1000 + int(u.run, 16) if u.state == "active" else 0
+
+    def sockets(self):
+        """ss -Htnp state established：連到跳板機的，和從跳板機轉送進來、再連到 VM 或這台 sshd 的。"""
+        rows = []
+        for n, to in zip(LINKS, ("172.31.251.2:2222", "127.0.0.1:22")):
+            if self.pid(n) and not self.blind:
+                s = self.units[n].used
+                rows += [f"0      0      192.168.50.4:50{i}  {x}  users:((\"ssh\",pid={self.pid(n)},fd={3 + i}))"
+                         for i, x in enumerate((to, f"{s['host']}:{s['port']}"))]
+        return "".join(x + "\n" for x in rows)
+
     # -- systemd --
 
     def wants(self, name):
@@ -242,10 +297,13 @@ class World:
         for name in list(self.units):
             jump, ports = self.units[name].jump, self.units[name].ports
             self.halt(name)
+            self.units[name].run = ""
             if ports and jump.up:
                 jump.ports.update({p: "stale" for p in ports})
                 self.at(30, lambda jump=jump, ports=ports: [jump.ports.pop(p) for p in ports if jump.ports.get(p) == "stale"])
+        self.full = max(0, self.full - self.now + 30) if self.full > self.now else self.full and 1     # 磁碟還是滿的；systemd 重新來過
         self.boots, self.now, self.events = self.boots + 1, 30.0, [(max(30.0, t - self.now + 30), a) for t, a in self.events]
+        self.deaf = 0
         self.messages = []
         self.path("/proc/sys/kernel/random/boot_id").write_text(f"boot-{self.boots}\n")
         self.reload()
@@ -275,7 +333,8 @@ class World:
             out = []
             for n in units[1:]:             # 第一個是 -p 的值
                 u = self.units.get(n, Unit())
-                out.append(f"Id={n}\nActiveState={u.state}\nActiveEnterTimestampMonotonic={int(u.enter * 1e6)}\n")
+                out.append(f"Id={n}\nActiveState={u.state}\nActiveEnterTimestampMonotonic={int(u.enter * 1e6)}\n"
+                           + ("" if self.nameless else f"InvocationID={u.run}\n") + f"MainPID={self.pid(n)}\n")
             return done(cmd, 0, "\n".join(out))
         if verb == "is-active":
             return done(cmd, 0 if units[-1] in self.units and self.units[units[-1]].state == "active" else 3)
@@ -284,7 +343,8 @@ class World:
         if self.down and verb in ("start", "restart"):
             return done(cmd, 1, "", "Transaction for this unit is destructive (shutdown.target has 'start' job queued).")
         for n in units:
-            if n.startswith("tp-direct-try@") and n[:14] + ".service" not in self.loaded and verb != "stop":
+            file = re.sub(r"@.*(?=\.)", "@", n)          # enable 看的是磁碟上的檔案，其他的看 systemd 讀到的
+            if verb in ("start", "restart") and file not in self.loaded or verb == "enable" and not self.path(f"/etc/systemd/system/{file}").exists():
                 return done(cmd, 5, "", f"Unit {n} not found.")
             if verb == "enable":
                 self.wants(n).parent.mkdir(parents=True, exist_ok=True)
@@ -292,8 +352,12 @@ class World:
                 self.wants(n).symlink_to("/etc/systemd/system/" + re.sub(r"@.*(?=\.)", "@", n))
             elif verb == "disable":
                 self.wants(n).unlink(missing_ok=True)
+            if verb == "start" and n in self.units and self.units[n].state == "active":
+                continue                                # 連著的不受影響
             if verb in ("start", "restart") and "--no-block" in args:
                 u = self.units.setdefault(n, Unit())    # systemd 晚一點才做：在那之前看到的還是原來連著的樣子
+                if u.state == "active" and not self.torn and self.same(u.used, self.settings(n)):
+                    self.needless.append((self.now, n))
                 u.due, u.step = self.now + 0.05, "again"
             elif verb in ("start", "restart"):
                 self.start(n)
@@ -303,7 +367,35 @@ class World:
             elif verb == "stop" or verb == "disable" and "--now" in args:
                 for x in [x for x in self.units if re.fullmatch(re.escape(n).replace(r"\*", ".*"), x)]:
                     self.halt(x)
+                    if not self.wants(x).is_symlink():      # 沒有啟用的，停掉以後 systemd 就不再記得它
+                        self.units[x].run = ""
         return done(cmd)
+
+    @staticmethod
+    def same(a, b):
+        return all(a[k] == b[k] for k in ("host", "port", "pub", "hostkey", "listen"))
+
+    def reply(self, cmd, limit):
+        """回答程式的指令。出問題的方式：refused：systemd 沒有接受；late：照做了，可是沒有回答；hung：沒有回答，也沒有做；
+        lost：說接受了，卻沒有做（排好的工作後來被取消），只有不等結果的要求（--no-block）會這樣；deaf：90 秒內都不接受。"""
+        args = [str(x) for x in cmd[1:]]
+        how, self.trouble = self.trouble or self.fault(args), None
+        if os.path.basename(cmd[0]) != "systemctl":
+            how = None
+        elif self.now < self.deaf and args[0] in ("start", "restart", "stop", "enable", "daemon-reload"):
+            how = "refused"
+        if how in ("refused", "deaf"):
+            return done(cmd, 1, "", f"Failed to {args[0]} unit: Transport endpoint is not connected")
+        if how == "lost" and "--no-block" in args:
+            return done(cmd)
+        if how == "late":
+            self.command(cmd)
+        if how in ("late", "hung"):
+            self.sleep(min(limit, 25) if how == "late" else limit)
+            if how == "hung":
+                raise subprocess.TimeoutExpired(cmd, limit)
+            return done(cmd, 1, "", f"Failed to {args[0]} unit: Connection timed out")
+        return self.command(cmd)
 
     def epoch(self, at=None):
         return 1.8e9 + self.boots * 1e6 + (self.now if at is None else at)
@@ -319,10 +411,13 @@ class World:
             rec = self.path("/etc/tp-direct/change.json")
             if rec.exists():
                 disk["tp-direct/change.json"] = {k: v for k, v in json.loads(rec.read_text()).items() if k not in ("log", "since", "boot")}
-            self.trace.append(repr((what, sorted(self.up()), sorted(disk.items()))))
-        if self.how == "disk full" and self.steps == self.stop_at:
+            self.trace.append((os.path.basename(what[0]) == "systemctl", repr((what, sorted(self.up()), sorted(disk.items())))))
+        self.trouble = self.faults.get(self.steps)
+        if self.trouble == "disk full":
             self.full = self.now + 90
-        elif self.how != "disk full" and self.stop_at and self.steps >= self.stop_at:
+        elif self.trouble == "deaf":
+            self.deaf = self.now + 90
+        if self.stop_at and self.steps >= self.stop_at:
             late = self.steps - self.stop_at
             if self.how != "shutdown" or late == 8:
                 raise Killed
@@ -373,7 +468,7 @@ class World:
         def run(cmd, **k):
             world.step(tuple(str(x) for x in cmd if not str(x).startswith("@")))
             world.calls.append(" ".join([os.path.basename(cmd[0]), *map(str, cmd[1:])]))
-            return world.command(cmd)
+            return world.reply(cmd, k["timeout"])
         m.TEST = None                       # 和 root 執行時一樣設定擁有者（路徑在載入時已經定了）
         m.os, m.shutil = Files(), types.SimpleNamespace(rmtree=rmtree)
         m.subprocess = types.SimpleNamespace(run=run, DEVNULL=None, SubprocessError=subprocess.SubprocessError,
@@ -383,10 +478,12 @@ class World:
         self.program = m
         return m
 
-    def run(self, seconds=3600, stop_at=None, how="killed"):
+    def run(self, seconds=3600, stop_at=None, how="killed", faults=None):
         """執行程式，最多給它 seconds 秒（模擬的時間）。做完是 True，還在等是 False；stop_at：做到第幾步時停掉。
-        how 是 shutdown：從那一步開始正常關機，兩條連線也停掉，比這個程式早一點；disk full：不停掉，從那一步起磁碟滿了 90 秒。"""
-        self.limit, self.stop_at, self.steps, self.how = self.now + seconds, stop_at, 0, how
+        how 是 shutdown：從那一步開始正常關機，兩條連線也停掉，比這個程式早一點。
+        faults：{第幾步: 這台出什麼問題}。disk full：從那一步起磁碟滿了 90 秒；deaf：從那一步起 systemd 90 秒不接受任何要求；
+        其他的只有那一步（見 reply）。"""
+        self.limit, self.stop_at, self.steps, self.how, self.faults = self.now + seconds, stop_at, 0, how, faults or {}
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -407,11 +504,26 @@ class Host(direct.Machine):
         super().__init__(test, "gpu", "gpu-side.py")
         self.world = World(self.root)
         self.auto, self.patience, self.broken = True, 900, False     # auto：restart 時就把程式執行到有結果
+        self.m.direct_ids = lambda: (TP, TP)    # 測試時不是 root：擁有者照 World 的
+        self.m.direct_owner = lambda p: (*self.world.owner(self.path(p)), stat.S_IMODE(self.path(p).stat().st_mode))
+        if hasattr(self.m, "direct_put"):
+            self.m.direct_put = self.as_root(self.m.direct_put)
+
+    def as_root(self, real):
+        """和 root 執行時一樣設定檔案的擁有者（記在 xattr，見 World.owner）。"""
+        def act(*a, **k):
+            with patch.object(self.m, "TEST", None), patch.object(self.m, "P", lambda p: str(self.root) + p), \
+                    patch.object(self.m, "direct_account", lambda: (TP, TP)), \
+                    patch("os.chown", lambda p, uid, gid: os.setxattr(p, "user.tp-owner", f"{uid}:{gid}".encode())):
+                return real(*a, **k)
+        return act
 
     def answer(self, name, cmd):
         units = [x for x in cmd[2:] if x.startswith("tp-direct")]
         if name == "journalctl" and cmd[cmd.index("-u") + 1].startswith("tp-direct"):
             return self.world.command(cmd)
+        if name == "ss":
+            return done(cmd, 0, self.world.sockets())
         if name == "systemctl" and cmd[1] == "daemon-reload":
             self.world.reload()
         if name != "systemctl" or not units or cmd[1] == "daemon-reload":
@@ -475,6 +587,10 @@ class Change(unittest.TestCase):
     def paste(self, host, port, *answers, **change):
         return self.h.call(lambda: self.h.m.direct_connect(self.st), self.code(host, port, **change), *answers)
 
+    def agree(self, code):
+        """貼上直連碼，其他問什麼都答應。"""
+        return self.h.call(lambda: self.h.m.direct_connect(self.st), lambda prompt: code if "貼上直連碼" in prompt else "y")
+
     def files(self):
         """正在用的設定、金鑰和服務。"""
         got = {p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file() and p.name in STANDARD and p.name != "last.json"}
@@ -491,6 +607,8 @@ class Change(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.h.path("/etc/systemd/system").glob("tp-direct*")),
                          ["tp-direct-change.service", "tp-direct@.service"])
         self.assertTrue(all(self.h.world.wants(n).is_symlink() for n in LINKS))
+        unit = UNIT.rsplit("/", 1)[1]
+        self.assertEqual(self.h.world.loaded[unit], self.h.path(UNIT).read_text())      # systemd 讀到的就是磁碟上的
         owners = {p.name: (self.h.world.owner(p), oct(stat.S_IMODE(p.stat().st_mode)))
                   for p in (*self.d.iterdir(), self.h.path("/etc/systemd/system/tp-direct@.service"))}
         owners.pop("last.json", None)
@@ -500,8 +618,37 @@ class Change(unittest.TestCase):
     def result(self):
         return json.loads((self.d/"last.json").read_text())["result"]
 
+    def runs(self):
+        """兩條連線各是哪一次啟動的：沒有變的話，中間一次都沒有斷過。"""
+        return [self.h.world.units[n].run for n in LINKS]
+
     def enter(self):
         return [self.h.world.units[n].enter for n in LINKS]
+
+    @contextlib.contextmanager
+    def beside(self):
+        """換設定的程式和腳本同時執行（平常在 restart 的時候就執行到有結果）：腳本每等一下，時間往前走；程式自己停掉的話，
+        systemd 5 秒後再啟動它。"""
+        g, w, self.h.auto, again = self.h.m, self.h.world, False, [0]
+
+        def sleep(seconds):
+            w.advance(w.now + seconds)
+            if w.due() and w.now >= again[0]:
+                try:
+                    w.run(self.h.patience)
+                    again[0] = float("inf")         # 有結果了，或還在執行
+                except (OSError, RuntimeError, ValueError):
+                    again[0] = w.now + 5
+        clock = types.SimpleNamespace(monotonic=lambda: w.now, sleep=sleep, strftime=g.time.strftime, time=g.time.time)
+        with patch.object(g, "time", clock):
+            yield
+        self.h.auto = True
+
+    def dkey(self, out):
+        """印出來的直連金鑰碼裡的兩把金鑰；沒有印出來時是 None。"""
+        m = re.search(r"^TPGPU1-DKEY-\S+$", out, re.M)
+        code = self.h.m.code_decode(m[0], "DKEY")[1] if m else {}
+        return {k: code[k] for k in KINDS} if m else None
 
     # ---- 換設定 ----
 
@@ -707,7 +854,7 @@ class Change(unittest.TestCase):
                 self.assertIn("✗ 恢復失敗：已經換回原來的設定，但是同事用、管理用的連線沒有連回 " + JUMP, out)
                 self.assertNotIn("✓ 已經恢復", out)
                 self.assertNotIn("✓ 直連換好了", out)
-                self.assertIn("現在兩組設定都連不上", out)
+                self.assertIn("現在沒有一組設定是兩條都連上的", out)
                 self.assertFalse((self.d/"last.json").exists())
                 self.assertEqual(w.up(), [])
                 # 狀態說得清楚；這時不能停用 Switch 的入口、不能換金鑰
@@ -759,9 +906,12 @@ class Change(unittest.TestCase):
                 self.assertEqual((w.up(), w.units[LINKS[KINDS.index(left[0])]].enter), (left, kept))
                 out, _ = h.call(lambda: g.direct_state(self.st))
                 here = out.split({"new": "  新的", "old": "  原來的"}[side])[1].split("  原來的")[0]
-                self.assertIn("（現在試的是這一組）", here)
+                self.assertIn("（現在用的是這一組）", here)
                 self.assertIn("跳板機上的埠還被佔用", here)
                 self.assertEqual(out.count("連上跳板機了"), 1)
+                self.assertIn(f"只連上了{ {'admin': '管理用', 'users': '同事用'}[left[0]] }的這一條。不會為了試另一組設定而中斷它", out)
+                self.assertNotIn("輪流試", out)
+                self.assertEqual(f"先確認 {JUMP}:22 已經恢復，再貼一次它的直連碼，就會換回去" in out, side == "new")
                 (b if side == "new" else self.a).ports.pop(port)
                 self.assertTrue(w.run(60))
                 self.assertEqual((self.result(), w.up()), ({"new": "new", "old": "back"}[side], ["users", "admin"]))
@@ -909,7 +1059,7 @@ class Change(unittest.TestCase):
         self.assertIsNone(why, out)
         self.assertIn(f"原來的設定（{JUMP}:22）本來就沒有連上", out)
         self.assertNotIn("恢復", out.split("執行？")[-1].split("先試試看")[-1].replace("恢復失敗", ""))
-        self.assertIn("現在兩組設定都連不上", out)
+        self.assertIn("現在沒有一組設定是兩條都連上的", out)
         self.assertFalse(w.run(3600))
         self.assertLess(b.refusals, 3600/10*2)          # 不比原本每 10 秒重試一次更頻繁
         # 對方補登記以後自己連上
@@ -929,7 +1079,7 @@ class Change(unittest.TestCase):
         c = w.jumps[("100.64.3.50", 22)] = Jump(support.key())
         h.patience = 130                                # 停在輪到新的設定時
         out, why = self.paste(OTHER, 22, "y")
-        self.assertIn("現在兩組設定都連不上", out)
+        self.assertIn("現在沒有一組設定是兩條都連上的", out)
         for answer, works in (("y", False), ("y", True)):
             c.keys = self.keys() if works else {}
             out, why = self.paste("100.64.3.50", 22, answer)
@@ -981,6 +1131,29 @@ class Change(unittest.TestCase):
             h.call(lambda: g.direct_state(self.st))
         self.assertEqual((self.result(), w.up()), ("new", ["users", "admin"]))
 
+    def test_only_one_connects_then_back_by_hand(self):
+        """停在新的那一台、只連上一條，後來原來那台恢復了：照畫面說的再貼一次它的直連碼，兩條都換回去。
+        還沒有恢復時貼的話，連著的那一條不受影響。"""
+        for port in (26230, 26022):
+            with self.subTest(port=port):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before, b = self.files(), Jump(support.key(), self.keys())
+                w.jumps[(OTHER, 22)], b.ports = b, {port: "something else"}
+                w.at(5, lambda: w.switch_off(self.a))
+                self.paste(OTHER, 22, "y")
+                self.assertFalse(w.run(1800))
+                there, i = w.where(), 1 if port == 26230 else 0
+                self.assertEqual(there, [None, b] if i else [b, None])
+                run = self.runs()[i]
+                self.assertIn("等連得到跳板機並完成主機金鑰核對後", self.paste(JUMP, 22)[1])
+                self.assertEqual((w.where(), self.runs()[i], w.due()), (there, run, True))
+                self.a.up = True
+                out, why = self.paste(JUMP, 22, "y")
+                self.assertIn(f"上一次換成 {OTHER}:22 還沒有結果：先都換回原來的設定（{JUMP}:22），再從下面開始。現在用新的設定連著的會先中斷", out)
+                self.assertEqual((why, self.result(), w.where(), self.files()), (None, "new", [self.a, self.a], before), out)
+                self.clean()
+
     def test_service_cannot_start(self):
         """換設定的服務啟動不了：什麼都沒有動過，也沒有留下之後會突然做的變更。"""
         h, g, w = self.site()
@@ -1019,6 +1192,912 @@ class Change(unittest.TestCase):
         self.assertEqual((why, self.result(), w.up(), w.units[LINKS[0]].state), (None, "back", ["admin"], "inactive"), out)
         self.assertIn(f"✓ 已經恢復原來的設定：管理用的連線連回 {JUMP}:22 了", out)
 
+    # ---- 換回來的時候，systemd 沒有接受要求 ----
+
+    def taken(self, how, until=lambda n: n == 1):
+        """換成另一台，那台管理用的埠被佔用，所以要換回來；這時要求重新啟動同事用那一條沒有成功（how）。
+        until(n)：換回來以後的第 n 次要求也會失敗。回傳 (輸出, 為什麼停下來, 每次要求的時間)。"""
+        w = self.h.world
+        self.b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+        self.b.ports, asked = {26022: "something else"}, []
+
+        def fault(args):
+            if args[0] == "restart" and LINKS[0] in args:
+                asked.append(w.now)
+                if len(asked) > 1 and until(len(asked) - 1):
+                    return how
+            return None
+        w.fault = fault
+        w.ups.clear()
+        out, why = self.paste(OTHER, 22, "y")
+        return out, why, asked
+
+    def test_undo_is_refused_once(self):
+        """換回來的時候，systemd 剛好有一次沒有接受重新啟動同事用那一條的要求，之後都正常（R2.3.2 會停在一條連新的、一條連原來的，
+        兩條都顯示連上，再也不動）：自己再要求，兩條都回到原來那台。已經恢復的管理用那一條，不會跟著一起重新啟動。"""
+        for how in ("refused", "late", "hung"):
+            with self.subTest(how=how):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before = self.files()
+                out, why, asked = self.taken(how)
+                self.assertIsNone(why, out)
+                self.assertEqual((w.where(), self.files(), w.due(), self.result()), ([self.a, self.a], before, False, "back"), out)
+                self.assertEqual("！systemd 沒有接受重新啟動同事用連線的要求，會一直再試：" in out, how != "hung" or "timed out" in out)
+                self.assertIn(f"✓ 已經恢復原來的設定：兩條都連回 {JUMP}:22 了", out)
+                self.assertNotIn("恢復失敗", out)
+                # 同事用：連上新的、換回來，各一次。管理用：在新的那台沒有連上，換回來一次
+                self.assertEqual([n for _, n in w.ups if n == LINKS[1]], [LINKS[1]])
+                self.assertEqual((len([n for _, n in w.ups if n == LINKS[0]]), w.needless), (2, []))
+                self.assertEqual(len(asked), {"refused": 3, "late": 2, "hung": 3}[how])
+                self.clean()
+
+    def test_undo_is_refused_for_an_hour(self):
+        """systemd 一直不接受重新啟動同事用那一條：說的是真的（那一條還連著新的那台），不說恢復了；恢復正常的管理用那一條不受影響。
+        程式停掉再接著做也一樣。過一小時 systemd 正常了，不用人做什麼就換好；重新開機也可以。"""
+        for reboot in (False, True):
+            with self.subTest(reboot=reboot):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before = self.files()
+                out, why, asked = self.taken("refused", lambda n: w.now < 5000)
+                self.assertIsNone(why, out)
+                self.assertIn("✗ 恢復失敗：已經換回原來的設定，但是同事用的連線沒有連回 " + JUMP, out)
+                self.assertIn("  → 同事用：還沒有重新啟動，用的還是換以前的那一組設定。會一直要求 systemd，不用操作", out)
+                self.assertIn("Transport endpoint is not connected", out)
+                self.assertIn("現在沒有一組設定是兩條都連上的", out)
+                self.assertNotIn("✓ 已經恢復", out)
+                self.assertEqual((w.where(), self.files()), ([self.b, self.a], before))
+                kept = self.runs()
+                for n in range(3):          # 停掉、再接著做
+                    self.assertFalse(w.run(400))
+                    w.blind = n == 1        # ss 看不出連著哪一台的時候，也不說連上了
+                    out, _ = h.call(lambda: g.direct_state(self.st))
+                    self.assertEqual(out.count("連上跳板機了"), 1, out)
+                    self.assertIn(f"同事用的連線：還沒有換成現在的設定（{JUMP}:22），連著的是"
+                                  + ("換以前的那一組" if w.blind else f" {OTHER}:22"), out)
+                    self.assertIn("會一直要求 systemd 重新啟動它，不用操作", out)
+                    self.assertIn("沒有還在換的設定", h.call(lambda: g.direct_drop_switch(dict(self.st, switch_off=0)))[1])
+                    self.assertEqual((w.where(), self.runs()), ([self.b, self.a], kept))
+                self.assertLess(len(asked), (w.now - asked[0]) / 5 + 5)         # 每 5 秒最多要求一次
+                if reboot:
+                    w.reboot()
+                self.assertTrue(w.run(6000))
+                self.assertEqual((w.where(), self.files(), self.result()), ([self.a, self.a], before, "back"))
+                if not reboot:
+                    self.assertEqual(self.runs()[1], kept[1])                   # 管理用那一條從頭到尾沒有再斷過
+                self.assertEqual(w.needless, [])
+                self.clean()
+                out, _ = h.call(lambda: g.direct_state(self.st))
+                self.assertEqual(out.count("連上跳板機了"), 2)
+
+    def test_undo_is_refused_and_the_original_is_gone(self):
+        """同事用那一條還留在新的那台（systemd 不接受要求），這時原來的跳板機也不見了：不會因為有一條連著，就停在這裡不試。
+        新的那台好了以後，兩條都用新的。"""
+        h, g, w = self.site(switch_off=True)
+        out, why, asked = self.taken("refused", lambda n: True)
+        self.assertEqual(w.where(), [self.b, self.a], out)
+        kept = self.runs()[0]
+        w.switch_off(self.a)
+        w.at(200, lambda: self.b.ports.pop(26022))
+        self.assertTrue(w.run(900))
+        self.assertEqual((w.where(), self.result(), self.runs()[0]), ([self.b, self.b], "new", kept))    # 同事用的一次都沒有斷
+        self.clean()
+
+    def test_change_is_refused(self):
+        """要換成新的時候，systemd 一直不接受重新啟動同事用那一條的要求：它用的一直是原來的設定，換回來時不用重新啟動，也沒有斷過。"""
+        for how in ("refused", "hung"):
+            with self.subTest(how=how):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                b, before, runs = Jump(support.key(), self.keys()), self.files(), self.runs()
+                w.jumps[(OTHER, 22)] = b
+                w.fault = lambda args: how if args[0] == "restart" else None
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertEqual((why, self.result(), w.where(), self.runs(), self.files()), (None, "back", [self.a, self.a], runs, before), out)
+                self.assertIn("  → 同事用：還沒有重新啟動，用的還是換以前的那一組設定", out)
+                self.assertNotIn("管理用的連線…", out)       # 同事用的還沒換好，就不動管理用的
+                self.clean()
+
+    def test_link_restarts_while_its_file_is_replaced(self):
+        """換回原來的設定、正要換掉設定檔的那一刻，那一條剛好斷線、自己重新連上（用的還是新的那一組）：不能當成已經換回來了。"""
+        for k, n in zip(KINDS, LINKS):
+            with self.subTest(k=k):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+                before, seen = self.files(), []
+
+                def fault(args):
+                    if args[0] == "restart" and n in args:      # 換成新的：systemd 不接受，所以它一直用著原來的那一組
+                        return "refused" if not seen else None
+                    if args[0] == "show" and not seen and "換回原來的設定" in str(self.log(h)):
+                        seen.append(w.now)                      # move 看狀態的時候：看完以後它就斷線，照磁碟上新的設定連上新的那台
+                        return "drops"
+                    return None
+                real = w.reply
+
+                def reply(cmd, limit, n=n):
+                    if fault([str(x) for x in cmd[1:]]) != "drops":
+                        return real(cmd, limit)
+                    r = real(cmd, limit)
+                    w.start(n)
+                    w.units[n].due = w.now
+                    w.advance(w.now)
+                    self.assertIs(w.units[n].jump, b)
+                    return r
+                w.fault, w.reply = fault, reply
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertTrue(seen)
+                self.assertEqual((why, self.result(), w.where(), self.files()), (None, "back", [self.a, self.a], before), out)
+                self.clean()
+
+    def log(self, h):
+        """程式到現在為止說過的話。"""
+        with contextlib.suppress(OSError, ValueError):
+            return json.loads((self.d/"change.json").read_text())["log"]
+        return []
+
+    def test_new_code_while_a_stop_is_refused(self):
+        """換以前就停著的那一條還沒有停掉（systemd 不接受要求），這時又貼了一個直連碼：最後還是停掉它，不會反而啟動起來。"""
+        h, g, w = self.site()
+        w.command(["systemctl", "stop", LINKS[0]])
+        b, c = Jump(support.key(), self.keys()), Jump(support.key(), self.keys())
+        w.jumps.update({(OTHER, 22): b, ("100.64.3.50", 22): c})
+        b.ports, limit = {26022: "something else"}, 10**9
+        w.fault = lambda args: "refused" if args[:2] == ["stop", "--no-block"] and w.now < limit else None
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertIn("  → 同事用：還沒有停掉，用的還是換以前的那一組設定", out)
+        self.assertEqual(w.where(), [b, self.a], out)
+        limit = w.now + 300
+        out, why = self.paste("100.64.3.50", 22, "y")
+        self.assertIn("✗ 沒有換。同事用的連線還沒有從上一次的變更換回原來的設定。", out)
+        self.assertEqual((why, self.result(), w.where(), w.units[LINKS[0]].state, c.logins), (None, "back", [None, self.a], "inactive", 0), out)
+        self.clean()
+
+    def test_link_was_stopped_meanwhile(self):
+        """換到一半有人停掉其中一條：不是連著，也還沒有用現在的設定啟動過，要再要求一次，不會一直停著。
+        in_between：這時換設定的程式剛好也停了，之後才接著做。"""
+        for wanted, in_between in itertools.product((True, False), repeat=2):
+            with self.subTest(enabled=wanted, in_between=in_between):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before, limit = self.files(), 10**9
+                self.taken("refused", lambda n: w.now < limit)
+
+                def stop():
+                    if not wanted:                  # 沒有設成開機時啟動的，停掉以後 systemd 就不記得它執行過
+                        w.wants(LINKS[0]).unlink()
+                    w.command(["systemctl", "stop", LINKS[0]])
+                if in_between:
+                    stop()
+                else:
+                    w.at(52, stop)
+                self.assertFalse(w.run(100))
+                self.assertEqual(w.where(), [None, self.a])
+                limit = 0
+                self.assertTrue(w.run(300))
+                self.assertEqual((w.where(), self.result(), self.files()), ([self.a, self.a], "back", before))
+
+    def test_new_code_while_one_link_is_left_behind(self):
+        """同事用那一條還留在上一次的新跳板機上（systemd 一直沒有接受要求），這時又貼了一個直連碼：上一次的新設定不當成這一次的。
+        換得成就換過去；換不成的話，兩條都回到最初那一台。systemd 還是不接受，或連狀態都讀不到時不換，繼續換回來。"""
+        for works in (True, False, "still refused", "cannot be read"):
+            with self.subTest(works=works):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before, limit = self.files(), 10**9
+                out, why, asked = self.taken("refused", lambda n: w.now < limit)
+                self.assertEqual(w.where(), [self.b, self.a], out)
+                c = w.jumps[("100.64.3.50", 22)] = Jump(support.key(), self.keys() if works else {})
+                limit = w.now + (300 if works == "still refused" else 45)
+                if works == "still refused":        # 接受了以後還要一陣子才連得上：兩條都連回去，才說恢復了
+                    self.a.ports[26222] = "stale"
+                    w.at(500, lambda: self.a.ports.pop(26222))
+                if works == "cannot be read":
+                    since, limit, refuse = w.now, w.now + 400, w.fault
+                    w.fault = lambda args: "refused" if args[0] == "show" and since + 20 < w.now < since + 300 else refuse(args)
+                h.patience = 260 if isinstance(works, str) else 900
+                out, why = self.paste("100.64.3.50", 22, "y")
+                self.assertIsNone(why, out)
+                if isinstance(works, str):
+                    self.assertIn("✗ 沒有換。", out)
+                    self.assertNotIn("都沒有動過", out)
+                    self.assertEqual((w.where(), c.logins), ([self.b, self.a], 0), out)
+                if w.due():
+                    self.assertTrue(w.run())
+                self.assertEqual((w.where(), self.result()),
+                                 ([c, c], "new") if works is True else ([self.a, self.a], "back" if works else "same"), out)
+                self.assertEqual(self.files() == before, works is not True)
+                self.clean()
+
+    def test_record_of_the_version_before(self):
+        """R2.3.2 停在一條連新的、一條連原來的（另見 test_version_before_took_another_code）：檔案都是原來的，記錄裡沒有還沒做的事。選單上說得出來；換了新版的設定包（選單 6），
+        新的程式接著做就會換好，不用人做別的，連著原來那台的那一條不動。"""
+        h, g, w = self.site(switch_off=True)
+        before = self.files()
+        limit = 10**9
+        self.taken("refused", lambda n: w.now < limit)
+        self.assertFalse(w.run(100))
+        rec = json.loads((self.d/"change.json").read_text())
+        for k in ("at", "todo"):
+            rec.pop(k)
+        rec.update(phase="wait", side="old", todo=[], boot=w.path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                   since={"users": w.now - 300, "admin": w.units[LINKS[1]].enter - 2})
+        (self.d/"change.json").write_text(json.dumps(rec))
+        h.path("/srv/tp-vm/tp-direct-change.py").write_text("raise SystemExit  # the version before\n")
+        kept = self.runs()
+        out, _ = h.call(lambda: g.direct_state(self.st))
+        self.assertEqual(out.count("連上跳板機了"), 1, out)
+        self.assertIn(f"連著的是 {OTHER}:22", out)
+        self.assertIn("先選 6「套用新版的設定包」", out)
+        limit = 0
+        with patch.object(g, "gpu_status"):
+            out, why = h.call(lambda: g.gpu_kit(self.st), "y")
+        self.assertIsNone(why, out)
+        self.assertEqual((w.where(), self.files(), self.result(), w.due()), ([self.a, self.a], before, "back", False))
+        self.assertEqual((self.runs()[1], w.needless), (kept[1], []))
+        self.clean()
+
+    def test_new_kit_in_the_middle_of_a_change(self):
+        """正在換設定的時候換了新版的設定包（選單 6）：不管做到哪一步，都由新的程式接著做完；舊的不會留著繼續做。"""
+        for phase in ("request", "try", "new", "old", "wait"):
+            with self.subTest(phase=phase):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before, h.auto = self.files(), False
+                b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+                b.ports = {26022: "something else"} if phase in ("old", "wait") else {}
+                asked = lambda: sum(" restart " in x and LINKS[0] in x for x in w.calls)        # 第一次是換過去
+                w.fault = lambda args: "refused" if phase == "wait" and args[0] == "restart" and LINKS[0] in args and asked() > 1 else None
+                with patch.object(g, "direct_follow", lambda ident: "same"):
+                    self.paste(OTHER, 22, "y")
+
+                def there():
+                    rec = self.d/"change.json"
+                    return rec.exists() and json.loads(rec.read_text())["phase"] == phase
+                if phase != "request":
+                    w.watch = lambda: (_ for _ in ()).throw(Killed) if there() else None
+                    with self.assertRaises(Killed):
+                        w.run()
+                    w.watch, w.fault = lambda: None, lambda args: None
+                h.path("/srv/tp-vm/tp-direct-change.py").write_text("raise SystemExit  # the version before\n")
+                h.auto = True
+                with patch.object(g, "gpu_status"):
+                    out, why = h.call(lambda: g.gpu_kit(self.st), "y")
+                self.assertIsNone(why, out)
+                self.assertFalse(w.due(), out)
+                if phase in ("request", "try"):
+                    self.assertEqual((self.result(), w.where()), ("new", [b, b]))
+                else:
+                    self.assertEqual((self.result(), w.where(), self.files()), ("back", [self.a, self.a], before))
+                self.clean()
+
+    def test_version_before_took_another_code(self):
+        """R2.3.2 停在一條連新的、一條連原來的，又接了另一個直連碼、還沒有開始換：這時它的記錄裡已經沒有上一次的情形。
+        新的程式接著做：不當成兩條都連著原來那台。"""
+        h, g, w = self.apart(["users"])
+        before, runs, begin = self.files(), self.runs(), w.now
+        h.auto, self.c.ports = False, {26022: "something else"}
+        with patch.object(g, "direct_follow", lambda ident: "same"):
+            self.paste("100.64.3.50", 22, "y")
+        (self.d/"request").rename(self.d/"next")
+        (self.d/"old").mkdir()
+        for name, path in (("users.conf", self.d/"users.conf"), ("admin.conf", self.d/"admin.conf"), ("unit", h.path(UNIT))):
+            shutil.copy2(path, self.d/"old"/name)
+        rec = json.loads((self.d/"next/change.json").read_text())
+        rec.pop("apart")
+        (self.d/"change.json").write_text(json.dumps({**rec, "todo": []}))
+        w.fault = lambda args: "refused" if args[0] == "restart" and LINKS[0] in args and w.now < begin + 65 else None
+        self.assertTrue(w.run())
+        self.assertEqual((self.result(), w.where(), self.files(), self.runs()[1]), ("back", [self.a, self.a], before, runs[1]), w.said)
+        self.clean()
+
+    def test_no_invocation_id(self):
+        """systemctl show 沒有回答 InvocationID：用連上的時間分辨。換得成、換得回來，也不會一直重新啟動連著的。"""
+        h, g, w = self.site(switch_off=True)
+        w.nameless, before = True, self.files()
+        out, why, asked = self.taken("refused")
+        self.assertEqual((why, self.result(), w.where(), self.files()), (None, "back", [self.a, self.a], before), out)
+        self.b.ports.clear()
+        w.fault = lambda args: None
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertEqual((why, self.result(), w.where(), w.needless), (None, "new", [self.b, self.b], []), out)
+        # 同事用：換過去、換回來、再換過去；管理用：換回來、再換過去
+        self.assertEqual([len([n for _, n in w.ups if n == x]) for x in LINKS], [3, 2])
+        self.clean()
+
+    def test_unit_files_are_not_read_again(self):
+        """systemd 不肯重新讀取單元檔：還沒動到連線的話就不換，連線一次都不斷；換回來的時候照樣換回來，之後再讀。"""
+        h, g, w = self.site(switch_off=True)
+        b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+        before, runs = self.files(), self.runs()
+        w.fault = lambda args: "refused" if args[0] == "daemon-reload" else None
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertEqual((why, self.result(), self.runs(), self.files()), (None, "same", runs, before), out)
+        self.assertIn("✗ 沒有換，原來的設定和連線都沒有動過", out)
+        w.fault = lambda args: "refused" if args[0] == "daemon-reload" and b.logins == 2 and w.now < end else None
+        end = w.now + 60                    # 試著登入都成功了，要換的時候才不肯：照舊的服務重新啟動的話，連不到新的位址
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertEqual((why, self.result(), self.runs(), self.files(), b.logins), (None, "back", runs, before, 2), out)
+        self.assertIn("！換到一半這台出了問題：systemctl daemon-reload 沒有成功", out)
+        b.ports = {26022: "something else"}
+        w.fault = lambda args: "refused" if args[0] == "daemon-reload" and w.units[LINKS[0]].jump is b else None
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertEqual((why, self.result(), w.where(), self.files()), (None, "back", [self.a, self.a], before), out)
+        self.clean()
+
+    def test_stop_is_refused(self):
+        """換以前就停著的那一條，換回來時也要停掉；systemd 沒有接受的話再要求，停掉了才算做完，不會讓它一直連著新的那台。"""
+        h, g, w = self.site()
+        w.command(["systemctl", "stop", LINKS[0]])
+        b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+        b.ports, asked = {26022: "something else"}, []
+
+        def fault(args):
+            if args[:2] == ["stop", "--no-block"]:
+                asked.append(args)
+                return "refused" if len(asked) < 9 else None         # 比管理用那一條連回去、維持住的時間還久
+            return None
+        w.fault = fault
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertEqual((why, self.result(), w.where(), len(asked)), (None, "back", [None, self.a], 9), out)
+        self.assertEqual(w.units[LINKS[0]].state, "inactive")
+        self.clean()
+
+    def test_program_checks_the_originals(self):
+        """換設定的程式自己也看一次：原來的設定、主機金鑰、單元檔或私鑰缺了，就換不回來，所以不換；連著的連線不動。"""
+        for f in ("users.conf", "admin.conf", "known_hosts", UNIT, "users.key", "admin.key"):
+            with self.subTest(f=f):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+                h.auto = False
+                with patch.object(g, "direct_follow", lambda ident: "same"):
+                    self.paste(OTHER, 22, "y")
+                self.lose(f)                # 交出去以後才不見的
+                runs = self.runs()
+                self.assertTrue(w.run())
+                self.assertEqual((self.result(), self.runs(), w.where(), b.logins), ("same", runs, [self.a, self.a], 0))
+                self.assertIn("換了以後會換不回來，缺了：" + (f if "/" in f else f"/etc/tp-direct/{f}"),
+                              json.loads((self.d/"last.json").read_text())["log"][-1])
+                self.assertIn(UNIT.rsplit("/", 1)[1], w.loaded)         # 沒有讓 systemd 忘記連著的那兩條
+                if f.endswith(".key"):
+                    continue
+                # 只換金鑰也一樣：不換，也就不印出新的直連金鑰碼
+                shutil.rmtree(self.w/"gpu")
+                h, g, w = self.site(switch_off=True)
+                runs, real = self.runs(), h.answer
+
+                def answer(name, cmd):
+                    if cmd[1:] == ["restart", CHANGE]:
+                        self.lose(f)
+                    return real(name, cmd)
+                with patch.object(h, "answer", answer):
+                    out, why = h.call(lambda: g.direct_begin(self.st), "", "y")
+                self.assertIn("沒有換金鑰，照用原來的", why)
+                self.assertIn("換了以後會換不回來，缺了：", out)
+                self.assertEqual((self.dkey(out), self.result(), self.runs(), w.where()), (None, "same", runs, [self.a, self.a]))
+                self.assertFalse(list(self.d.glob("*.new")))
+
+    # ---- 設定過，但是檔案不完整 ----
+
+    def part(self, f):
+        """lose 的寫法：(怎麼了, 檔案, 其他的)。"""
+        how = f[0] if f[0] in WHY else ""
+        what, _, name = f[len(how):].rpartition(" ")
+        return how, self.h.path(name) if "/" in name else self.d/name, what
+
+    def lose(self, *files):
+        """弄丟這些檔案。連著的連線不受影響：ssh 只在啟動時讀它們。~ 開頭的只剩一半；-X 少了有 X 的那一行；? 多了一行 ssh 不認得的；
+        !uid:gid:mode 內容沒有壞，但是擁有者和權限變成這樣（帳號 tp-direct 是 990:990）。"""
+        self.h.world.torn = True
+        for how, p, what in map(self.part, files):
+            if how == "~":
+                p.write_bytes(p.read_bytes()[:p.stat().st_size // 2])
+            elif how == "-":
+                p.write_text("".join(x for x in p.read_text().splitlines(True) if f"  {what} " not in x))
+            elif how == "?":
+                p.write_text(p.read_text() + "  Compresion yes\n")
+            elif how == "!":
+                uid, gid, mode = what.split(":")
+                os.setxattr(p, "user.tp-owner", f"{uid}:{gid}".encode())
+                p.chmod(int(mode, 8))
+            else:
+                p.unlink()
+
+    def named(self, f):
+        """腳本怎樣說這個檔案。"""
+        how, p, _ = self.part(f)
+        return f"/{p.relative_to(self.h.root)}{'/' if p.is_dir() else ''}：{WHY[how]}"
+
+    def damaged(self, files, **k):
+        """設定好直連、兩條都連著，然後缺了 files。另一台跳板機是 self.b，接受這台的金鑰。"""
+        shutil.rmtree(self.w/"gpu", ignore_errors=True)
+        h, g, w = self.site(switch_off=True)
+        self.b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+        self.whole = self.files()
+        self.lose(*files)
+        return h, g, w
+
+    def test_damaged_then_another_jump(self):
+        """直連正常連著，但是設定檔缺了一部分，這時貼上另一台的直連碼：不當成第一次設定。先照原來的補回來（連線不斷），再照平常的方式換；
+        新的那台不接受金鑰時原來的連線一次都沒有斷，埠被佔用時換回來。"""
+        for name, files in DAMAGE.items():
+            for case, result in (("refused", "same"), ("taken", "back"), ("works", "new")):
+                with self.subTest(name=name, case=case):
+                    h, g, w = self.damaged(files)
+                    runs = self.runs()
+                    self.b.keys = {} if case == "refused" else self.b.keys
+                    self.b.ports = {26022: "something else"} if case == "taken" else {}
+                    out, why = self.agree(self.code(OTHER, 22))
+                    there = self.b if case == "works" else self.a
+                    self.assertEqual((why, w.where(), w.due()), (None, [there, there], False), out)
+                    self.assertEqual(self.result(), result, out)
+                    self.assertIn("這台設定過直連，但是有檔案不能用了", out)
+                    self.assertEqual("擁有者和權限可以改回來，檔案的內容不動" in out, any(f[0] == "!" for f in files))
+                    self.assertEqual("Bad configuration option: compresion）" in out, any(f[0] == "?" for f in files))
+                    for f in files:
+                        self.assertIn(self.named(f), out)
+                    if case == "refused":
+                        self.assertEqual(self.runs(), runs)
+                    if case != "works":
+                        self.assertEqual(self.files(), self.whole)
+                    self.assertEqual(self.st["direct"]["jump"]["jump"], OTHER if case == "works" else JUMP)
+                    for how, p, _ in map(self.part, files):             # 內容不對的那一份留著
+                        self.assertEqual(p.with_name(p.name + ".tp-bak").exists(), how in ("~", "-", "?"), p)
+                        p.with_name(p.name + ".tp-bak").unlink(missing_ok=True)
+                    self.clean()
+                    # 之後重新開機，兩條都連得回來
+                    w.torn = False
+                    w.reboot()
+                    w.advance(w.now + 60)
+                    self.assertEqual(w.where(), [there, there])
+
+    def test_damaged_and_not_repaired(self):
+        """選擇先不補：什麼都不換、不寫，連著的連線不動；換金鑰也不行。單元檔缺了的時候，選單 6 也停下來。"""
+        for name, files in DAMAGE.items():
+            with self.subTest(name=name):
+                h, g, w = self.damaged(files)
+                if UNIT not in files and "~" + UNIT not in files:       # 服務是舊版的：選單 6 本來會換它，再重新連線
+                    h.path(UNIT).write_text(h.path(UNIT).read_text().replace("RestartSec=10", "RestartSec=30"))
+                runs, before = self.runs(), direct.tree(h.path("/etc"))
+                out, why = h.call(lambda: g.direct_connect(self.st), "n", self.code(OTHER, 22))
+                self.assertIn("沒有換。原來的設定檔不完整", why)
+                why = h.call(lambda: g.direct_begin(self.st), "n", "", "y")[1]
+                self.assertIn("不能換金鑰", why)
+                h.path("srv/tp-vm/tp-vm-check.py").write_text("old\n")
+                with patch.object(g, "gpu_status"):
+                    out, why = h.call(lambda: g.gpu_kit(self.st), "n", *([] if any(UNIT in f for f in files) else ["y"]))
+                if any(UNIT in f for f in files):
+                    self.assertIn("補回來以前先不換其他檔案", why)
+                    self.assertEqual(h.path("srv/tp-vm/tp-vm-check.py").read_text(), "old\n")
+                else:
+                    self.assertIsNone(why, out)
+                    self.assertIn("直連的服務這次不換", out)
+                    self.assertNotEqual(h.path("srv/tp-vm/tp-vm-check.py").read_text(), "old\n")
+                after = {k: v for k, v in direct.tree(h.path("/etc")).items() if not re.search("tp-direct-change|tp-vm-", k)}
+                self.assertEqual(after, {k: v for k, v in before.items() if not re.search("tp-direct-change|tp-vm-", k)})
+                self.assertEqual((self.runs(), w.where()), (runs, [self.a, self.a]))
+
+    def test_damaged_then_new_keys_or_new_kit(self):
+        """缺了檔案的時候換金鑰、換新版的設定包（選單 6）：一樣先補回來。正在用的金鑰不會被覆寫，連著的連線不會重新啟動。"""
+        for name, files in DAMAGE.items():
+            with self.subTest(name=name):
+                h, g, w = self.damaged(files)
+                runs, old = self.runs(), self.keys()
+                h.patience = 100
+                out, why = h.call(lambda: g.direct_begin(self.st), "", "", "y")
+                self.assertIsNone(why, out)
+                self.assertEqual((self.runs(), self.keys(), self.files()), (runs, old, self.whole))
+                new = self.keys(".new")
+                self.assertEqual(len({*old.values(), *new.values()}), 4)
+                self.a.keys = new
+                w.kick(self.a)
+                self.assertTrue(w.run(200))
+                self.assertEqual((w.where(), self.keys()), ([self.a, self.a], new))
+                # 選單 6
+                h, g, w = self.damaged(files)
+                runs = self.runs()
+                h.path("srv/tp-vm/tp-vm-check.py").write_text("old\n")
+                with patch.object(g, "gpu_status"):
+                    out, why = h.call(lambda: g.gpu_kit(self.st), "", "y")
+                self.assertIsNone(why, out)
+                self.assertEqual((self.runs(), self.files(), w.where()), (runs, self.whole, [self.a, self.a]), out)
+                self.assertNotEqual(h.path("srv/tp-vm/tp-vm-check.py").read_text(), "old\n")
+                self.assertIn("\nRestart=always\n", w.loaded["tp-direct@.service"])      # 斷線的話還會自己連回來
+
+    def test_lost_keys(self):
+        """私鑰不見了：沒有東西可以補。不能換到另一台（換不成的話換不回來），也不會直接產生一把蓋上去。準備一組新的放在旁邊，
+        現在這台跳板機的管理員貼上以後，兩條都換成新的，之後才能換。中間連著的連線一次都沒有斷。"""
+        for name, files in LOST_KEYS.items():
+            for drops in (False, True):
+                with self.subTest(name=name, drops=drops):
+                    h, g, w = self.damaged(files)
+                    runs, left = self.runs(), {p.name: p.read_bytes() for p in self.d.iterdir()}
+                    lost = [k for k in KINDS if any(f"{k}.key" in f for f in files)]
+                    out, why = h.call(lambda: g.direct_connect(self.st))
+                    self.assertIn(f"{'、'.join({'users': '同事用', 'admin': '管理用'}[k] for k in lost)}的私鑰不見了或讀不出來", why)
+                    self.assertEqual({p.name: p.read_bytes() for p in self.d.iterdir()}, left)
+                    h.patience = 60
+                    out, why = h.call(lambda: g.direct_begin(self.st), "")
+                    self.assertIsNone(why, out)
+                    self.assertIn("請對方儘快貼上", out)
+                    new = self.keys(".new")
+                    code = g.code_decode(re.search(r"^TPGPU1-DKEY-\S+$", out, re.M)[0], "DKEY")[1]
+                    self.assertEqual({k: code[k] for k in KINDS}, new)
+                    self.assertEqual({k: v for k, v in left.items() if (self.d/k).read_bytes() != v}, {})
+                    self.b.keys = new
+                    self.assertIn("沒有換。", h.call(lambda: g.direct_connect(self.st))[1])      # 還沒問直連碼就停了
+                    self.assertEqual((self.runs(), w.where()), (runs, [self.a, self.a]))
+                    if drops:               # 對方還沒貼上就斷線了：有私鑰的那一條連得回來
+                        w.kick(self.a)
+                        self.assertFalse(w.run(120))
+                        self.assertEqual(w.where(), [None if k in lost else self.a for k in KINDS])
+                    self.a.keys = new
+                    w.kick(self.a)
+                    self.assertTrue(w.run(200))
+                    self.assertEqual((w.where(), self.keys()), ([self.a, self.a], new))
+                    w.torn = False
+                    self.clean()
+                    out, why = self.paste(OTHER, 22, "y")
+                    self.assertEqual((why, self.result(), w.where()), (None, "new", [self.b, self.b]), out)
+
+    def test_key_is_lost_and_its_link_is_down(self):
+        """同事用的私鑰不見了，那一條也斷了；新的一組已經準備好。要換到的跳板機登記的就是新的那一組：沒有連著的那一條不用換得回來，
+        所以可以換；換不成的話，管理用那一條照樣連回原來那台。"""
+        for works in (True, False):
+            with self.subTest(works=works):
+                h, g, w = self.damaged(LOST_KEYS["users.key"])
+                h.patience = 60
+                h.call(lambda: g.direct_begin(self.st), "")
+                self.b.keys = self.keys(".new")
+                w.drop(LINKS[0])
+                self.assertFalse(w.run(60))
+                self.assertEqual(w.where(), [None, self.a])
+                self.b.ports, h.patience = {} if works else {26022: "something else"}, 900
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertEqual((why, self.result(), w.where()),
+                                 (None, "new", [self.b, self.b]) if works else (None, "back", [None, self.a]), out)
+
+    def test_files_lost_while_taking_turns(self):
+        """兩組設定輪流試的時候（原來的跳板機不見了，新的還連不上）設定檔不見了：換設定的程式自己有兩組的備份，會補回來；
+        選單不把它當成設定壞了，再貼一個直連碼照樣換得了。case 是之後連得上的是哪一台：新的、另外再貼的，或原來的（另外再貼的不接受金鑰）。"""
+        for case, side in (("new", "new"), ("another", "new"), ("another", "old"), ("original", "old")):
+            with self.subTest(case=case, side=side):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before, b, c = self.files(), Jump(support.key()), Jump(support.key(), self.keys() if case == "another" else {})
+                w.jumps.update({(OTHER, 22): b, ("100.64.3.50", 22): c})
+                w.switch_off(self.a)
+                self.paste(OTHER, 22, "y")
+
+                def look():                             # 輪到 side 這一組的時候不見的
+                    if json.loads((self.d/"change.json").read_text())["side"] != side:
+                        return w.at(1, look)
+                    self.lose("users.conf")
+                    if case == "new":
+                        b.keys = self.keys()
+                    else:
+                        w.limit, self.a.up = w.now, case == "original"
+                w.at(1, look)
+                self.assertEqual(w.run(600), case == "new", w.said)
+                if case != "new":
+                    self.assertEqual(g.direct_check(self.st)[0], "ready")
+                    self.assertNotIn("有檔案不能用了", h.call(lambda: g.direct_next(self.st))[0])
+                    out, why = self.paste("100.64.3.50", 22, "y")
+                    self.assertIsNone(why, out)
+                there = {"new": b, "another": c, "original": self.a}[case]
+                self.assertEqual((self.result(), w.where()), ("same" if case == "original" else "new", [there, there]))
+                self.assertEqual(self.files() == before, case == "original")
+                self.clean()
+
+    def test_only_the_record_is_left(self):
+        """只剩這台記下的直連碼，設定檔和私鑰全部不見了，連線還連著：設定檔補回來，再換一組新的金鑰；中間連線不斷。"""
+        h, g, w = self.damaged([*DAMAGE["all but the keys"], *LOST_KEYS["both keys"]])
+        runs = self.runs()
+        out, why = h.call(lambda: g.direct_connect(self.st), "")
+        self.assertIn("同事用、管理用的私鑰不見了", why)
+        h.patience = 60
+        out, why = h.call(lambda: g.direct_begin(self.st), "")
+        self.assertIsNone(why, out)
+        self.assertEqual((self.runs(), w.where()), (runs, [self.a, self.a]))
+        self.a.keys = self.keys(".new")
+        w.kick(self.a)
+        self.assertTrue(w.run(200))
+        self.assertEqual(w.where(), [self.a, self.a])
+        self.assertEqual({k: v for k, v in self.files().items() if ".key" not in k}, {k: v for k, v in self.whole.items() if ".key" not in k})
+        self.clean()
+
+    def test_damaged_and_no_record(self):
+        """缺了檔案，也沒有記下連到哪一台：只有現在這台跳板機的直連碼能用來補，要和還在的設定、連著的位址對得上；
+        貼別台的不會寫入，也不會動到連線。"""
+        for name, files in {**DAMAGE, "blind": DAMAGE["admin.conf"], "nothing to compare": DAMAGE["all but the keys"]}.items():
+            with self.subTest(name=name):
+                h, g, w = self.damaged(files)
+                if all(f[0] == "!" for f in files):         # 內容沒有壞：不用直連碼就改得回來（後面那個 Enter 是先不貼）
+                    self.st["direct"].pop("jump")
+                    runs = self.runs()
+                    out, why = h.call(lambda: g.direct_connect(self.st), "", "")
+                    self.assertEqual((why, g.direct_check(self.st)[0], self.files(), self.runs()), (None, "ready", self.whole, runs), out)
+                    continue
+                w.blind = name in ("blind", "nothing to compare")
+                self.st["direct"].pop("jump")
+                g.save_state(self.st)
+                runs, before = self.runs(), direct.tree(self.d)
+                gone = " ".join(files)
+                for f, wrong in (("", self.code(OTHER, 22)), ("users.conf", self.code(JUMP, 22, listen=26300)),
+                                 ("admin.conf", self.code(JUMP, 22, admin=26023)), ("known_hosts", self.code(JUMP, 22, hostkey=self.b.hostkey))):
+                    if f and f in gone:             # 不同的地方只寫在不見了的那個檔案裡：看不出來
+                        continue
+                    with patch.object(g, "verify_hostkey"):
+                        why = h.call(lambda: g.direct_connect(self.st), wrong)[1]
+                    self.assertIn("先貼上現在這台跳板機的直連碼，把設定檔補回來", why)
+                    self.assertEqual((direct.tree(self.d), self.runs()), (before, runs))
+                if name == "nothing to compare":    # 沒有東西可以核對：對的也不收
+                    self.assertIn("沒有換", h.call(lambda: g.direct_connect(self.st), self.code(JUMP, 22))[1])
+                    self.assertEqual((direct.tree(self.d), self.runs()), (before, runs))
+                    continue
+                out, why = h.call(lambda: g.direct_connect(self.st), self.code(JUMP, 22), "")
+                self.assertIsNone(why, out)
+                self.assertIn("和這台現在的設定相同，不用換", out)
+                self.assertEqual((self.files(), self.runs(), w.where()), (self.whole, runs, [self.a, self.a]))
+                self.assertEqual(g.load_state()["direct"]["jump"]["jump"], JUMP)
+
+    def test_any_trace_of_an_earlier_setup(self):
+        """記下了連到哪一台、有換過設定的記錄、設成開機時啟動、正在連著：只剩其中一樣，也不是第一次設定。都沒有才是。"""
+        for kept in ("the jump in the record", "the last result", "enabled", "connected", None):
+            with self.subTest(kept=kept):
+                h, g, w = self.damaged(["admin.conf"])
+                if kept != "the jump in the record":
+                    self.st["direct"].pop("jump")
+                if kept == "the last result":
+                    (self.d/"last.json").write_text(json.dumps({"id": "0", "result": "same", "jump": None, "from": "", "to": "", "log": [], "end": ""}))
+                if kept != "enabled":
+                    for n in LINKS:
+                        w.wants(n).unlink()
+                if kept != "connected":
+                    for n in LINKS:
+                        w.command(["systemctl", "stop", n])
+                before = direct.tree(self.d)
+                out, why = h.call(lambda: g.direct_connect(self.st), *([""] if kept == "the jump in the record" else []))
+                self.assertEqual("這台設定過直連，但是有檔案不能用了" in out, kept is not None, out)
+                if kept != "the jump in the record":
+                    self.assertEqual(direct.tree(self.d), before)
+
+    def test_damaged_and_not_connected(self):
+        """缺了檔案，兩條也都沒有連著，又沒有原來那台的直連碼：可以放棄原來的設定、從頭設定，但是要另外答應；原來的檔案留一份。"""
+        h, g, w = self.damaged(["admin.conf"])
+        self.st["direct"].pop("jump")
+        w.switch_off(self.a)
+        w.advance(w.now + 60)
+        before = direct.tree(self.d)
+        out, why = h.call(lambda: g.direct_connect(self.st), self.code(OTHER, 22), "")
+        self.assertIsNone(why, out)
+        self.assertIn("原來那台只是暫時連不上的話先不要放棄", out)
+        self.assertEqual(direct.tree(self.d), before)
+        out, why = h.call(lambda: g.direct_connect(self.st), self.code(OTHER, 22), "y", "y")
+        self.assertIsNone(why, out)
+        self.assertEqual((w.where(), self.st["direct"]["jump"]["jump"]), ([self.b, self.b], OTHER), out)
+        self.assertEqual((self.d/"users.conf.tp-bak").read_bytes(), self.whole["users.conf"])
+        # 連私鑰也沒有了：缺的補一把新的，還在的不動
+        h, g, w = self.damaged(["admin.conf", "admin.key", "~users.key"])
+        self.st["direct"].pop("jump")
+        w.switch_off(self.a)
+        w.advance(w.now + 60)
+        half = (self.d/"users.key").read_bytes()
+        self.assertIn("先選「產生直連金鑰碼」", h.call(lambda: g.direct_connect(self.st), self.code(OTHER, 22))[1])
+        out, why = h.call(lambda: g.direct_begin(self.st), "")
+        self.assertIsNone(why, out)
+        self.assertEqual((self.d/"users.key.tp-bak").read_bytes(), half)
+        self.b.keys = self.keys()
+        out, why = h.call(lambda: g.direct_connect(self.st), self.code(OTHER, 22), "y", "y")
+        self.assertEqual((why, w.where()), (None, [self.b, self.b]), out)
+
+    def test_damaged_is_reported(self):
+        """缺了檔案時，選單、「檢查」都說得出缺了哪些、會怎樣；不能停用 Switch 的入口。連線本身照樣說連著。"""
+        for name, files in {**DAMAGE, **LOST_KEYS}.items():
+            with self.subTest(name=name):
+                h, g, w = self.damaged(files)
+                st = dict(self.st, switch_off=0)
+                for fn in (lambda: g.direct_state(self.st), lambda: g.direct_drop_switch(st)):
+                    out, why = h.call(fn)
+                    for f in files:
+                        self.assertIn(self.named(f) if name in DAMAGE else self.named(f).split("：")[0] + "：", out)
+                    self.assertEqual(out.count("連上跳板機了"), 2)
+                    self.assertIn("斷線或重新開機以後，會連不回來", out)
+                self.assertIn("檔案都齊全", why)
+                self.assertIn("請現在就選 7 處理", h.call(lambda: g.direct_next(self.st))[0])
+                got = []
+                with patch.object(g, "menu_loop"):          # 進選單 7 就先問要不要補
+                    out, why = h.call(lambda: got.append(g.gpu_direct(self.st)), *([""] if name in DAMAGE else []))
+                self.assertIsNone(why, out)
+                if name in DAMAGE:
+                    self.assertEqual((self.files(), w.where()), (self.whole, [self.a, self.a]))
+                    self.assertNotIn("不能用了", h.call(lambda: g.direct_state(self.st))[0])
+                    self.assertEqual(h.call(lambda: g.direct_next(self.st))[0], "")
+
+    def test_connected_somewhere_else(self):
+        """設定檔被改回原來那台的，連線其實還連著後來換的那一台（沒有變更在進行）：狀態說得出來，不叫人直接重新啟動；
+        再貼一次直連碼不會說「不用換」，照平常的方式先試再換。"""
+        h, g, w = self.site(switch_off=True)
+        files = {p: p.read_bytes() for p in (*(self.d/f for f in ("users.conf", "admin.conf", "known_hosts")), h.path(UNIT))}
+        b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+        self.paste(OTHER, 22, "y")
+        self.assertEqual(w.where(), [b, b])
+        for p, data in files.items():
+            p.write_bytes(data)
+        out, _ = h.call(lambda: g.direct_state(self.st))
+        self.assertEqual((out.count(f"還沒有換成現在的設定（{JUMP}:22），連著的是 {OTHER}:22"), out.count("連上跳板機了")), (2, 0), out)
+        self.assertIn("會先試過才換", out)
+        self.assertNotIn("sudo systemctl", out)
+        self.a.keys, runs = {}, self.runs()
+        out, why = self.paste(JUMP, 22, "y")            # 那台現在不收這台的金鑰：連著的不動
+        self.assertEqual((why, self.result(), w.where(), self.runs()), (None, "same", [b, b], runs), out)
+        self.a.keys = self.keys()
+        out, why = self.paste(JUMP, 22, "y")
+        self.assertEqual((why, self.result(), w.where()), (None, "new", [self.a, self.a]), out)
+        self.clean()
+
+    def test_status_while_the_sshd_settings_are_wrong(self):
+        """這台的 sshd_config 寫錯了（sshd 還照原來的執行）：直連的狀態照樣看得到。"""
+        h, g, w = self.site(switch_off=True)
+        h.config.write_text("NoSuchOption yes\n")
+        self.assertIn("sshd -T 失敗", h.call(g.local_ssh_port)[1])
+        out, why = h.call(lambda: g.direct_state(self.st))
+        self.assertEqual((why, out.count("連上跳板機了")), (None, 2), out)
+        self.assertEqual({k: x[1] for k, x in g.direct_links().items()}, dict.fromkeys(KINDS, f"{JUMP}:22"))
+
+    def apart(self, kinds):
+        """kinds 這幾條連著的是另一台（self.b），設定檔裡是原來那台；沒有變更在進行（R2.3.2 會留下這個樣子）。"""
+        shutil.rmtree(self.w/"gpu", ignore_errors=True)
+        h, g, w = self.site(switch_off=True)
+        files = {p: p.read_bytes() for p in (*(self.d/f for f in ("users.conf", "admin.conf", "known_hosts")), h.path(UNIT))}
+        self.b, self.c = Jump(support.key(), self.keys()), Jump(support.key(), self.keys())
+        w.jumps.update({(OTHER, 22): self.b, ("100.64.3.50", 22): self.c, (JUMP, 2200): self.a})
+        record = self.st["direct"]["jump"]
+        self.paste(OTHER, 22, "y")
+        self.st["direct"]["jump"] = record
+        for p, data in files.items():
+            p.write_bytes(data)
+        w.reload()
+        for k, n in zip(KINDS, LINKS):
+            if k not in kinds:
+                w.drop(n)
+        w.advance(w.now + 60)
+        self.assertEqual(w.where(), [self.b if k in kinds else self.a for k in KINDS])
+        return h, g, w
+
+    def test_connected_somewhere_else_then_another_jump(self):
+        """連著的不是設定檔裡那一台，這時換成第三台：先提醒，預設不換。不當成它本來就連著設定檔裡的那一台：換過再換回來的一定
+        重新啟動；沒有動到的就讓它連著，也不說它連回原來的了。"""
+        for kinds, case in ((("users",), "admin port taken"), (("users",), "not accepted"), (("admin",), "users port taken"),
+                            (("admin",), "admin drops meanwhile"), (KINDS, "works"), (("admin",), "refused"),
+                            (("users",), "the one in the files")):
+            with self.subTest(kinds=kinds, case=case):
+                h, g, w = self.apart(kinds)
+                before, runs, begin = self.files(), self.runs(), w.now
+                if case == "the one in the files":          # 換不成也是回到這一台：照平常的方式問
+                    out, why = self.paste(JUMP, 22, "")
+                    self.assertEqual((why, self.result(), w.where()), (None, "new", [self.a, self.a]), out)
+                    self.assertNotIn("不是設定檔裡的", out)
+                    continue
+                for where in (("100.64.3.50", 22), (JUMP, 2200)):
+                    out, why = self.paste(*where, "")
+                    self.assertIn(f"的連線現在連著的是 {OTHER}:22，不是設定檔裡的 {JUMP}:22", out)
+                    self.assertEqual((why, self.files(), self.runs(), w.due()), (None, before, runs, False), out)
+                self.c.ports = {"admin port taken": {26022: "x"}, "users port taken": {26222: "x"}}.get(case, {})
+                if case == "admin drops meanwhile":         # 自己重新連過以後，用的就是設定檔裡的了
+                    self.c.ports = {26222: "x"}
+                    w.at(10, lambda: w.drop(LINKS[1]))
+                self.c.keys = {} if case == "refused" else self.c.keys
+                if case == "not accepted":      # 換過去的要求一直沒有被接受：同事用那一條其實還連著原來連著的那一台
+                    w.fault = lambda args: "refused" if args[0] == "restart" and LINKS[0] in args and w.now < begin + 65 else None
+                out, why = self.paste("100.64.3.50", 22, "y")
+                self.assertIsNone(why, out)
+                if case == "works":
+                    self.assertEqual((self.result(), w.where()), ("new", [self.c, self.c]), out)
+                elif case == "refused":
+                    self.assertEqual((self.result(), self.runs(), self.files()), ("same", runs, before), out)
+                    continue
+                elif kinds == ("users",) or case == "admin drops meanwhile":
+                    self.assertEqual((self.result(), w.where(), self.files()), ("back", [self.a, self.a], before), out)
+                    self.assertIn("✓ 已經恢復原來的設定：兩條都連回", out)
+                else:
+                    self.assertEqual((self.result(), w.where(), self.files()), ("back", [self.a, self.b], before), out)
+                    self.assertEqual(self.runs()[1], runs[1])
+                    self.assertIn(f"✓ 已經恢復原來的設定：同事用的連線連回 {JUMP}:22 了。新的設定沒有留下。"
+                                  "管理用的連線沒有動過，連著的還是換以前的那一台。", out)
+                self.clean()
+
+    def test_link_drops_while_the_service_file_is_missing(self):
+        """單元檔不見了，systemd 又重新讀取過（例如裝了別的套件），這時斷線的連線不會自己再啟動：補回來的時候一起啟動。"""
+        h, g, w = self.damaged([UNIT])
+        w.reload()
+        kept = self.runs()[1]
+        w.drop(LINKS[0])
+        w.advance(w.now + 60)
+        self.assertEqual(w.where(), [None, self.a])
+        out, _ = h.call(lambda: g.direct_state(self.st))
+        self.assertIn("！同事用的連線：服務沒有在執行，不會自己重試\n", out)
+        out, why = h.call(lambda: g.direct_connect(self.st), "", "")
+        self.assertIsNone(why, out)
+        w.advance(w.now + 5)
+        self.assertEqual((w.where(), self.runs()[1], self.files()), ([self.a, self.a], kept, self.whole))
+
+    def test_keys_lost_while_taking_turns(self):
+        """兩組設定正在輪流試的時候私鑰不見了：補一把新的，哪一台的管理員貼上，就連到哪一台。不會卡住。"""
+        for f in ("users.key", "~users.key"):
+            with self.subTest(f=f):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                w.switch_off(self.a)
+                b = w.jumps[(OTHER, 22)] = Jump(support.key())
+                h.patience = 100
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertIn("現在沒有一組設定是兩條都連上的", out)
+                other = (self.d/"admin.key").read_bytes()
+                self.lose(f)
+                self.assertIn("私鑰不見了", h.call(lambda: g.direct_connect(self.st))[1])
+                out, why = h.call(lambda: g.direct_begin(self.st), "")
+                self.assertIsNone(why, out)
+                self.assertEqual((self.d/"admin.key").read_bytes(), other)
+                b.keys = self.keys()
+                w.torn = False
+                self.assertTrue(w.run(400))
+                self.assertEqual((w.where(), self.result()), ([b, b], "new"))
+
+    def test_first_setup_is_interrupted(self):
+        """第一次設定（金鑰產生了，還沒有連過跳板機）停在任何一步：再貼一次就接著做完，不會被當成「設定過但是不完整」。"""
+        n, done_at = 0, None
+        while done_at is None:
+            n += 1
+            shutil.rmtree(self.w/"gpu", ignore_errors=True)
+            h = self.h = Host(self)
+            g, w = h.m, h.world
+            for sub in ("srv/tp-vm", "etc/systemd/system"):
+                h.path(sub).mkdir(parents=True, exist_ok=True)
+            a = w.jumps[(JUMP, 22)] = Jump(support.key())
+            self.st, count = {"done": [], "switch_off": 1}, [0]
+            self.d = h.path("/etc/tp-direct")
+
+            class Hangup(BaseException):
+                pass
+
+            def until(real):
+                def act(*args, **k):
+                    count[0] += 1
+                    if count[0] == n:
+                        raise Hangup
+                    return real(*args, **k)
+                return act
+            with patch.object(g, "keyscan", lambda host, port, kind: [h.hostkey if host == "127.0.0.1" else a.hostkey]):
+                self.assertIsNone(h.call(lambda: g.direct_begin(self.st), EGRESS)[1])
+                self.assertEqual(sorted(p.name for p in self.d.iterdir()), ["admin.key", "users.key"])
+                a.keys = keys = self.keys()
+                self.assertIn("要設定直連，同事和管理員才連得進來", h.call(lambda: g.direct_next(self.st))[0])
+                real, st = (g._put, g.direct_put if hasattr(g, "direct_put") else None, g.run, g.save_state), self.st
+                try:
+                    with patch.object(g, "_put", until(g._put)), patch.object(g, "save_state", until(g.save_state)), \
+                            patch.object(g, "run", until(g.run)):
+                        out, why = self.paste(JUMP, 22, "y")
+                    done_at = n
+                except Hangup:
+                    pass
+                self.st = g.load_state()                    # 重新登入，再執行一次腳本
+                self.st.setdefault("switch_off", 1)
+                h.call(lambda: g.direct_next(self.st))
+                again = all(h.path(f).exists() for f in ("/etc/tp-direct/users.conf", "/etc/tp-direct/admin.conf", UNIT))
+                w.torn = True
+                out, why = self.paste(JUMP, 22, *([] if again else ["y"]))
+                self.assertIsNone(why, (n, out))
+                self.assertNotIn("不能用了", out)
+                w.advance(w.now + 30)
+                self.assertEqual((w.where(), self.keys(), all(w.wants(x).is_symlink() for x in LINKS)), ([a, a], keys, True), (n, out))
+                self.assertEqual(g.load_state()["direct"]["jump"]["jump"], JUMP, n)
+                self.assertEqual(h.call(lambda: g.direct_state(self.st))[0].count("連上跳板機了"), 2)
+        self.assertGreater(done_at, 15)
+
     # ---- 換金鑰 ----
 
     def test_rotate(self):
@@ -1035,6 +2114,7 @@ class Change(unittest.TestCase):
         self.assertEqual(len({*old.values(), *new.values()}), 4)
         self.assertEqual((self.files(), self.enter(), w.up()), (before, enter, ["users", "admin"]))
         self.assertIn("一直用原來的", out)
+        self.assertEqual(json.loads((self.d/"change.json").read_text())["phase"], "wait")       # 程式接手了，才印出直連金鑰碼
         self.assertEqual({stat.S_IMODE((self.d/f"{k}.key.new").stat().st_mode) for k in KINDS}, {0o600})
         # 再印一次是同一個，不會再換一組
         out, _ = h.call(lambda: g.direct_begin(self.st), "")
@@ -1071,15 +2151,257 @@ class Change(unittest.TestCase):
         self.assertIn("兩條都用新的金鑰連到", out)
         self.assertEqual(self.st["direct"]["jump"]["jump"], JUMP)
 
+    def test_new_key_is_lost_while_it_waits(self):
+        """新的金鑰還在等的時候不見了（或壞了）：再產生一把，直連金鑰碼跟著換；正在用的金鑰和連線不動。"""
+        for f in ("users.key.new", "~users.key.new"):
+            with self.subTest(f=f):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                h.patience = 60
+                h.call(lambda: g.direct_begin(self.st), "", "y")
+                first, before, runs = self.keys(".new"), self.files(), self.runs()
+                self.lose(f)
+                out, why = h.call(lambda: g.direct_begin(self.st), "")
+                self.assertIsNone(why, out)
+                new = self.keys(".new")
+                self.assertEqual((new["admin"] == first["admin"], new["users"] == first["users"]), (True, False))
+                code = g.code_decode(re.search(r"^TPGPU1-DKEY-\S+$", out, re.M)[0], "DKEY")[1]
+                self.assertEqual({k: code[k] for k in KINDS}, new)
+                self.assertEqual((self.files(), self.runs()), (before, runs))
+                self.a.keys = new
+                w.kick(self.a)
+                self.assertTrue(w.run(200))
+                self.assertEqual((w.where(), self.keys()), ([self.a, self.a], new))
+
+    def test_new_keys_are_not_announced_too_early(self):
+        """跳板機的管理員貼上新的直連金鑰碼以後，原來的金鑰就連不上了，全靠換設定的程式換過去。它沒有接手，或換不了的話：
+        不印出新的直連金鑰碼，新的金鑰也不留下，連線不受影響。原因排除以後再選一次就換得了。"""
+        def no_space(w):
+            w.full = w.now + 1000
+
+        def damaged(w):
+            (self.d/"change.json").write_bytes(b"")
+
+        def no_service(w):
+            self.h.broken = True
+
+        def refused(*verbs):
+            return lambda w: setattr(w, "fault", lambda args: "refused" if not verbs or args[0] in verbs else None)
+        never, trouble = "直連的設定和連線都沒有動過", "沒有換金鑰，照用原來的"
+        for name, spoil, text in (("no space", no_space, never), ("change.json is empty", damaged, never), ("service", no_service, never),
+                                  ("systemd", refused(), trouble), ("daemon-reload", refused("daemon-reload"), trouble),
+                                  ("state", refused("show"), trouble)):
+            with self.subTest(name=name):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                before, runs, old = self.files(), self.runs(), self.keys()
+                spoil(w)
+                with self.beside():
+                    out, why = h.call(lambda: g.direct_begin(self.st), "", "y")
+                self.assertIn(text, why)
+                self.assertIsNone(self.dkey(out), out)
+                self.assertEqual((self.files(), self.runs(), w.where()), (before, runs, [self.a, self.a]))
+                self.assertEqual(list(self.d.glob("*.new")), [])
+                # 照舊印得出原來的那一組
+                out, why = h.call(lambda: g.direct_begin(self.st), "", "")
+                self.assertEqual((why, self.dkey(out)), (None, old))
+                w.full, w.fault, h.broken, h.patience = 0, lambda args: None, False, 60
+                if name == "change.json is empty":
+                    (self.d/"change.json").unlink()
+                out, why = h.call(lambda: g.direct_begin(self.st), "", "y")
+                self.assertIsNone(why, out)
+                self.assertEqual(self.dkey(out), self.keys(".new"))
+                self.a.keys = self.dkey(out)
+                w.kick(self.a)
+                self.assertTrue(w.run(200))
+                self.assertEqual((w.where(), self.keys(), self.result()), ([self.a, self.a], self.a.keys, "new"))
+                self.clean()
+
+    def test_menu_stops_during_a_key_change(self):
+        """換金鑰時腳本停在任何一步（登入斷線了）：正在用的金鑰和連線都不動。再選一次，印出來的一定是等著換過去的那一組。"""
+        class Hangup(BaseException):
+            pass
+        n, done_at, seen = 0, None, set()
+        while done_at is None:
+            n += 1
+            shutil.rmtree(self.w/"gpu", ignore_errors=True)
+            h, g, w = self.site(switch_off=True)
+            before, runs, h.patience, count = self.files(), self.runs(), 60, [0]
+
+            def until(real):
+                def act(*a, **k):
+                    count[0] += 1
+                    if count[0] == n:
+                        raise Hangup
+                    return real(*a, **k)
+                return act
+            try:
+                with patch.object(g, "run", until(g.run)), patch.object(g, "save_state", until(g.save_state)), \
+                        patch.object(g, "direct_follow", until(g.direct_follow)):
+                    out, why = h.call(lambda: g.direct_begin(self.st), "", "y")
+                done_at = n
+            except Hangup:
+                pass
+            self.assertEqual((self.files(), self.runs()), (before, runs), n)
+            self.st = g.load_state()                    # 重新登入，再執行一次腳本
+            rec = g.direct_pending()
+            seen.add(rec and rec["phase"])
+            if rec and rec["phase"] == "try":           # 交出去了，還沒有啟動服務
+                h.auto = False
+                self.assertIn("正在準備換直連的金鑰", h.call(lambda: g.direct_state(self.st))[0])
+                self.assertIn("正在換直連的金鑰，幾分鐘內會有結果", h.call(lambda: g.direct_begin(self.st))[1])
+                h.auto = True
+            with patch.object(w, "due", lambda: False):     # 服務沒有在跑：看狀態的時候會啟動它
+                h.call(lambda: g.direct_next(self.st))
+            out, why = h.call(lambda: g.direct_begin(self.st), lambda prompt: "y" if "換成新的？" in prompt else "")
+            self.assertIsNone(why, (n, out))
+            new = self.keys(".new")
+            self.assertEqual((self.dkey(out), self.files(), self.runs()), (new, before, runs), (n, out))
+            self.a.keys = new
+            w.kick(self.a)
+            self.assertTrue(w.run(200), n)
+            self.assertEqual((w.where(), self.keys()), ([self.a, self.a], new), n)
+            self.clean()
+        self.assertGreater(done_at, 20)
+        self.assertEqual(seen, {None, "try", "wait"})
+
+    def test_paste_while_the_new_keys_are_confirmed(self):
+        """跳板機改收新的金鑰了，兩條都用它連上，只差維持 20 秒：這時不接受另一個直連碼。換不成的話會回到原來的金鑰，那一把已經沒有人收了。"""
+        h, g, w = self.site(switch_off=True)
+        w.jumps[(OTHER, 22)], h.patience = Jump(support.key()), 60
+        out, why = h.call(lambda: g.direct_begin(self.st), "", "y")
+        new = self.a.keys = self.dkey(out)
+        w.kick(self.a)
+
+        def look():
+            rec = json.loads((self.d/"change.json").read_text())
+            w.limit = w.now if rec["side"] == "new" and not rec["todo"] and w.up() == ["users", "admin"] else w.limit
+            w.at(1, look)
+        w.at(1, look)
+        self.assertFalse(w.run(200))
+        w.events, runs, h.auto = [], self.runs(), False
+        self.assertEqual([w.units[n].used["pub"] for n in LINKS], list(new.values()))
+        for fn in (g.direct_connect, g.direct_begin):
+            self.assertIn("正在換直連的金鑰，幾分鐘內會有結果", h.call(lambda: fn(self.st))[1])
+        self.assertTrue(w.run(60))
+        h.auto = True
+        self.assertEqual((self.result(), w.where(), self.keys(), self.runs()), ("new", [self.a, self.a], new, runs))
+        out, why = self.paste(OTHER, 22, "y")
+        self.assertEqual((why, self.result(), w.where(), self.runs()), (None, "same", [self.a, self.a], runs), out)
+
+    def test_paste_while_keys_take_turns(self):
+        """新的金鑰在等的時候，原來的跳板機不見了：兩組金鑰輪流試，輪到哪一組的時候都貼得了另一台的直連碼，不會被擋住。"""
+        for side in ("old", "new"):
+            with self.subTest(side=side):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                h.patience = 60
+                h.call(lambda: g.direct_begin(self.st), "", "y")
+                new = self.keys(".new")
+                w.switch_off(self.a)
+
+                def look():
+                    w.limit = w.now if json.loads((self.d/"change.json").read_text())["side"] == side else w.limit
+                    w.at(1, look)
+                w.at(1, look)
+                self.assertFalse(w.run(900))
+                w.events, h.patience = [], 900
+                b = w.jumps[(OTHER, 22)] = Jump(support.key(), new)
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertEqual((why, self.result(), w.where(), self.keys()), (None, "new", [b, b], new), out)
+                self.clean()
+
+    def test_account_is_missing(self):
+        """帳號 tp-direct 不見了：檔案都在，服務也啟動不了。說得出來，補回來的時候重建帳號、改回擁有者。"""
+        h, g, w = self.site(switch_off=True)
+        runs, before, have = self.runs(), self.files(), []
+        with patch.object(g, "direct_ids", lambda: (TP, TP) if have else None):
+            how, bad, lost = g.direct_check(self.st)
+            self.assertEqual((how, sorted(bad), lost), ("broken", ["", "admin", "admin.key", "known_hosts", "users", "users.key"], []))
+            put = g.direct_put
+            with patch.object(g, "direct_put", lambda *a, **k: (have.append(1), put(*a, **k))), patch.object(g, "menu_loop"):
+                out, why = h.call(lambda: g.gpu_direct(self.st), "")
+        self.assertIn("帳號 tp-direct 要讀得到", out)
+        self.assertEqual((why, g.direct_check(self.st)[0], self.files(), self.runs()), (None, "ready", before, runs), out)
+
+    def test_first_setup_with_a_broken_key(self):
+        """第一次設定，產生好的私鑰卻是空的或只剩一半（例如剛寫好就停電）：重新產生那一把，壞的留一份，另一把不動；不會卡住。"""
+        for names in (["users"], ["admin"], ["users", "admin"]):
+            for how in ("empty", "half", "gone"):
+                with self.subTest(names=names, how=how):
+                    shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                    h = self.h = Host(self)
+                    g, w = h.m, h.world
+                    for sub in ("srv/tp-vm", "etc/systemd/system"):
+                        h.path(sub).mkdir(parents=True, exist_ok=True)
+                    self.d, self.st, a = h.path("/etc/tp-direct"), {"done": [], "switch_off": 1}, Jump(support.key())
+                    w.jumps[(JUMP, 22)] = a
+                    disk, real = [], os.fsync
+
+                    def fsync(fd):
+                        disk.append((os.path.basename(os.readlink(f"/proc/self/fd/{fd}")), sorted(p.name for p in self.d.glob("*.key"))))
+                        real(fd)
+                    with patch.object(g, "keyscan", lambda host, port, kind: [h.hostkey if host == "127.0.0.1" else a.hostkey]):
+                        with patch.object(g.os, "fsync", fsync):
+                            self.assertIsNone(h.call(lambda: g.direct_begin(self.st), EGRESS)[1])
+                        # 先寫進磁碟才改名，改名也寫進磁碟
+                        self.assertEqual([x for x in disk if x[0] in ("users.key.tp-new", "admin.key.tp-new", "tp-direct")],
+                                         [("users.key.tp-new", []), ("tp-direct", ["users.key"]),
+                                          ("admin.key.tp-new", ["users.key"]), ("tp-direct", ["admin.key", "users.key"])])
+                        old, left = self.keys(), {}
+                        for k in names:
+                            p = self.d/f"{k}.key"
+                            data = p.read_bytes()[:0 if how == "empty" else 200]
+                            if how == "gone":
+                                p.unlink()
+                            else:
+                                p.write_bytes(data)
+                                left[f"{k}.key.tp-bak"] = data
+                        self.assertEqual((g.direct_check(self.st)[0], g.direct_check(self.st)[2]), ("first", names))
+                        self.assertIn("先選「產生直連金鑰碼」", h.call(lambda: g.direct_connect(self.st))[1])
+                        out, why = h.call(lambda: g.direct_begin(self.st), "")
+                        self.assertIsNone(why, out)
+                        a.keys = self.keys()
+                        self.assertEqual(self.dkey(out), a.keys)
+                        self.assertEqual([k for k in KINDS if a.keys[k] != old[k]], names)
+                        self.assertEqual({p.name: p.read_bytes() for p in self.d.glob("*.tp-bak")}, left)
+                        out, why = self.paste(JUMP, 22, "y")
+                    self.assertEqual((why, w.where()), (None, [a, a]), out)
+
+    def test_enabled_at_the_end(self):
+        """換好以後設成開機時自動連線：systemd 沒有接受就再試；一直不接受的話說出來，不會不聲不響。"""
+        for times, told in ((2, False), (99, True)):
+            with self.subTest(times=times):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                w.jumps[(JUMP, 2200)], left = self.a, [times]
+                for n in LINKS:
+                    w.wants(n).unlink()
+
+                def fault(args):
+                    if args[0] != "enable" or not left[0]:
+                        return None
+                    left[0] -= 1
+                    return "refused"
+                w.fault = fault
+                out, why = self.paste(JUMP, 2200, "y")
+                self.assertEqual((why, self.result(), w.up()), (None, "new", ["users", "admin"]), out)
+                self.assertEqual("sudo systemctl enable tp-direct@users tp-direct@admin" in out, told, out)
+                self.assertEqual(all(w.wants(n).is_symlink() for n in LINKS), not told)
+
     def test_rotate_and_change(self):
-        """金鑰還在等的時候又換設定：用新的金鑰。沒有換成的話回去等，跳板機之後改收新的金鑰也還連得上。"""
-        for works in (False, True):
-            with self.subTest(works=works):
+        """金鑰還在等的時候又換設定：用新的金鑰。沒有換成的話回去等，跳板機之後改收新的金鑰也還連得上（silent：回去等的時候，
+        剛好有幾分鐘讀不到服務的狀態）。"""
+        for works, silent in ((False, False), (False, True), (True, False)):
+            with self.subTest(works=works, silent=silent):
                 shutil.rmtree(self.w/"gpu", ignore_errors=True)
                 h, g, w = self.site(switch_off=True)
                 h.call(lambda: g.direct_begin(self.st), "", "y")
                 new, before = self.keys(".new"), self.files()
                 b = w.jumps[(OTHER, 22)] = Jump(support.key(), new if works else self.keys())
+                if silent:
+                    w.fault = lambda args: "refused" if args[0] == "show" and (self.d/"last.json").exists() else None
+                    w.at(600, lambda: setattr(w, "fault", lambda args: None))
                 out, why = self.paste(OTHER, 22, "y")
                 self.assertIsNone(why, out)
                 self.assertIn("用新的金鑰", out)
@@ -1155,6 +2477,7 @@ class Change(unittest.TestCase):
                 self.paste(OTHER, 22, "y")
                 self.assertEqual(w.due(), pending)
                 h.accounts.add("tp-direct")
+                h.path(UNIT + ".tp-bak").write_text("from putting back a damaged file\n")
                 h.cmds.clear()
                 self.assertIsNone(h.call(lambda: g.direct_drop(self.st), "y")[1])
                 self.assertEqual([x for x in direct.tree(h.root) if "tp-direct" in x and not x.startswith("var/")], [])
@@ -1185,7 +2508,9 @@ class Change(unittest.TestCase):
                     self.assertTrue(w.run())
                 self.assertEqual(self.outside(), outside)
                 self.only_direct(w)
-                ours = r"systemctl (is-active --quiet|enable|restart|start|daemon-reload)( tp-direct(-change|@users|@admin)\.service)*"
+                ours = (r"systemctl (is-active --quiet|enable|restart|start|daemon-reload|show -p ActiveState,MainPID,InvocationID)"
+                        r"( tp-direct(-change|@users|@admin)\.service)*|ss -Htnp state established"
+                        rf"|ssh -G -F {re.escape(str(self.d))}/(users|admin)\.conf tp-jump")
                 self.assertEqual([x for x in h.cmds if not re.fullmatch(ours + r"|ip -\S+( -\S+)* addr show.*|ip .*addr.*", x)], [])
                 shutil.rmtree(self.w/"gpu")
 
@@ -1232,8 +2557,9 @@ class Change(unittest.TestCase):
 
         def rotate(h, g, w):
             def accept():
-                self.a.keys = self.keys(".new")
-                w.kick(self.a)
+                if (self.d/"change.json").exists():     # 沒有換成的話，沒有印出新的直連金鑰碼
+                    self.a.keys = self.keys(".new")
+                    w.kick(self.a)
             h.call(lambda: g.direct_begin(self.st), "", "y")
             w.at(120, accept)
 
@@ -1247,13 +2573,24 @@ class Change(unittest.TestCase):
                 self.a.keys = self.keys(".new")
                 w.kick(self.a)
             w.at(300, accept)
+
+        def left_behind(h, g, w):
+            limit = 10**9
+            self.taken("refused", lambda n: w.now < limit)
+            self.assertFalse(w.run(200))
+            self.assertEqual(w.where(), [self.b, self.a])       # 同事用那一條還留在上一次的新跳板機上
+            w.jumps[("100.64.3.50", 22)] = Jump(support.key(), self.keys())
+            self.paste("100.64.3.50", 22, "y")
+            limit = w.now + 100
         return (("works", port, {"new", "back"}), ("another", other(), {"new", "back"}), ("refused", other(keys=False), {"same", "back"}),
                 ("taken", other(ports=(26022,)), {"back"}), ("old dies", other(ports=(26230, 26022), old_dies=4), {"back"}),
-                ("drops", other(lasts=12, old_dies=4), {"back"}), ("old dead", dead, {"new"}), ("replaced", replaced, {"new"}), ("rotate", rotate, {"new"}), ("rotate, change", rotate_then_change, {"new"}))
+                ("drops", other(lasts=12, old_dies=4), {"back"}), ("old dead", dead, {"new"}), ("replaced", replaced, {"new"}), ("rotate", rotate, {"new"}), ("rotate, change", rotate_then_change, {"new"}),
+                ("left behind", left_behind, {"new", "back"}))
 
-    def crash(self, names, often=None, hows=("killed", "power cut", "shutdown")):
-        """在每一步以前停掉一次：程式被停掉（5 秒後 systemd 再啟動）、停電，或正常關機（重新開機）。often：改成隨機連續停掉好幾次，
-        做這麼多回。hows 也可以是 disk full：從那一步起 90 秒寫不了檔案，程式自己停掉時 5 秒後再啟動。隨時檢查：
+    def crash(self, names, often=None, hows=HOWS):
+        """在每一步以前停掉一次：程式被停掉（5 秒後 systemd 再啟動）、停電，或正常關機（重新開機）。hows 也可以是 FAULTS：
+        程式做到那一步時這台出了問題（它自己停掉的話，5 秒後再啟動）。often：改成隨機連續停掉好幾次，做這麼多回；
+        hows 有 FAULTS 時，中間這台也會出問題。隨時檢查：
 
         - 每條連線的設定檔、主機金鑰、私鑰都在，而且是同一組（原來的，或新的）；服務也准它連那個位址
         - 原來的設定、金鑰在換好以前都還在
@@ -1263,7 +2600,7 @@ class Change(unittest.TestCase):
         for name, story, results in [x for x in self.stories() if x[0] in names]:
             h, g, w = self.site(switch_off=True)
             h.auto = False
-            with patch.object(g, "direct_follow", lambda ident: "same"):
+            with patch.object(g, "direct_follow", lambda ident: "wait"):
                 story(h, g, w)
             keep, begin = self.w/"keep", (w.now, w.boots)
             shutil.rmtree(keep, ignore_errors=True)
@@ -1273,9 +2610,11 @@ class Change(unittest.TestCase):
             units = {n: dict(vars(u)) for n, u in w.units.items()}
             jumps = {j: dict(vars(j), keys=dict(j.keys), ports=dict(j.ports)) for j in set(w.jumps.values())}
             events, loaded, messages = list(w.events), dict(w.loaded), list(w.messages)
+            original = {**before, **{k: v for k, v in (backup or {}).items()}}
             seen = {}
 
             def watch():
+                handed.update({1: 1} if '"new": "wait"' in read(self.d/"change.json") and '"phase": "wait"' in read(self.d/"change.json") else {})
                 kinds = [LINKS[i] for i in range(2)]
                 text = h.path("/etc/systemd/system/tp-direct@.service").read_text()
                 sets = set()
@@ -1297,8 +2636,13 @@ class Change(unittest.TestCase):
                     self.assertEqual({f: (self.d/f).read_bytes() for f in ("known_hosts", "users.key", "admin.key")},
                                      {f: before[f] for f in ("known_hosts", "users.key", "admin.key")}, name)
             pubs = {*self.keys().values(), *(self.keys(".new").values() if (self.d/"users.key.new").exists() else ())}
+            handed = {}                         # 這時新的直連金鑰碼已經印出來了
+
+            def read(p):
+                return p.read_text() if p.exists() else ""
 
             def fresh():
+                handed.clear()
                 shutil.rmtree(h.root)
                 shutil.copytree(keep, h.root, symlinks=True)
                 w.now, w.boots = begin
@@ -1307,7 +2651,8 @@ class Change(unittest.TestCase):
                     vars(w.units[n]).update(u, ports=list(u["ports"]))
                 for j, v in jumps.items():
                     vars(j).update(v, keys=dict(v["keys"]), ports=dict(v["ports"]))
-                w.events, w.loaded, w.messages, w.full = list(events), dict(loaded), list(messages), 0
+                w.events, w.loaded, w.messages, w.full, w.deaf = list(events), dict(loaded), list(messages), 0, 0
+                w.needless = []
                 w.load(h.path("/srv/tp-vm/tp-direct-change.py"))
             w.watch = watch
             fresh()
@@ -1318,29 +2663,38 @@ class Change(unittest.TestCase):
             # 一直在等的時候每秒看一次狀態，每一次都一樣：同樣的樣子只取第一次和最後一次
             points = {x: n for n, x in reversed(list(enumerate(trace, 1)))}.values()
             points = {*points, *{x: n for n, x in enumerate(trace, 1)}.values()}
-            plans = [[(at, how)] for at in sorted(points) for how in hows]
+            plans = [[(None, "", {at: how}) if how in FAULTS else (at, how, {})]
+                     for at in sorted(points) for how in hows
+                     if how not in DEAF or trace[at - 1][0] and (how != "lost" or "'--no-block'" in trace[at - 1][1])]
             if often:
                 dice = random.Random(name)
-                plans = [[(dice.randint(1, dice.choice((5, 30, steps))), dice.choice(("killed", "power cut", "shutdown")))
+                bad = [x for x in hows if x in FAULTS and (x != "disk full" or name not in A_GONE)]
+                plans = [[(dice.randint(1, dice.choice((5, 30, steps))), dice.choice([x for x in hows if x in HOWS]),
+                           {dice.randint(1, dice.choice((10, 40, steps))): dice.choice(bad) for _ in range(dice.randint(0, 3))} if bad else {})
                           for _ in range(dice.randint(2, 6))] for _ in range(often)]
             for plan in plans:
                 fresh()
-                where = f"{name} ({steps} steps): " + ", ".join(f"{how} before step {at}" for at, how in plan)
-                for at, how in plan:
+                where = f"{name} ({steps} steps): " + ", ".join(
+                    " and ".join([f"{how} before step {at}"] * bool(at) + [f"{x} at step {n}" for n, x in sorted(f.items())])
+                    for at, how, f in plan)
+                for at, how, faults in plan:
                     if not w.due():
                         break                       # 已經做完了
+                    cut = False
                     try:
-                        self.assertTrue(w.run(stop_at=at, how=how), where)
+                        self.assertTrue(w.run(stop_at=at, how=how, faults=faults), where)
                         if not w.down:
                             break
-                    except (Killed, OSError):
-                        pass
-                    if how in ("killed", "disk full"):
-                        w.advance(w.now + 5)
-                    else:
+                    except Killed:
+                        cut = how != "killed"
+                    except (OSError, RuntimeError):     # 程式自己停掉：這台出了問題
+                        self.assertGreater(max(w.full, w.deaf) + 60, w.now, where)
+                    if cut or w.down:
                         w.reboot()
-                while w.now < w.full and w.due():
-                    with contextlib.suppress(OSError):
+                    else:
+                        w.advance(w.now + 5)
+                while w.now < max(w.full, w.deaf) and w.due():
+                    with contextlib.suppress(OSError, RuntimeError):
                         self.assertTrue(w.run(), where)
                     w.advance(w.now + 5)
                 self.assertTrue(w.run() if w.due() else True, where)
@@ -1355,20 +2709,30 @@ class Change(unittest.TestCase):
                     total += 1
                     continue
                 self.assertTrue((self.d/"last.json").exists(), where)
-                result = self.result()
+                last = json.loads((self.d/"last.json").read_text())
+                result = last["result"]
+                if result == "same" and any(f for _, _, f in plan) and "same" not in results:
+                    # 還在試登入的時候 systemd 一直沒有反應：沒有換，也這樣說。已經交給對方的新金鑰不能就這樣放棄
+                    self.assertIn("沒有換", last["log"][-1], where)
+                    self.assertFalse(handed or (keep/"etc/tp-direct/wait").exists(), where)
+                    self.assertEqual((self.files(), w.due()), (original, False), where)
+                    if all(u["state"] == "active" for u in units.values()):
+                        w.advance(w.now + 500)              # 原來的跳板機後來也不見了的話，等它回來
+                        self.assertEqual(w.where(), [self.a, self.a], where)
+                    total += 1
+                    continue
                 self.assertIn(result, results, where)
                 self.assertEqual(w.up(), ["users", "admin"], where)
                 used = {w.units[n].used["host"] + ":" + str(w.units[n].used["port"]) for n in LINKS}
-                last = json.loads((self.d/"last.json").read_text())
                 self.assertEqual(used, {last["to"] if result == "new" else last["from"]}, where)
                 if result != "new":
                     self.assertEqual(self.files(), before, where)
                 self.assertFalse(w.due(), where)
-                left = sorted(p.name for p in self.d.iterdir())
+                left = sorted(p.name for p in self.d.iterdir() if not (w.full and p.name.endswith(".tp-new")))
                 self.assertEqual([x for x in STANDARD if x not in left], [], where)
                 self.assertLessEqual(set(left) - set(STANDARD), {"next", "wait", "old", "users.key.new", "admin.key.new"}, where)
                 total += 1
-            w.watch, w.full = lambda: None, 0
+            w.watch, w.full, w.deaf, w.fault = lambda: None, 0, 0, lambda args: None
             self.only_direct(w)
             # 刪到一半停掉時留下的東西，下一次變更不受影響
             for f in ("next", "wait", "old"):
@@ -1406,11 +2770,44 @@ class Change(unittest.TestCase):
     def test_stopped_anywhere_rotate_and_change(self):
         self.assertGreater(self.crash(["rotate, change"]), 100)
 
+    def test_stopped_anywhere_left_behind(self):
+        """上一次的還沒有完全換回來（systemd 不接受要求），又交來一次。"""
+        self.assertGreater(self.crash(["left behind"]), 100)
+
     def test_disk_full_anywhere(self):
         """從任何一步起磁碟滿了 90 秒：連線照樣連著或在重試；有空間以後做完，不會停在中間。
-        （原來的跳板機同時不見了的那幾種不試：這時停在「沒有換」，要等它回來才連得上。）"""
-        names = ["works", "another", "refused", "taken", "rotate", "rotate, change"]
+        （原來的跳板機同時不見了的那幾種（A_GONE）不試：這時停在「沒有換」，要等它回來才連得上。）"""
+        names = [x[0] for x in self.stories() if x[0] not in A_GONE]
         self.assertGreater(self.crash(names, hows=("disk full",)), 300)
+
+    def every_request(self, how, least=150):
+        """每一種變更，向 systemd 提出的每一個要求都失敗一次。"""
+        self.assertGreater(self.crash([x[0] for x in self.stories()], hows=(how,)), least)
+
+    def test_requests_refused(self):
+        """systemd 沒有接受（只有那一次）：最後兩條都連著同一台，檔案和結果都對。"""
+        self.every_request("refused")
+
+    def test_requests_done_but_not_answered(self):
+        """照做了，可是 25 秒後才回答失敗。"""
+        self.every_request("late")
+
+    def test_requests_hang(self):
+        """沒有做，也沒有回答，等到逾時。"""
+        self.every_request("hung")
+
+    def test_requests_accepted_but_not_done(self):
+        """說接受了，卻沒有做（只有那一次）：提交了要求不算，要看到它真的重新啟動過。"""
+        self.every_request("lost", 50)
+
+    def test_requests_refused_for_a_while(self):
+        """從任何一個要求起，90 秒內的要求都不接受。"""
+        self.every_request("deaf")
+
+    def test_everything_goes_wrong(self):
+        """連續停掉、停電、關機，中間 systemd 不接受要求、不回答，或磁碟滿了：隨機組合，次序每次都一樣。"""
+        names = [x[0] for x in self.stories()]
+        self.assertEqual(self.crash(names, often=12, hows=HOWS + FAULTS), 12 * len(names))
 
     def test_result_is_lost(self):
         """服務停了，也沒有留下結果（例如磁碟滿了）：馬上說，不是等 15 分鐘。"""
