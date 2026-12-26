@@ -111,6 +111,7 @@ class Rehearsal:
                        "done":["check","driver","docker","versions","image"]}))
         self.interrupt=False
         self.feedback=[]
+        self.enabled=set()       # units that start at boot
         self.entries={}          # tp-entry@<port>.socket on the jump: the real systemd-socket-proxyd
         self.links={}            # tp-direct@<kind> on the GPU host: the real ssh
         self.stations={}         # the sshd of each machine
@@ -126,9 +127,12 @@ class Rehearsal:
         current=self.tunnels.get(name)
         if action=="is-active":
             return 0 if current and current.poll() is None else 3
+        if action in ("enable","disable"):
+            (self.enabled.add if action=="enable" else self.enabled.discard)(f"tp-tunnel@{name}.service")
+            return 0
         if current:
             lab.stop(current)
-        if action=="disable":
+        if action=="stop":
             return 0
         assert action=="restart"
         d=self.machines["jump"]/"etc/tp-tunnel"
@@ -172,11 +176,54 @@ class Rehearsal:
         except OSError:
             return False
 
+    def logins(self):
+        """The connections at the jump's sshd: {the process that watches one of them: its child processes}."""
+        def kids(pid):
+            return sp.run(["pgrep","-P",str(pid)],capture_output=True,text=True).stdout.split()
+        return {top:kids(top) for top in kids(self.stations["jump"].pid)} if "jump" in self.stations else {}
+
+    def jump_system(self,cmd):
+        """What the jump asks its system about colleagues. The processes and connections are the real ones; the journal
+        is the sshd's own log, which has no process numbers: they come from the connection the line is about."""
+        logins=self.logins()
+        every=[*logins,*(c for kids in logins.values() for c in kids)]
+        if cmd[0]=="ps":
+            assert cmd[1:]==["-eww","-o","pid=,ppid=,uid=,etimes=,args="],cmd
+            real=sp.run(["/usr/bin/ps","-ww","-o",cmd[-1],"-p",",".join(every)],capture_output=True,text=True).stdout if every else ""
+            rows=[x.split(None,4) for x in real.splitlines()]
+            # the sshd here has no root rights: on a real jump host the watching process is root's
+            return result(cmd,"1 0 0 999 /sbin/init\n"+"".join(f"{pid} {parent} {0 if pid in logins else uid} {age} {title}\n" for pid,parent,uid,age,title in rows))
+        table=sp.run(["/usr/bin/ss","-Htnp","state","established"],capture_output=True,text=True,check=True).stdout
+        if cmd[0]=="ss":
+            assert cmd[1:]==["-Htnp","state","established"],cmd
+            return result(cmd,table)
+        if cmd[0]=="kill":
+            assert cmd[1] in ("-TERM","-KILL") and cmd[2] in every,"only a login at this jump: "+str(cmd)
+            os.kill(int(cmd[2]),15 if cmd[1]=="-TERM" else 9)
+            return result(cmd)
+        owner={(x.split()[3],pid) for x in table.splitlines() for pid in re.findall(r"pid=(\d+)",x)}
+        asked=[x[5:] for x in cmd if x.startswith("_PID=")]
+        lines=[(m,pid) for m in re.finditer(r"(?m)^Accepted publickey for \S+ from (\S+) port (\d+) .*$",(self.w/"server-jump.log").read_text())
+               for pid in asked if (m[1]+":"+m[2],pid) in owner]
+        return result(cmd,"".join(json.dumps({"_PID":pid,"MESSAGE":m[0]})+"\n" for m,pid in lines))
+
+    def unit(self,unit):
+        """"systemctl show" for an entry or a tunnel: the state of the real process."""
+        name=unit.split("@")[1].rsplit(".",1)[0]
+        on=(self.entry("is-active",int(name)) if unit.startswith("tp-entry@") else self.tunnel("is-active",name))==0
+        return ("LoadState=loaded\nActiveState="+("active" if on else "inactive")+"\nUnitFileState="
+                +("enabled" if unit in self.enabled else "disabled")+"\n")
+
     def entry(self,action,port):
         """tp-entry@<port>.socket, as systemd would run it from the unit and /etc/tp-entry/<port>.env"""
         current=self.entries.get(port)
         if action=="is-active":
             return 0 if current and current.poll() is None else 3
+        if action in ("enable","disable"):
+            (self.enabled.add if action=="enable" else self.enabled.discard)(f"tp-entry@{port}.socket")
+        if action=="disable":
+            return 0
+        assert action in ("enable","stop"),action
         if current:
             lab.stop(self.entries.pop(port))
         if action=="enable":
@@ -263,6 +310,12 @@ class Rehearsal:
                     def commands(cmd,**kw):
                         if role=="gpu":
                             return self.gpu_host(m,cmd,kw,old)
+                        if role=="jump" and (cmd[0] in ("ps","ss","kill") or cmd[0]=="journalctl" and "_UID=0" in cmd):
+                            return self.jump_system(cmd)
+                        if role=="jump" and cmd[:2]==["systemctl","show"]:
+                            return result(cmd,self.unit(cmd[-1]))
+                        if role=="jump" and cmd[:2]==["systemctl","list-units"]:
+                            return result(cmd,"".join(f"tp-entry@{x}.socket loaded active running\n" for x in self.entries))
                         if role=="jump" and cmd[0]=="journalctl":
                             since=(self.w/"server-direct.log").read_text() if "ssh.service" in cmd else ""
                             return result(cmd,since)
@@ -271,7 +324,7 @@ class Rehearsal:
                                 self.cut_direct()
                             return result(cmd)
                         if role=="jump" and cmd[0]=="systemctl" and any("tp-entry@" in x for x in cmd):
-                            ports=[int(x[9:14]) for x in cmd if re.fullmatch(r"tp-entry@\d{5}\.socket",x)]
+                            ports=[int(x[9:14]) for x in cmd if re.fullmatch(r"tp-entry@\d{5}\.(socket|service)",x)]
                             return result(cmd,rc=max([self.entry(cmd[1],x) for x in ports] or [0]))
                         if cmd[0]=="systemctl":
                             running=[self.stations[x] for x in ("jump","direct") if x in self.stations]
@@ -279,11 +332,11 @@ class Rehearsal:
                                 for x in running:
                                     os.kill(x.pid,1)                     # the real sshd reads its files again
                                 time.sleep(.4)
-                            if role=="jump" and cmd[1] in ("stop","disable") and len(cmd)>3 and "tp-tunnel@" in cmd[-1]:
-                                for x in cmd[3:]:
-                                    self.tunnel("disable",x.split("@")[1].split(".service")[0])
+                            if cmd[1:]==["stop","tp-tunnel@*.service"]:
+                                for x in self.tunnels:
+                                    self.tunnel("stop",x)
                                 return result(cmd)
-                            if cmd[-1].startswith("tp-tunnel@") and cmd[1] in ("restart","is-active","disable"):
+                            if cmd[-1].startswith("tp-tunnel@") and cmd[1] in ("restart","is-active","enable","stop","disable"):
                                 name=cmd[-1].split("@")[1].split(".service")[0]
                                 return result(cmd,rc=self.tunnel(cmd[1],name))
                             if cmd[-1] in ("ssh.service","sshd.service"):
@@ -544,14 +597,36 @@ class Rehearsal:
         (gpu/"var/lib/tp-gpu-setup/gpu.json").write_text(json.dumps({"profile":"TPGPU1","switch_ip":S,"vpn_server":G,
             "done":["check","packages","vfio","vfio_ok","network","switch_ip","guard","reserve","image","vm","handoff"]}))
 
+    def talk(self,ssh):
+        """A connection that stays open and answers every line until it is cut (see answers)."""
+        p=sp.Popen([str(x) for x in ssh+["echo READY; while read -r m; do echo got-$m; done"]],stdin=sp.PIPE,stdout=sp.PIPE,
+                   stderr=sp.DEVNULL,text=True,bufsize=1,start_new_session=True)
+        lab.procs.append(p)
+        assert select.select([p.stdout],[],[],10)[0] and p.stdout.readline()=="READY\n"
+        return p
+
+    def answers(self,p):
+        """The connection is still the same one, and still works in both directions."""
+        self.said=getattr(self,"said",0)+1
+        p.stdin.write(f"{self.said}\n")
+        return bool(select.select([p.stdout],[],[],10)[0]) and p.stdout.readline()==f"got-{self.said}\n"
+
+    def ends_soon(self,p):
+        try:
+            return p.wait(5) is not None
+        except sp.TimeoutExpired:
+            return False
+
     def admin(self,keyfile,target=26022):
         """An administrator logs in to the GPU host through the jump's admin port."""
+        return lab.run(self.admin_ssh(keyfile,target)+["printf ADMIN-OK"],check=False)
+
+    def admin_ssh(self,keyfile,target=26022):
         known=self.w/"known-admin"
         known.write_text("tp-gpu-host "+" ".join((self.machines["gpu"]/"hostkey.pub").read_text().split()[:2])+"\n")
-        return lab.run(["/usr/bin/ssh","-F","none","-p",target,"-i",keyfile,"-oIdentitiesOnly=yes","-oIdentityAgent=none",
-                        "-oHostKeyAlias=tp-gpu-host",f"-oUserKnownHostsFile={known}","-oGlobalKnownHostsFile=/dev/null",
-                        "-oStrictHostKeyChecking=yes","-oBatchMode=yes","-oConnectTimeout=8","127.0.0.1",
-                        "printf ADMIN-OK"],check=False)
+        return ["/usr/bin/ssh","-F","none","-p",target,"-i",keyfile,"-oIdentitiesOnly=yes","-oIdentityAgent=none",
+                "-oHostKeyAlias=tp-gpu-host",f"-oUserKnownHostsFile={known}","-oGlobalKnownHostsFile=/dev/null",
+                "-oStrictHostKeyChecking=yes","-oBatchMode=yes","-oConnectTimeout=8","127.0.0.1"]
 
     def direct(self,identities):
         call=self.manage

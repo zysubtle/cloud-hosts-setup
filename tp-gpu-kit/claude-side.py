@@ -1492,6 +1492,8 @@ def jump_role():
         st["done"] = list(JUMP_STEPS)
         save_state(st)
     jp_claude_source_missing(st)
+    for name, u in removing(st):
+        warn(unfinished(name, u))
     if route == "direct" and entry_free(DIRECT_OFFSET + st["direct"]["first"]):
         say("直連現在沒有連上，連上以後才能開通同事：請 GPU 伺服器的管理員貼上直連碼。選 13 看狀態，也可以再印一次直連碼。")
     say("新增同事：選 1 貼上同事碼，把申請碼交給 GPU 伺服器的管理員；拿到開通碼"
@@ -1762,6 +1764,20 @@ def entry_free(port):
         s.close()
 
 
+def entry_closed(port):
+    """確定 127.0.0.1 的這個埠不收連線了。先看有沒有程式在等連線，沒有才真的連一次：入口還開著時連上去，
+    systemd 會把轉送的程式又啟動起來。"""
+    if not entry_free(port):
+        return False
+    try:
+        socket.create_connection((ENTRY_HOST, port), timeout=5).close()
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def tunnel_env_text(name, entry, t, port):
     return (f"# claude-side.py 寫入，不要手動修改：{name} 的通道。入口 {ENTRY_HOST}:{entry} → Switch → "
             f"{t['server']}:{port}（{name} 的容器）\nTP_FORWARD={ENTRY_HOST}:{entry}:{t['server']}:{port}\n")
@@ -1774,8 +1790,63 @@ def tunnel_start(name, entry, t, port):
     run(["systemctl", "restart", unit_of(name)])
 
 
+# 停掉一個單元要看兩件事：指令有沒有成功，和 systemd 記的實際狀態。指令說成功但沒有停、查不到狀態，都不算停了。
+# 下面幾個函式回傳的是「沒有做到的事」（給人看的句子），空的才是確認停了：呼叫的人要看，不能當成一定成功。
+
+def systemctl(*args):
+    """執行 systemctl，回傳失敗的原因；成功時是空字串。"""
+    try:
+        r = run(["systemctl", *args], check=False, capture=True, timeout=200)     # 停不下來的程式，systemd 自己最多等 180 秒
+    except Fail as e:
+        return str(e)
+    said = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
+    return f"systemctl {args[0]} 結束碼 {r.returncode}{'：' + said[0] if said else ''}" if r.returncode else ""
+
+
+def unit_state(unit):
+    """systemd 記的實際狀態（systemctl show 的幾項）；查不到，或答案不完整時是 None。"""
+    try:
+        r = run(["systemctl", "show", "-p", "LoadState,ActiveState,MainPID,TasksCurrent,ControlGroup,UnitFileState", unit],
+                check=False, capture=True, show=False, timeout=30)
+    except Fail:
+        return None
+    v = dict(x.split("=", 1) for x in (r.stdout or "").splitlines() if "=" in x)
+    return v if r.returncode == 0 and v.get("LoadState") and v.get("ActiveState") and "UnitFileState" in v else None
+
+
+def unit_running(unit):
+    """unit 還在執行嗎；查不到時是 None。程式停不下來、systemd 等到逾時的時候，systemctl stop 照樣回報成功，單元記成 failed、
+    MainPID 是 0，程式卻還在：所以也看單元裡還有沒有程式。"""
+    s = unit_state(unit)
+    if not s:
+        return None
+    n = s.get("TasksCurrent", "")
+    left = 0 < int(n) < 1 << 63 if n.isdigit() else bool(s.get("ControlGroup"))
+    return s["ActiveState"] not in ("inactive", "failed") or s.get("MainPID", "0") != "0" or left
+
+
+def unit_at_boot(unit):
+    """重新開機後 unit 會自己啟動嗎（systemd 記的，和 *.wants/ 裡的連結）；查不到時是 None。"""
+    s = unit_state(unit)
+    return s and (s["UnitFileState"].startswith("enabled") or bool(unit_wants([unit])))
+
+
+def unit_off(verb, unit):
+    """verb 是 stop（停掉 unit）或 disable（取消開機時啟動），做完再核對實際狀態。回傳沒有做到的事，做到了是空字串。
+    已經是那樣的不再下指令：做到一半再做一次時，不會因為重複而失敗。"""
+    still, text = (unit_running, "還在執行") if verb == "stop" else (unit_at_boot, "重新開機後還會自己啟動")
+    if still(unit) is False:
+        return ""
+    said, now = systemctl(verb, unit), still(unit)
+    if now is False and not said:
+        return ""
+    return (f"查不到 {unit} 的狀態，不能確認" if now is None else f"{unit} {text}" if now else
+            f"{unit} 的狀態已經對了，但是指令說失敗：再做一次確認") + (f"（{said}）" if said else "")
+
+
 def tunnel_stop(name):
-    run(["systemctl", "disable", "--now", unit_of(name)], check=False)
+    """停掉這位同事的通道，並取消開機時啟動。回傳沒有做到的事。"""
+    return [x for x in (unit_off("stop", unit_of(name)), unit_off("disable", unit_of(name))) if x]
 
 
 def tunnel_probe(entry, hostkey):
@@ -1876,8 +1947,8 @@ def relay_prune(allowed):
 
 
 def granted(st):
-    """已開通的同事：[(名稱, 資料)]。"""
-    return sorted((n, u) for n, u in st.get("users", {}).items() if u.get("entry"))
+    """已開通的同事：[(名稱, 資料)]。移除還沒有做完的不算：不能再替他啟動入口。"""
+    return sorted((n, u) for n, u in st.get("users", {}).items() if u.get("entry") and not u.get("removing"))
 
 
 def tunnels_restart(st):
@@ -1890,8 +1961,9 @@ def tunnels_restart(st):
     started = []
     for name, u in users:
         if not t["first"] <= u["port"] <= t["last"]:
-            tunnel_stop(name)
-            warn(f"{name} 的容器埠 {u['port']} 不在 Switch 碼的範圍 {t['first']}–{t['last']}：已停掉他的通道。"
+            bad = tunnel_stop(name)
+            warn(f"{name} 的容器埠 {u['port']} 不在 Switch 碼的範圍 {t['first']}–{t['last']}："
+                 + (f"他的通道沒有確認停掉（{'；'.join(bad)}）。" if bad else "已停掉他的通道。") +
                  "請 GPU 伺服器的管理員重新開通他（新的開通碼經 Switch 的管理員轉來後，在這裡選「開通同事」貼上）")
             continue
         tunnel_start(name, u["entry"], t, u["port"])
@@ -1913,8 +1985,17 @@ def relay_plan(n, st, rng):
         "寫入後檢查實際生效的設定，不通過就還原。")
 
 
+def revoked_first(st, frm):
+    """登記的來源要換成 frm 時，relay_setup() 會替清單裡的每一把金鑰重新登記。有人移除到一半、授權還沒有撤銷時不能做：會變成又給他一次。"""
+    left = [n for n, _ in removing(st) if any(k["name"] == n and k["from"] != frm for k in relay_keys())]
+    if left:
+        raise Fail(f"{'、'.join(left)} 的授權要撤銷，但是還沒有撤銷：現在改的話，會替他重新登記。"
+                   + "；".join(unfinished(n, u) for n, u in removing(st) if n in left))
+
+
 def relay_account(st, rng):
     """建立或更新轉送帳號 tp-relay；從 Claude Code 伺服器只能登入它。"""
+    revoked_first(st, st["claude"])
     relay_prune(expand_dest(rng))
     relay_setup(st["claude"], [rng])
     jp_claude_source(st, st["claude"])
@@ -2088,17 +2169,20 @@ def jp_register(st):
     users = st.setdefault("users", {})
     for n, u in users.items():
         if u["key"] == key and n != name:
-            raise Fail(f"這把公開金鑰已經登記在 {n} 名下：同一把金鑰不能登記兩個名稱，請確認沒有貼錯")
+            raise Fail(f"這把公開金鑰已經登記在 {n} 名下：" + (f"{unfinished(n, u)}。做完以後才能登記成別的名稱" if u.get("removing") else
+                                                       "同一把金鑰不能登記兩個名稱，請確認沒有貼錯"))
     u = users.get(name)
-    if u and u["key"] != key:
-        warn(f"{name} 已經登記了另一把金鑰（指紋 {fingerprint(u['key'])}）。")
-        if not yes(f"換成這把新的（指紋 {fingerprint(key)}）？同一個人換金鑰時才選 y；不同的人請用另一個名稱", False):
-            say("沒有變更。")
-            return
-        path_stop(name, u)
-        if name in {k["name"] for k in relay_keys()}:
-            relay("remove", name)
-        say(f"舊的金鑰立刻不能經過這台了，{name} 的通道也停掉了：把下面新的申請碼交給 GPU 伺服器的管理員，等新的開通碼，再給 {name} 新的連線碼。")
+    if u and (u.get("removing") or u["key"] != key):
+        if u.get("removing"):
+            say(f"{name} 先前的登記還沒有移除完，先接著做：")
+        else:
+            warn(f"{name} 已經登記了另一把金鑰（指紋 {fingerprint(u['key'])}）。")
+            if not yes(f"換成這把新的（指紋 {fingerprint(key)}）？同一個人換金鑰時才選 y；不同的人請用另一個名稱", False):
+                say("沒有變更。")
+                return
+        if not user_off_report(name, *user_off(st, name, keep_key=True)):
+            raise Fail(f"{name} 先前的登記還沒有完全移除，所以沒有登記新的金鑰。照上面的說明處理後，再貼一次同事碼")
+        say(f"舊的金鑰不能再經過這台，{name} 的入口也關了：把下面新的申請碼交給 GPU 伺服器的管理員，等新的開通碼，再給 {name} 新的連線碼。")
         u = None
     if u is None:
         u = users[name] = {"key": key}
@@ -2124,6 +2208,8 @@ def jp_grant(st):
     u = users.get(name)
     if not u:
         raise Fail(f"這台還沒登記 {name}：先選「登記同事」貼上 {name} 的同事碼，把申請碼交給 GPU 伺服器的管理員")
+    if u.get("removing"):
+        raise Fail(f"不能開通。{unfinished(name, u)}" + ("" if u["removing"].get("rekey") else "。做完以後再從「登記同事」重新開始"))
     direct = on_direct(u) or not st.get("switch")
     t = st["direct"] if direct else st["switch"]
     mine = tunnel_pub(name)
@@ -2144,9 +2230,15 @@ def jp_grant(st):
         raise Fail(f"開通碼的容器埠 {data['port']} 不在 Switch 碼的範圍 {t['first']}–{t['last']}：請 Switch 的管理員和 GPU 伺服器的管理員確認 Switch 和 VM 上的 "
                    "gpu-side.py 是同一版")
     entry = ENTRY_OFFSET + data["port"]
-    other = next((n for n, x in users.items() if n != name and x.get("entry") == entry), None)
+    other = next((n for n in users if n != name and entry in user_ports(st, n)), None)
     if other:
-        raise Fail(f"入口埠 {entry}（容器埠 {data['port']}）已經分給 {other}：{other} 已經不用了的話，先選「移除同事」移除 {other}")
+        raise Fail(f"入口埠 {entry}（容器埠 {data['port']}）" + (
+            f"還沒有清理完（{other} 的移除未完成），不能給別人用：先選「移除同事」選 {other}，把它做完" if users[other].get("removing")
+            else f"已經分給 {other}：{other} 已經不用了的話，先選「移除同事」移除 {other}"))
+    other = next((x for x in listed() if x["name"] != name and registered_port(x) == entry), None)
+    if other and u.get("entry") != entry:       # 本來就是他的入口：重貼開通碼不擋
+        raise Fail(f"{relay_paths()[2]} 第 {other['line']} 行的金鑰（{other['name'] or '沒有名稱'}）也連得到入口埠 {entry}，不能給別人用："
+                   + (f"先選「移除同事」移除 {other['name']}" if other["name"] else "先核對是誰的，再刪掉那一行"))
     if direct:
         grant_direct(st, name, u, data, entry)
         return
@@ -2192,7 +2284,8 @@ def jp_grant(st):
         tunnel_start(name, u["entry"], t, u["port"])
         say(f"{name} 的通道照原本的設定繼續執行（入口 {ENTRY_HOST}:{u['entry']}）。")
     else:
-        tunnel_stop(name)
+        for x in tunnel_stop(name):
+            warn(f"剛才啟動的通道沒有確認停掉：{x}")
     if r != "ok":
         raise Fail(f"{name} 的入口沒有通到他的容器（上面有原因），所以沒有登記他的金鑰，也沒有產生連線碼。"
                    "處理好之後，再選「開通同事」貼上同一個開通碼")
@@ -2204,6 +2297,8 @@ def jp_show_user(st):
     if not name:
         return
     u = users[name]
+    if u.get("removing"):
+        raise Fail(f"不能再給他代碼。{unfinished(name, u)}")
     if u.get("entry"):
         check_access_identity(st, u)
         if (local_hostkey() != st["hop1_key"]
@@ -2215,28 +2310,368 @@ def jp_show_user(st):
         show_apply(name, u)
 
 
+# ---- 移除同事 ----
+# 撤銷授權、關掉入口、中斷已有的連線、清理設定是四件事，分開做、分開確認：一件沒有做到，後面的照做（設定要等前三件都確認了才清理）。
+# 動手以前先在他的記錄寫上 removing，全部確認了才連同記錄刪掉：失敗、中斷或重新開機以後，再選一次「移除同事」會接著做；
+# 在那之前不能再開通他，他的入口埠也不給別人。這裡只動他經過這台的權限，不動 GPU 伺服器上他的容器和檔案。
+
+def removing(st):
+    """移除還沒有做完的同事：[(名稱, 資料)]。"""
+    return sorted((n, u) for n, u in st.get("users", {}).items() if u.get("removing"))
+
+
+def unfinished(name, u):
+    """移除還沒有做完的同事要怎麼接著做。換金鑰換到一半的不是要移除他，從「登記同事」接著做。"""
+    return (f"{name} 換金鑰還沒有做完：選「登記同事」再貼一次他的同事碼，會接著做" if u["removing"].get("rekey") else
+            f"{name} 的移除還沒有完成：選「移除同事」選 {name}，會接著做")
+
+
+def removing_first(st):
+    if removing(st):
+        raise Fail("還有移除未完成的同事：" + "；".join(unfinished(n, u) for n, u in removing(st)))
+
+
+def user_ports(st, name):
+    """留給這位同事的入口埠：他的記錄裡的，移除還沒有做完時加上要關的那些。"""
+    u = st.get("users", {}).get(name, {})
+    return {u.get("entry"), *u.get("removing", {}).get("ports", ())} - {None}
+
+
+def listed(unread=None):
+    """tp-relay 的金鑰清單裡的每一把金鑰：[{line, words, name, key, dest}]。和 relay_keys() 不同，手動加的、改過的、後面加了註記的也算：
+    sshd 一樣會認它們。line 是第幾行，words 是用空白分開的每一段；沒有寫 tp:<名稱> 時 name 是空字串，看不出金鑰時 key 是空字串。
+    讀不到清單時丟出 Fail；給了 unread 就回傳它。"""
+    path, out = relay_paths()[2], []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        if unread is not None:
+            return unread
+        raise Fail(f"讀不到 {path}（{e}）") from None
+    for n, line in enumerate(lines, 1):
+        x = line.split()
+        if x and not x[0].startswith("#"):
+            kind = next((i for i, w in enumerate(x) if re.match(r"(ssh|ecdsa|sk)-", w)), len(x))
+            dest = re.search(r'permitopen="([^"]*)"', line)
+            out.append({"line": n, "words": x, "name": next((w[3:] for w in x if w.startswith("tp:")), ""),
+                        "key": " ".join(x[kind:kind + 2]) if x[kind + 1:] else "", "dest": dest.group(1) if dest else ""})
+    return out
+
+
+def key_prints(keys):
+    """這些金鑰的指紋。內容壞掉、解不開的略過：sshd 也不認得，不會有人用它登入。"""
+    out = set()
+    for k in keys:
+        try:
+            out.add(fingerprint(k))
+        except (ValueError, IndexError):
+            pass
+    return out
+
+
+def registered_port(k):
+    """金鑰清單裡的這把金鑰（listed() 的一項）能轉送到這台的哪個入口埠；不是這台的入口時是 None。"""
+    host, _, port = k["dest"].rpartition(":")
+    return int(port) if host == ENTRY_HOST and port.isdigit() else None
+
+
+def synced(path):
+    """把 path 和它所在的資料夾確實寫進磁碟：突然斷電以後，撤銷的授權和記下的進度不會變回舊的。"""
+    for p in (path, os.path.dirname(path)):
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def relay_revoke(st, name, keys):
+    """撤銷這位同事在 tp-relay 的授權，再看金鑰清單裡是不是真的沒有他的金鑰了，和 sshd 是不是只認這份清單（每次登入都重新讀它）。
+    回傳沒有做到的事。"""
+    path, me, said = relay_paths()[2], f"tp:{name}", ""
+    his = {me, *(k.split()[1] for k in keys)}
+    if any(x["words"][3:4] == [me] for x in listed()):
+        # 不顯示它的輸出：裡面建議的 pkill 會中斷所有人的連線
+        r = run(["sh", RELAY, "remove", name], check=False, capture=True, timeout=120)
+        out = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
+        said = f"（setup-relay.sh 結束碼 {r.returncode}{'：' + out[-1] if out else ''}）" if r.returncode else ""
+    left = [x for x in listed() if his.intersection(x["words"])]
+    if left:
+        return [f"{path} 裡還有他的金鑰：" + "、".join(f"第 {x['line']} 行" + (
+            f"（登記成 {x['name']}：也選「移除同事」移除 {x['name']}）" if x["name"] not in ("", name) else
+            said if x["words"][3:4] == [me] else "（不是這個腳本寫的格式，要用 sudoedit 刪掉那一行）") for x in left)]
+    if os.path.exists(path):
+        synced(path)
+    for addr in (st.get("claude") or "192.0.2.1").split(","):
+        got = [x.split(None, 1)[1] for x in sshd_effective(relay_user(), addr.split("/")[0], relay_paths()[0])
+               if x.startswith(("authorizedkeysfile ", "authorizedkeyscommand "))]
+        if sorted(got) != sorted([path, "none"]):
+            return [f"{path} 裡已經沒有他的金鑰，但是 {relay_user()} 從 {addr} 登入時，sshd 認的不只是這份清單（{'、'.join(got)}）：選「檢查設定」看哪裡不對"]
+    return [f"{path} 裡已經沒有他的金鑰，但是指令說失敗：再做一次確認{said}"] if said else []
+
+
+def established():
+    """這台現在的 TCP 連線：[(這一端, 另一端, {PID})]。查不到時丟出 Fail。"""
+    cmd = ["ss", "-Htnp", "state", "established"]
+    try:
+        r = run(cmd, check=False, capture=True, show=False, timeout=30)
+    except UnicodeDecodeError:          # 有程式的名稱不是完整的文字（核心只記 15 個位元組，中文會從中間切斷）：名稱用不到，換掉就好
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    rows = [re.fullmatch(r"\s*\d+\s+\d+\s+(\S+:\d+)\s+(\S+:\d+)(\s.*)?", x) for x in (r.stdout or "").split("\n") if x.strip()]
+    if r.returncode or not all(rows):       # 有一行看不懂就是不知道，不能當成沒有
+        raise Fail(f"查不到這台現在有哪些連線（{'看不懂 ss 的輸出' if not r.returncode else f'ss 結束碼 {r.returncode}'}）")
+    return [(*(re.sub(r"\[(?:::ffff:)?(.*)\]", r"\1", a) for a in m.group(1, 2)), set(re.findall(r"pid=([0-9]+)", m[3] or "")))
+            for m in rows]
+
+
+def relay_logins():
+    """現在登入 tp-relay 的連線：[{pid, peer, key, ports, new, early}]。查不到時丟出 Fail。
+    key 是登入時用的金鑰的指紋：sshd 記在 journal 的，程式和來源都要對得上，不然是空字串。ports 是它正在轉送到這台的哪些埠。
+    new：還沒有登入完（或正在登出）的。金鑰被接受以後，PAM 要先開好工作階段才算登入完，慢的時候要好幾秒：這些也要算，不然會漏掉。
+    early：金鑰清單最後一次改以前就連上來了；之後才連上來的，只能用清單上現在還有的金鑰登入。"""
+    user = relay_user()
+    try:
+        uid = str(pwd.getpwnam(user).pw_uid)
+    except KeyError:
+        raise Fail(f"查不到有誰登入 {user}：沒有這個帳號。選「檢查設定」看這台還缺什麼") from None
+    try:
+        changed = os.stat(relay_paths()[2]).st_ctime        # 換上新清單的那一刻：改名時更新，st_mtime 是更早寫好內容的時候
+    except OSError:
+        changed = float("inf")
+    # -ww：不管視窗多寬都不截斷；etimes：程式執行了幾秒
+    now = time.time()
+    r = run(["ps", "-eww", "-o", "pid=,ppid=,uid=,etimes=,args="], check=False, capture=True, show=False, timeout=30)
+    rows = [re.fullmatch(r"\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+(.*))?", x) for x in (r.stdout or "").split("\n") if x.strip()]
+    if r.returncode or not rows or not all(rows):       # 有一行看不懂就是不知道，不能當成沒有
+        raise Fail(f"查不到有誰登入 {user}（{'看不懂 ps 的輸出' if not r.returncode else f'ps 結束碼 {r.returncode}'}）")
+    rows = [m.groups("") for m in rows]
+    # 每條登入有兩個程式：以 tp-relay 執行的，和它的上一層（root，標題是「sshd: tp-relay [priv]」）；寫記錄的是上一層。還沒登入完時只有上一層
+    procs = [(pid, parent) for pid, parent, who, _, title in rows if who == uid and title.startswith("sshd")]
+    done = {parent for _, parent in procs}
+    procs += [(pid, pid) for pid, _, who, _, title in rows
+              if who == "0" and pid not in done and re.fullmatch(rf"sshd\S*: {re.escape(user)} \[priv\]\s*", title)]
+    if not procs:
+        return []
+    links, said, age = established(), {}, {x[0]: int(x[3]) for x in rows}
+    r = run(["journalctl", "-b", "-o", "json", "--no-pager", "_UID=0", *(f"_PID={p}" for _, p in procs)], check=False,
+            capture=True, show=False, timeout=60)
+    for line in (r.stdout or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m = re.match(rf"Accepted publickey for {re.escape(user)} from (\S+) port ([0-9]+) ssh2: \S+ (SHA256:\S+)",
+                     str(d.get("MESSAGE")))
+        if m:
+            said[str(d.get("_PID")), f"{m[1]}:{m[2]}"] = m[3]
+    out = []
+    for pid, parent in procs:
+        peer = next((b for _, b, who in links if {pid, parent} <= who), "")
+        out.append({"pid": pid, "peer": peer or "不明的位址", "key": said.get((parent, peer), ""), "new": pid == parent,
+                    "early": now - age[pid] <= changed + 2,     # 執行時間只到整秒，放寬 2 秒
+                    "ports": {int(b.rsplit(":", 1)[1]) for _, b, who in links if pid in who and b.startswith(f"{ENTRY_HOST}:")}})
+    return out
+
+
+def end_logins(pick):
+    """結束 tp-relay 的登入裡 pick 說是（True）的，等到都不在了；說不知道（None）的不動。回傳沒有做到的事。
+    只結束這幾條登入自己的程式：其他同事、直連和管理員的連線都不受影響。"""
+    begun, told, first = time.monotonic(), set(), None
+    while True:
+        logins = relay_logins()
+        if first is None:
+            first = {x["pid"] for x in logins}
+        # 金鑰還沒有被接受的，只等撤銷以前就在的（可能已經讀過舊的清單了）；之後才來的，用撤銷了的金鑰進不來，不用等
+        now = [(x, pick(x)) for x in logins if x["key"] or not x["new"] or x["early"] and x["pid"] in first]
+        mine, odd, waited = [x for x, his in now if his], [x for x, his in now if his is None], time.monotonic() - begun
+        if not mine and (not odd or waited > 3):        # 剛登入或正在結束的，一時會看不出是誰的：等一下再看
+            return [f"從 {x['peer']} 連來的登入（PID {x['pid']}）" + (
+                "用的金鑰沒有登記給任何人（以前換掉或撤銷的），不能確定是誰的。在「檢查設定」可以結束它" if x["key"] else
+                "還沒有登入完，看不出是誰的。過兩分鐘再做一次" if x["new"] else
+                "查不到用的是哪把金鑰，不能確定是誰的") + f"。確認是他的，也可以執行 sudo kill {x['pid']}" for x in odd]
+        if waited > 15:
+            return [f"從 {x['peer']} 連來的登入（PID {x['pid']}）結束不了" for x in mine]
+        for x in mine:
+            if x["pid"] not in told:
+                told.add(x["pid"])
+                say(f"  結束從 {x['peer']} 連來的登入（PID {x['pid']}）")
+            run(["kill", "-KILL" if waited > 5 else "-TERM", x["pid"]], check=False, capture=True, show=False)
+        time.sleep(0.5)
+
+
+def tried(fn, *a, **kw):
+    """執行 fn，回傳沒有做到的事。中途出了任何錯都算沒有做到，說出原因：呼叫的人接著做後面的事。"""
+    try:
+        return fn(*a, **kw) or []
+    except Exception as e:
+        return [str(e) if isinstance(e, (Fail, OSError)) else f"{type(e).__name__}：{e}"]
+
+
+def user_off(st, name, keep_key=False):
+    """移除這位同事。回傳 (他的入口埠, {"auth", "ports", "links", "config"：各自沒有做到的事})；config 是 None 時，是前三件還沒有都確認，
+    所以沒有清理。keep_key：通道金鑰留著（同一個人換金鑰時）。"""
+    users, lines = st.setdefault("users", {}), listed([])       # 讀不到的話，撤銷那一步會說；入口和連線照樣處理
+    reg = [x for x in lines if f"tp:{name}" in x["words"]]
+    old = users.get(name)
+    u = users[name] = dict(old or {"key": next((x["key"] for x in reg if x["key"]), "")})
+    rest = {n: x for n, x in users.items() if n != name}
+    before, t = u.get("removing", {}), st.get("direct") or st.get("switch") or {"first": 1, "last": 0}
+    keys = {u["key"], *(x["key"] for x in reg), *before.get("keys", ())} - {""}
+    # 手動把別人的金鑰又登記成這個名稱時：那是別人的，只移除這個名稱
+    shared = {x["key"]: n for n, x in rest.items() if x["key"] in keys and not x.get("removing")}
+    if shared:
+        say(f"{name} 登記的金鑰就是 {'、'.join(shared.values())} 的：只移除 {name} 這個名稱，{'、'.join(shared.values())} 的授權和連線都不動。")
+    keys = sorted(keys - set(shared))
+    # 他的入口：記錄裡的、tp-relay 登記的、設定檔寫著他的（開通到一半中斷時會留下）。別人的不算
+    ports = user_ports(st, name) | {p for p, n in entry_owners().items() if n == name} | {
+        p for p in map(registered_port, reg) if p and t["first"] <= p - ENTRY_OFFSET <= t["last"]}
+    others = {p for n in rest for p in user_ports(st, n)}
+    ports = sorted(ports - others)
+    not_his = key_prints([k for x in rest.values() for k in (x["key"], *x.get("removing", {}).get("keys", ()))]
+                         + [x["key"] for x in lines if x not in reg])
+    mark = u["removing"] = {"since": before.get("since") or time.strftime("%Y-%m-%d %H:%M"), "keys": keys, "ports": ports,
+                            "why": ["做到一半就停了（程式中斷，或這台重新開機）"], "rekey": keep_key}
+    try:
+        save_state(st)
+        synced(state_file(STATE_NAME))
+    except OSError as e:
+        users.pop(name)                 # 選單還開著：之後做別的事再存檔時，不能把沒有開始的移除記成做到一半
+        if old:
+            users[name] = old
+        raise Fail(f"記不下移除的進度（{e}），所以什麼都還沒有做。處理後再執行一次") from None
+    prints = key_prints(keys)
+
+    def his(x):
+        """這條登入是他的嗎：先看金鑰，別人登記的金鑰一定不是。不是登記著的金鑰（可能是他以前的）或查不到金鑰時，看它轉送到誰的入口；
+        還是看不出來就是不知道（None）。"""
+        if x["key"] in prints | not_his:
+            return x["key"] in prints
+        mine, theirs = bool(x["ports"] & set(ports)), bool(x["ports"] & others)
+        return mine if mine != theirs else None
+
+    def links():
+        at = {f"{ENTRY_HOST}:{p}" for p in ports}
+        return [f"{a} 和 {b} 之間還連著" for a, b in sorted({tuple(sorted(x[:2])) for x in established() if at & set(x[:2])})]
+
+    def forget():
+        files = [f"{ENTRY_DIR}/{p}.env" for p in ports] + [f"{TUNNEL_DIR}/users/{name}.env"]
+        for f in files + ([] if keep_key else [f"{TUNNEL_DIR}/keys/{name}"]):
+            rm_path(f)
+    left = {"auth": tried(relay_revoke, st, name, keys)}
+    tried(end_logins, his)              # 先做一次：入口還開著時，從它轉送到哪個埠也認得出是他的
+    left["ports"] = tried(tunnel_stop, name) + [x for p in ports for x in tried(entry_stop, p, forget=False)]
+    time.sleep(0 if TEST else 1)        # 撤銷的那一刻剛好登入成功的，這時才看得到
+    left["links"] = tried(end_logins, his) + tried(links)
+    left["config"] = None if any(left.values()) else tried(forget)
+    mark["why"] = [x for v in left.values() for x in v or ()]
+    if not mark["why"]:
+        if not TEST:
+            os.sync()                   # 入口的變更都寫進磁碟以後才刪掉記錄：剛好在這時斷電，也不會記錄沒了、入口又回來
+        users.pop(name)
+    try:
+        save_state(st)
+        synced(state_file(STATE_NAME))
+    except OSError as e:                # 磁碟上的記錄還是「移除未完成」：照實說，再做一次就好
+        users[name] = u
+        left["config"] = mark["why"] = [*mark["why"], f"這次的結果記不下來（{e}）"]
+    log(f"移除 {name}：" + ("；".join(mark["why"]) or "完成"))
+    return ports, left
+
+
+def user_off_report(name, ports, left):
+    """分開說明四件事的結果。都確認了才回傳 True。"""
+    say(f"{name} 的移除結果：")
+    for k, what, good, bad in (
+            ("auth", "新連線的授權", "已經撤銷", "沒有確認撤銷"),
+            ("ports", "個人入口" + "".join(f" {ENTRY_HOST}:{p}" for p in ports), "已經關閉，不再接受連線", "沒有確認關閉"),
+            ("links", "已有的連線", "已經確認中斷", "沒有確認中斷"), ("config", "使用者設定", "已經清理", "沒有清理完")):
+        if left[k] is None:
+            say(f"· {what}：還沒有清理，等上面的都確認了才做")
+        elif left[k]:
+            warn(f"{what}：{bad}")
+            for x in left[k]:
+                say(f"    {x}")
+        elif k == "links" and left["auth"]:
+            warn(f"{what}：剛才的都中斷了，但是授權還在，他可能再連上來")
+        else:
+            ok(f"{what}：{'沒有開通過' if k == 'ports' and not ports else good}")
+    if not any(left.values()):
+        return True
+    say(f"{name} 標成「移除未完成」：他的記錄留著，入口埠不會分給別人，已經撤銷的授權不會恢復。")
+    why = " ".join(left["ports"])
+    for units in [(entry_unit(p), entry_unit(p, "service")) for p in ports if f"tp-entry@{p}." in why] + [
+            (unit_of(name),)] * (unit_of(name) in why):
+        say(f"  看入口的狀態：sudo systemctl status {' '.join(units)}")
+        say(f"  轉送的程式停不下來時，只結束這一個（不管它回報什麼，再移除一次就會重新核對）：sudo systemctl kill -s KILL {units[-1]}")
+    say(f"  不要用 pkill -u {relay_user()}：會中斷所有同事的連線。")
+    return False
+
+
 def jp_remove(st):
-    users = st.setdefault("users", {})
-    registered = {k["name"] for k in relay_keys()}
-    name = pick_name(sorted(set(users) | registered), "要移除誰")
-    if not name or not yes(f"移除 {name}？會停掉他的通道（他正在用的連線會中斷）、刪掉通道金鑰和轉送帳號的登記"):
+    users, waiting = st.setdefault("users", {}), [n for n, _ in removing(st)]
+    names = sorted({*users, *(x["name"] for x in listed([])), *entry_owners().values()} - {""})
+    if not names:
+        listed()                    # 清單讀不到時停在這裡說明，不能說沒有登記
+        say("（還沒有登記任何人）")
+        leftovers(st)
         return
-    path_stop(name, users.get(name, {}))
-    for f in (f"{TUNNEL_DIR}/users/{name}.env", f"{TUNNEL_DIR}/keys/{name}"):
-        if os.path.exists(P(f)):
-            os.remove(P(f))
-            say(f"  刪除 {f}")
-            log(f"刪除 {f}")
-    if name in registered:
-        relay("remove", name)
-    users.pop(name, None)
-    save_state(st)
-    ok(f"已移除 {name}：他的通道已經停掉，他經過這台連到容器的連線也跟著中斷了")
-    say("  （上面提到的 pkill 不用執行：他的金鑰只能轉送到他的入口，入口已經關了）")
-    if st.get("switch"):
-        say(f"也請 Switch 的管理員和 GPU 伺服器的管理員移除 {name}：Switch 上的 gpu-side.py 選「移除同事」（刪掉通道金鑰），VM 裡的選「移除同事」（停掉容器）。")
-    else:
-        say(f"也請 GPU 伺服器的管理員移除 {name}：VM 裡的 gpu-side.py 選「移除同事」（停掉容器）。")
+    say("已登記：" + "、".join(n + ("（移除未完成）" if n in waiting else "") for n in names))
+    name = ask("要移除誰（直接按 Enter 取消）", "", empty_ok=True)
+    if not name:
+        return
+    if name not in names:
+        listed()
+        say(f"這台沒有 {name} 的登記：沒有要移除的（已經移除過的話，不用再做）。看看有沒有以前移除時留下的入口和登入：沒有列出就是沒有。")
+        leftovers(st)
+        return
+    if not yes(f"{'接著' if name in waiting else ''}移除 {name}？會撤銷他在 {relay_user()} 的授權、關掉他的入口、中斷他現在的連線"
+               "（其他同事不受影響）"):
+        return
+    ports, left = user_off(st, name)
+    if not user_off_report(name, ports, left):
+        raise Fail(f"{name} 還沒有完全移除。照上面的原因處理後，再選一次「移除同事」選 {name}，會接著做")
+    ok(f"已完全移除 {name} 經過這台的權限")
+    for x in listed():
+        if registered_port(x) in ports:
+            warn(f"{relay_paths()[2]} 第 {x['line']} 行的另一把金鑰（{x['name'] or '沒有名稱'}）也登記到他的入口：也是他的話，"
+                 + (f"選「移除同事」移除 {x['name']}" if x["name"] else "刪掉那一行"))
+    say(f"他在 GPU 伺服器上的容器、檔案和正在執行的背景任務都沒有動。要停掉容器的話，請"
+        + (" Switch 的管理員在 Switch 上選「移除同事」（刪掉通道金鑰），" if st.get("switch") else "")
+        + " GPU 伺服器的管理員在 VM 裡執行 gpu-side.py 選「移除同事」（檔案會留著，要不要刪另外問）。")
+
+
+def leftovers(st):
+    """以前的版本移除同事時沒有核對結果：找出沒有分給任何人、卻還開著的入口，和金鑰已經撤銷、卻還連著的登入。問過才處理。"""
+    users, lines = st.get("users", {}), listed()
+    # 有人的入口：這台記錄裡的，和 tp-relay 登記著的金鑰能轉送到的（這台的記錄萬一不見了，他可能正在用，不能問要不要關）
+    used = {p for n in users for p in user_ports(st, n)} | {registered_port(x) for x in lines}
+    # 登記著的、這台記錄裡的（金鑰清單萬一不見了，也不能把大家的連線都算進來），和正在移除的，都不算以前留下的
+    keys = key_prints([x["key"] for x in (*lines, *users.values())] + [k for _, u in removing(st) for k in u["removing"]["keys"]])
+
+    def old(x):
+        return bool(x["key"]) and x["key"] not in keys
+    try:
+        for p in sorted(set(entry_ports()) - used):
+            if p in entry_owners() or entry_alive(p):
+                warn(f"入口 {ENTRY_HOST}:{p} 沒有分給任何同事，但是還沒有確認關閉（以前移除同事或開通到一半時留下的）")
+                if yes("關掉它？（其他同事不受影響）"):
+                    bad = entry_stop(p)
+                    for x in bad:
+                        warn(x)
+                    if not bad:
+                        ok(f"入口 {ENTRY_HOST}:{p} 已經關閉，不再接受連線")
+        found = [x for x in relay_logins() if old(x)]
+        if found:
+            warn(f"有 {len(found)} 條 {relay_user()} 的登入，用的金鑰已經撤銷了（以前移除同事或換金鑰時沒有中斷）："
+                 + "、".join(f"從 {x['peer']} 連來的 PID {x['pid']}" for x in found))
+            if yes("結束它們？（其他同事不受影響）"):
+                for x in end_logins(old):
+                    warn(x)
+    except Fail as e:
+        warn(f"沒有查完有沒有以前留下的入口和登入：{e}")
 
 
 def jp_list(st):
@@ -2247,7 +2682,9 @@ def jp_list(st):
     reg = {k["name"]: k for k in relay_keys()}
     for name in sorted(users):
         u = users[name]
-        if not u.get("entry"):
+        if u.get("removing"):
+            state = f"移除未完成（{u['removing']['since']} 開始）：{unfinished(name, u)}"
+        elif not u.get("entry"):
             state = "等開通碼" + ("（走直連）" if on_direct(u) else "")
         else:
             run_state = "執行中" if service_active(entry_unit(u["entry"]) if on_direct(u) else unit_of(name)) else "沒有在執行"
@@ -2260,13 +2697,17 @@ def jp_list(st):
 def jp_check(st):
     relay("check", check=False)
     reg = {k["name"]: k for k in relay_keys()}
+    waiting = dict(removing(st))
+    for name, u in waiting.items():
+        warn(f"{unfinished(name, u)}。{u['removing']['since']} 開始，還沒有做到的：{'；'.join(u['removing']['why'])}")
+    leftovers(st)
     if st.get("direct"):
         direct_check(st, reg)
     if st.get("switch") and switch_check(st, reg):
         return
-    for name in sorted(set(reg) - {n for n, _ in granted(st)}):
+    for name in sorted(set(reg) - {n for n, _ in granted(st)} - set(waiting)):
         warn(f"轉送帳號登記了 {name}，但他沒有開通的通道：不用的話選「移除同事」移除")
-    pending = sorted(n for n, u in st.get("users", {}).items() if not u.get("entry"))
+    pending = sorted(n for n, u in st.get("users", {}).items() if not u.get("entry") and n not in waiting)
     if pending:
         say("等開通碼的同事：" + "、".join(pending))
 
@@ -2344,6 +2785,7 @@ def jp_claude_changed(st):
     if st.get("direct") and from_overlap(v, st["direct"]["from"]):
         raise Fail(f"{v} 和 GPU 伺服器的出口 IP（{st['direct']['from']}）重疊：從 Claude Code 伺服器只能登入 {relay_user()}，"
                    "直連會連不上。請和網路管理員核對這兩個 IP")
+    revoked_first(st, v)
     say(f"轉送帳號 tp-relay 改成只能從 {v} 登入；已登記的同事會一起更新。")
     say(f"{CLAUDE_SOURCE_CONF} 也改成 {v}：從那裡只能登入 tp-relay。")
     if not yes("執行？"):
@@ -2418,10 +2860,10 @@ def direct_keys_text(d):
     return "".join(out)
 
 
-def sshd_effective(user, addr):
-    """帳號 user 從 addr 連進來時的有效設定（sshd -T，一行一項）。"""
+def sshd_effective(user, addr, conf=None):
+    """帳號 user 從 addr 連進來時的有效設定（sshd -T，一行一項）。conf：只有測試時，轉送帳號的 sshd 設定檔和直連的不同。"""
     sshd = "/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else "sshd"
-    r = run([sshd, "-T", "-f", direct_sshd_config(), "-C", f"user={user},host=tp-check,addr={addr}"],
+    r = run([sshd, "-T", "-f", conf or direct_sshd_config(), "-C", f"user={user},host=tp-check,addr={addr}"],
             check=False, capture=True, show=False)
     if r.returncode != 0:
         raise Fail("sshd -T 失敗：" + (r.stderr or "").strip())
@@ -2595,11 +3037,40 @@ def entry_start(name, entry, port):
     run(["systemctl", "enable", "--now", entry_unit(entry)])
 
 
-def entry_stop(entry):
-    """停掉入口：先停 socket（不再收新的連線），再停轉送的程式（正在用的連線中斷）。"""
-    run(["systemctl", "disable", "--now", entry_unit(entry)], check=False)
-    run(["systemctl", "stop", entry_unit(entry, "service")], check=False)
-    rm_path(f"{ENTRY_DIR}/{entry}.env")
+def entry_stop(entry, forget=True):
+    """關掉入口：停 socket（不再收新的連線）、停轉送的程式（正在用的連線中斷）、取消開機時啟動，再看這個埠還收不收連線。
+    每一步都做，前一步失敗也一樣。確認都關了才刪它的設定檔（forget=False 時不刪）。回傳沒有做到的事。"""
+    sock = entry_unit(entry)
+    bad = [unit_off("stop", sock), unit_off("stop", entry_unit(entry, "service")), unit_off("disable", sock),
+           "" if entry_closed(entry) else f"{ENTRY_HOST}:{entry} 還有程式在等連線，或確認不了（sudo ss -ltnp 'sport = :{entry}'）"]
+    bad = [x for x in bad if x]
+    if forget and not bad:
+        rm_path(f"{ENTRY_DIR}/{entry}.env")
+    return bad
+
+
+def entry_alive(entry):
+    """入口的單元還有沒有在執行，或重新開機後會不會自己啟動；查不到也算有。"""
+    return (any(unit_running(entry_unit(entry, x)) is not False for x in ("socket", "service"))
+            or unit_at_boot(entry_unit(entry)) is not False)
+
+
+def entry_owners():
+    """入口的設定檔：{入口埠: 寫的是哪位同事（看不出來時是空字串）}。確認入口關了才會刪掉它的設定檔（見 entry_stop）。"""
+    files = os.listdir(P(ENTRY_DIR)) if os.path.isdir(P(ENTRY_DIR)) else []
+    who = {int(f[:-4]): re.search(r"不要手動修改：(\S+) 走直連", read_text(P(f"{ENTRY_DIR}/{f}")) or "")
+           for f in files if re.fullmatch(r"[0-9]+\.env", f)}
+    return {p: m[1] if m else "" for p, m in who.items()}
+
+
+def entry_ports():
+    """這台有痕跡的入口埠：設定檔、開機時啟動的連結、systemd 記得的單元。查不到時丟出 Fail。"""
+    r = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", "tp-entry@*"], check=False,
+            capture=True, show=False, timeout=30)
+    if r.returncode:
+        raise Fail(f"查不到 systemd 有哪些入口（systemctl list-units 結束碼 {r.returncode}）")
+    units = " ".join([*unit_wants(["tp-entry@"]), r.stdout or ""])
+    return sorted(set(entry_owners()) | {int(p) for p in re.findall(r"tp-entry@([0-9]+)\.", units)})
 
 
 def entry_ours(name, entry, port):
@@ -2618,11 +3089,10 @@ def path_start(st, name, u):
 
 
 def path_stop(name, u):
-    """停掉這位同事的入口：他正在用的連線會中斷。"""
-    if on_direct(u) and u.get("entry"):
-        entry_stop(u["entry"])
-    else:
-        tunnel_stop(name)
+    """停掉這位同事的入口：他正在用的連線會中斷。回傳沒有做到的事；不是空的時，入口可能還開著。"""
+    if on_direct(u):
+        return entry_stop(u["entry"])
+    return tunnel_stop(name) or ([] if entry_closed(u["entry"]) else [f"{ENTRY_HOST}:{u['entry']} 還有程式在等連線，或確認不了"])
 
 
 def direct_report(st, name, result, port):
@@ -2652,9 +3122,11 @@ def jp_choose_path(st, name, u):
 def grant_direct(st, name, u, data, entry):
     """開通走直連的同事：先確認直連通到他的容器，再開他的入口、登記金鑰、產生連線碼。"""
     port = data["port"]
-    if not entry_free(entry) and not entry_ours(name, entry, port):
+    # 入口停了、轉送的程式卻還在的話，以前那位同事的連線可能還通：也不能給別人用
+    if not entry_ours(name, entry, port) and (not entry_free(entry) or unit_running(entry_unit(entry, "service")) is not False):
         raise Fail(f"這台的 {entry} 埠已經有別的程式在用，或無法確認原入口的設定。未變更現有服務。"
-                   f"請核對 {entry_unit(entry)} 和 sudo ss -ltnp 'sport = :{entry}' 的結果")
+                   f"先選「檢查設定」（沒有人用的入口可以在那裡關掉），再核對 {entry_unit(entry)}、{entry_unit(entry, 'service')} "
+                   f"和 sudo ss -ltnp 'sport = :{entry}' 的結果")
     say(f"開通 {name}（走直連，不經 Switch）：")
     say(f"  1. 確認經直連（這台的 {ENTRY_HOST}:{DIRECT_OFFSET + port}）收到的主機金鑰就是 {name} 的容器的（開通碼裡的）。")
     say(f"  2. 入口 {entry_unit(entry)}：在這台的 {ENTRY_HOST}:{entry} 等連線，轉到直連的那個埠。")
@@ -2669,8 +3141,11 @@ def grant_direct(st, name, u, data, entry):
         if r == "ok":
             ok(f"經 {ENTRY_HOST}:{entry} 連到 {name} 的容器，主機金鑰和開通碼裡的相同")
             if relay_register(name, u["key"], f"{ENTRY_HOST}:{entry}"):
-                if u.get("entry") not in (None, entry):
-                    entry_stop(u["entry"])        # 容器埠換了：舊的入口不留
+                if u.get("entry") not in (None, entry):       # 容器埠換了：舊的入口不留，現有的登入也結束（它們仍開得了舊的埠）
+                    for x in entry_stop(u["entry"]):
+                        warn(f"他原來的入口沒有確認關閉：{x}。選「檢查設定」再關一次")
+                    for x in tried(end_logins, lambda x: x["key"] in key_prints([u["key"]])):
+                        warn(f"他原來的登入沒有確認中斷：{x}")
                 u.update(port=port, entry=entry, hostkey=data["hostkey"], user=data["user"], path="direct")
                 save_state(st)
                 show_access(name, u)
@@ -2679,7 +3154,8 @@ def grant_direct(st, name, u, data, entry):
         direct_report(st, name, r, port)
     # 沒有開通成功：入口回到原本的狀態，和這台記錄的一致
     if u.get("entry") != entry and not entry_free(entry):
-        entry_stop(entry)
+        for x in entry_stop(entry):
+            warn(f"剛才開的入口沒有確認關閉：{x}。選「檢查設定」再關一次")
     if r != "ok":
         raise Fail(f"沒有通到 {name} 的容器（上面有原因），所以沒有登記他的金鑰，也沒有產生連線碼。"
                    "處理好之後，再選「開通同事」貼上同一個開通碼")
@@ -2717,25 +3193,29 @@ def jp_move(st):
     say("入口埠、連線碼和他的設定都不變。")
     if not yes(f"現在把 {name} 換成{cjk_gap(where)}？"):
         return
-    moved = False
+    moved, bad = False, []
     try:
-        path_stop(name, u)
-        path_start(st, name, new)
-        r = tunnel_wait(u["entry"], u["hostkey"])
-        if r == "ok":
-            st["users"][name] = new
-            save_state(st)
-            moved = True
+        bad = path_stop(name, u)        # 沒有確認停掉就不換：原本的路線還通的話，下面會誤以為是新的路線通了
+        if not bad:
+            path_start(st, name, new)
+            r = tunnel_wait(u["entry"], u["hostkey"])
+            if r == "ok":
+                st["users"][name] = new
+                save_state(st)
+                moved = True
     finally:
         if not moved:
             say(f"沒有換成：{name} 回到原本的路線。")
             st["users"][name] = u
-            path_stop(name, new)
+            for x in bad or path_stop(name, new):
+                warn(x)
             path_start(st, name, u)
     if moved:
         ok(f"{name} 換成{cjk_gap(where)}了：入口 {ENTRY_HOST}:{u['entry']} 通到他的容器，主機金鑰和開通碼裡的相同")
         return
-    if on_direct(new):
+    if bad:
+        say("原本的路線沒有確認停掉（上面有原因），所以沒有換。")
+    elif on_direct(new):
         direct_report(st, name, r, u["port"])
     else:
         tunnel_report(name, r, u["entry"])
@@ -2854,6 +3334,7 @@ def jp_drop_switch(st):
     if not st.get("switch"):
         say("這台不使用 Switch。")
         return
+    removing_first(st)
     left = [n for n, u in granted(st) if not on_direct(u)]
     if left:
         raise Fail(f"還有同事經 Switch：{'、'.join(left)}。先選「換某位同事的路線」把他們換成直連")
@@ -2888,11 +3369,11 @@ def direct_remove():
 
 
 def remove_entries():
-    """停掉並刪除走直連的同事的入口。"""
-    on = [os.path.basename(f) for f in unit_wants(["tp-entry@"])]
-    if on:
-        run(["systemctl", "disable", "--now", *on], check=False)
-    run(["systemctl", "stop", "tp-entry@*.socket", "tp-entry@*.service"], check=False)
+    """停掉並刪除走直連的同事的入口。有沒停掉的就停在這裡：單元檔刪了以後更難停。"""
+    # 已經停了、開機時也不會啟動的不用再停：那個埠現在可能是他經 Switch 的通道在用
+    bad = [x for e in entry_ports() if entry_alive(e) for x in entry_stop(e)]
+    if bad:
+        raise Fail("入口沒有都確認關閉，所以沒有刪除單元檔：" + "；".join(bad) + "。處理後再執行一次")
     for f in [f"/etc/systemd/system/{u}" for u in ENTRY_UNITS] + unit_wants(["tp-entry@"]) + [ENTRY_DIR]:
         rm_path(f)
     run(["systemctl", "daemon-reload"])
@@ -2902,6 +3383,7 @@ def jp_drop_direct(st):
     direct_need(st)
     if not st.get("switch"):
         raise Fail("這台只有直連這條路線，移除以後同事都連不上。要移除這台全部的 tp 設定，執行 claude-side.py remove jump")
+    removing_first(st)
     left = [n for n, u in granted(st) if on_direct(u)]
     if left:
         raise Fail(f"還有同事走直連：{'、'.join(left)}。先選「換某位同事的路線」把他們換回 Switch")
@@ -2946,7 +3428,10 @@ def direct_check(st, reg):
             warn(f"{name}：入口 {entry_unit(u['entry'])} 沒有在執行，或設定不對")
             if not yes(f"重新寫入並啟動 {name} 的入口？"):
                 continue
-            entry_stop(u["entry"])
+            bad = entry_stop(u["entry"])
+            if bad:
+                warn(f"{name}：原來的入口停不下來，沒有重新啟動：{'；'.join(bad)}")
+                continue
             entry_start(name, u["entry"], u["port"])
         r = tunnel_probe(DIRECT_OFFSET + u["port"], u["hostkey"])
         if r == "ok" and tunnel_probe(u["entry"], u["hostkey"]) == "ok":
@@ -3237,9 +3722,10 @@ def tunnel_names(st):
 
 
 def remove_tunnels(names):
-    if names:
-        run(["systemctl", "disable", "--now", *[unit_of(n) for n in names]], check=False)
-    run(["systemctl", "stop", "tp-tunnel@*.service"], check=False)
+    said = systemctl("stop", "tp-tunnel@*.service")         # 也停掉這台沒有記錄的
+    bad = [x for n in names for x in tunnel_stop(n)] or [said] * bool(said)
+    if bad:
+        raise Fail("通道沒有都確認停掉，所以沒有刪除單元檔：" + "；".join(bad) + "。處理後再執行一次")
     for f in [f"/etc/systemd/system/{TUNNEL_UNIT}"] + unit_wants(["tp-tunnel@"]):
         rm_path(f)
     run(["systemctl", "daemon-reload"])

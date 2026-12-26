@@ -32,9 +32,9 @@ ROLES = {
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
 # GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles; R2.3.2 to
-# R2.3.4 change only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4,
-# the Claude archive to R2.2.6, the jump archive to R2.3.1.
-RELEASE = {role: {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.1", "build": "R2.2.4"}.get(role, "R2.2.2")
+# R2.3.4 change only the GPU role; R2.3.5 changes only the jump role. The Switch archive stays byte-for-byte identical to
+# R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6, the GPU archive to R2.3.4.
+RELEASE = {role: {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.5", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -134,6 +134,19 @@ CARDS = {
 3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
 
 選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
+
+## R2.3.5 的變動
+
+移除同事時核對實際的結果，不再只看指令有沒有執行。以前停不下來也會說「已移除」，他的連線其實還在。
+
+- 撤銷授權、關掉入口、中斷已有的連線、清理設定分開做、分開說結果；四項都確認了才說「已完全移除」。只結束他自己的登入，其他同事、直連和管理員的連線不受影響。
+- 有一項沒有做到或查不到時，標成「移除未完成」：記錄和入口埠留著，授權照樣先撤銷。處理後再選一次 3 選他，會接著做；中途關掉、重新開機以後也一樣，撤銷過的授權不會恢復。
+- 換金鑰、換路線、修復入口和移除直連時也一樣核對：原來的沒有確認停掉，就不說已經停掉，也不繼續。
+- 只改了這台的程式。GPU 伺服器上的容器、檔案和背景任務都不會動。
+
+已部署的跳板機：獨立解壓這個包，執行上方指令一次，**再選一次 5「檢查設定」**：它會找出以前移除同事時留下、其實沒有關掉的入口和還連著的登入，問過才關。現有的同事、通道、直連和代碼都不變，連線不會中斷。
+
+步驟見 `手冊-跳板機.md` 的「移除同事」。
 
 ## R2.3.1 的變動
 
@@ -467,6 +480,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.3.4 distribution: GPU R2.3.4, jump R2.3.1, Claude R2.2.6,"
+    print(f"Created {len(ROLES)} independent archives (R2.3.5 distribution: GPU R2.3.4, jump R2.3.5, Claude R2.2.6,"
           " build R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

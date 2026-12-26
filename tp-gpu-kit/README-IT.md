@@ -1,6 +1,6 @@
 # GPU 隔離環境（tp）：技術說明（審核、手動做法、測試）
 
-**R2.3.4 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
+**R2.3.5 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
 
 下文的 `GPU_VPN_IP` 為代號。Claude 伺服器與跳板分屬不同信任範圍。所有關於網路隔離的預期行為必須另行實證。使用者在容器可讀的內容可以經指令、日誌或檔案傳回。
 
@@ -554,6 +554,37 @@ sudo ss -ltnH 'sport >= :26022 and sport <= :26299' | awk '{print $4}'     # 78 
   補設定檔時先核對：直連碼要和還在的設定檔、`known_hosts`、服務，以及兩條連線實際連著的位址都對得上，才照它寫入有問題的那幾個；有問題的那幾個本來就不對，不拿來比。只是擁有者、權限不對的，改回來就好，不用直連碼。都不重新啟動；`tp-direct@.service` 不見過的話另外執行 `systemctl start`，對連著的沒有影響，只啟動這段時間斷掉、systemd 不再重試的。換金鑰和選 6 也先經過同樣的檢查：不完整或不對時不換金鑰、不換直連的服務；`tp-direct@.service` 不見了又補不回來、還有連線連著時，選 6 整個停下來，因為換其他檔案時的 `daemon-reload` 會讓連著的斷線以後不再重試。`tp-direct-change.py` 開始換以前自己也再核對一次原來的檔案。
 - 結果在 `/etc/tp-direct/last.json`，下次執行 `gpu-side.py` 時印出來。過程：`sudo journalctl -u tp-direct-change`。換好或換回來以後磁碟才滿、只差結果寫不下來的話，`gpu-side.py` 會說沒有留下結果，連線不受影響。換到一半就滿了的話，每一步都要先記進 `change.json` 才做，所以要等有空間才會接著換好或換回來：在那之前服務每 5 秒再試一次，連線停在那時的樣子：可能只有一條連著，也可能兩條連著不同的跳板機。換以前先看 `df -h /`。
 
+### 7. 移除同事：跳板機怎麼確認（R2.3.5 起）
+
+跳板機的選單 3 做的事（`claude-side.py` 的 `jp_remove()`、`user_off()`）。撤銷授權和中斷連線是兩件事：sshd 只在登入時看金鑰清單，刪掉金鑰不會中斷已經登入的連線；關掉入口會中斷經過它的連線，但不會結束那條登入本身，例如同事自己開的 `ssh -N -L`。所以分開做、分開確認，前一件失敗，後面的照做：
+
+| 順序 | 做什麼 | 怎樣才算確認 |
+|---|---|---|
+| 0 | 先在 `jump.json` 他的記錄寫上 `removing`（開始時間、金鑰、入口埠、原因），`fsync` 到磁碟。寫不下就停下來，什麼都還沒做 | |
+| 1 授權 | `setup-relay.sh remove`，再 `fsync` 金鑰清單 | 直接讀清單的每一行：沒有 `tp:<名稱>`，也沒有他的任何一把金鑰。手動加的行、登記成別的名稱、後面有註記的也算有，說出是第幾行；`sshd -T` 說 tp-relay 從 Claude 伺服器登入時只認這份清單 |
+| 2 入口 | `systemctl stop` socket 和 service，`systemctl disable` socket | 每一個都看兩件事：指令的結束碼，和 `systemctl show` 的實際狀態（`ActiveState`、`MainPID`、`TasksCurrent`、`UnitFileState`）。查不到狀態不算停了。最後真的連一次入口，要被拒絕 |
+| 3 連線 | 結束他的登入：先 TERM，5 秒後還在才 KILL | `ps`、`ss` 裡沒有他的登入，也沒有任何連線接著他的入口。它們執行失敗，或有一行看不懂，都是不知道，不當成沒有。第 2 步前後各做一次：入口還開著時，從轉送到哪個埠也認得出是誰的 |
+| 4 設定 | 前三項都確認了才做：刪 `/etc/tp-entry/<埠>.env`、通道金鑰和 `jump.json` 裡的記錄 | 檔案不在了 |
+
+- **`systemctl stop` 回報成功不等於停了**：程式不理停止的信號、systemd 等到逾時以後，結束碼還是 0，單元記成 `failed`、`MainPID` 是 0，程式卻還在，而且拿著入口的 socket 繼續收連線。所以另外看單元裡還有沒有程式（`TasksCurrent`、`ControlGroup`）和那個埠收不收連線。
+- **認出是誰的登入**：所有同事都登入成 `tp-relay`，所以不能只看帳號。先看金鑰：sshd 登入成功時在 journal 記下金鑰的指紋，記錄的程式（`_PID`，root 執行的那一個）和來源的位址、埠都要對得上，才算是這條登入的。是別人登記的金鑰就一定不動。金鑰剛被接受、PAM 還沒有開好工作階段的登入也算：這時還沒有以 `tp-relay` 執行的程式，只有 root 執行的 `sshd: tp-relay [priv]`，平常不到一秒，慢的時候有好幾秒；漏掉的話，它會在移除以後才登入完、一直連著。沒有記錄，或用的是現在沒有登記給任何人的金鑰（以前換掉或撤銷的）時，才看它轉送到誰的入口；還是看不出來的不結束，列出 PID，也不說連線都中斷了。連上來卻還沒有驗證身分的，只等撤銷以前就在的（比對程式開始的時間和金鑰清單修改的時間）：之後才來的，用撤銷了的金鑰進不來；不這樣分的話，誰一直連上來又不登入，移除就永遠做不完。
+- **沒有做完時**：`removing` 留著，`granted()` 不算他，所以重新啟動入口、換 Switch 碼、換路線都不會把他的入口又開起來；`jp_grant()` 不把他的入口埠給別人（清單裡還有別的金鑰連得到那個埠時也不給）；換金鑰（`jp_register()`）也要等舊的都確認撤銷了才登記新的；授權還沒有撤銷時不能改 Claude 伺服器的 IP（`revoked_first()`），因為 `relay_setup()` 會替清單上的每一把金鑰重新登記。再選一次「移除同事」從頭核對一遍，已經做到的不重做。
+- **入口的設定檔最後才刪**：它寫著這個入口是誰的。「檢查設定」（`leftovers()`）靠它、`*.wants/` 的連結和 `systemctl list-units` 找出沒有分給任何人、卻還開著的入口。
+- **不碰的**：其他同事的入口和登入、tp-direct 的連線、sshd（不重新載入）、管理員的連線，和 GPU 伺服器上的一切。
+
+手動核對（都只讀取，在跳板機上執行；24222 換成他的入口埠）：
+
+```sh
+systemctl show -p ActiveState,MainPID,TasksCurrent,UnitFileState tp-entry@24222.socket tp-entry@24222.service
+sudo ss -Hltnp 'sport = :24222'                                              # 沒有輸出：沒有程式在等連線
+sudo ss -Htnp state established '( sport = :24222 or dport = :24222 )'       # 沒有輸出：沒有人連著
+sudo grep -cE 'tp:<名稱>( |$)' /etc/ssh/tp-relay/authorized_keys              # 0（後面加了註記的行也算）
+# 現在登入 tp-relay 的每一條：各有兩個程式，上一層（root）的標題有 [priv]；只有上一層的，還沒有登入完
+ps -eo pid,ppid,user,lstart,args | grep '[s]shd.*: tp-relay'
+# 它們登入時用的金鑰的指紋（_PID 是上一層）
+sudo journalctl -b _UID=0 -o json --output-fields=_PID,MESSAGE | grep 'Accepted publickey for tp-relay'
+```
+
 ## VM 裡：驅動、Docker、映像
 
 用腳本時，這一節是 VM 的前五步（驅動、Docker、版本、載入共用映像），以及建置用的電腦的 `build`。
@@ -1085,7 +1116,7 @@ findmnt -rn -o TARGET,OPTIONS | grep '^/srv/tp-gpu/export/'          # 實際掛
 
 GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」試一次（每一步寫了目的和應該看到什麼）。逐項的完整做法見「驗收」的「指定資料夾、放入資料（VM 裡）」。
 
-## R2.3.4 客戶端設定
+## R2.3.5 客戶端設定
 
 `tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`。R2.2.6 也只改 GPU 和 Claude 角色：GPU 角色見「放入資料」的唯讀放入記錄和 GPU 伺服器上一步放入，Claude 角色見下一段 `tp data` 的放入記錄；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。R2.2.7 只改 GPU 角色（放入資料的選單）。R2.3.0 改了 GPU 和跳板角色（見「連線路徑」的直連），Claude 角色沿用 R2.2.6：連線碼、同事的 SSH 設定和 `tp` 都不變。
 
@@ -1127,7 +1158,7 @@ GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同�
 
 ## 驗收
 
-以下是原開發架構的參考案例。R2.3.4 實測範圍及現場核對項目以 `REVIEW.md` 為準。
+以下是原開發架構的參考案例。R2.3.5 實測範圍及現場核對項目以 `REVIEW.md` 為準。
 
 ### GPU 伺服器
 
@@ -1290,6 +1321,19 @@ UDP：在 VM 上開一個接收端（上一節的 `python3` 指令），在 30 �
   5. 跳板機照第 1 步把埠填回原來的，印出直連碼，GPU 伺服器貼上換回來；看到「✓ 直連換好了」以後，再關掉跳板機的 2200。
   6. 試一次設定檔不見了（R2.3.3 起）。在 GPU 伺服器執行 `sudo mv /etc/tp-direct/admin.conf /root/`，再執行腳本：進主選單時應該提醒選 7，選 7 應該列出「/etc/tp-direct/admin.conf：不見了」並問「現在補回來？」，按 Enter 補回來。`sudo cmp /etc/tp-direct/admin.conf /root/admin.conf` 沒有輸出就是和原來相同，最後刪掉 `/root/admin.conf`。前後各執行一次 `systemctl show -p ActiveEnterTimestamp tp-direct@users tp-direct@admin`，時間應該相同：兩條連線都沒有斷過。
   7. 再試一次檔案都在、內容卻不對（R2.3.4 起）。GPU 伺服器先留一份 `sudo cp -p /etc/tp-direct/admin.conf /root/`，再把私鑰的路徑改錯：`sudo sed -i 's#/admin.key#/gone.key#' /etc/tp-direct/admin.conf`。選 7 應該列出「內容不對，IdentityFile 是 /etc/tp-direct/gone.key，應該是 /etc/tp-direct/admin.key」。這時貼上任何直連碼，都應該先問「現在補回來？」：回答 n 就不會換。最後按 Enter 補回來，照第 6 步用 `cmp` 核對、刪掉 `/root/admin.conf`，並確認兩條連線都沒有斷過。這幾步只改檔案，不要自己重新啟動 `tp-direct@admin`。
+
+### 移除同事（跳板機，R2.3.5 起）
+
+在真的跳板機上確認「移除同事」真的擋得住、斷得掉，而且不影響別人。整包的 `tests/removal_onsite.py` 逐項核對；它只讀取狀態，不改設定，裡面沒有位址和金鑰，單獨複製到跳板機和 Claude 伺服器就能用。準備兩位測試用的同事，例如 `trial1`（要移除的）和 `trial2`（留下的），不要拿正在工作的同事來試。跳板機有 fail2ban，或 OpenSSH 是 9.8 以上時，先確認 Claude 伺服器的 IP 已經排除在自動封鎖之外：第 5 步會故意用撤銷了的金鑰登入一次。
+
+1. Claude 伺服器，兩位同事各自的帳號（不要用 root），各開一個視窗，一直留著：`python3 -I removal_onsite.py hold`。
+2. 跳板機，開一個視窗，一直留著：`sudo python3 -I removal_onsite.py before trial1 trial2`。
+3. 跳板機，另一個視窗：`sudo python3 -I claude-side.py jump`，選 3 移除 `trial1`。應該看到四行「✓」和「✓ 已完全移除 trial1」。
+4. 跳板機，第 2 步的視窗：`sudo python3 -I removal_onsite.py after trial1 trial2`。它核對授權、入口、連線、設定，以及 `trial2`、直連和這個視窗的連線都沒有斷過。
+5. Claude 伺服器：`trial1` 的視窗應該顯示連線已經中斷，`trial2` 的還在繼續。再各自開一條新的：`trial1` 執行 `python3 -I removal_onsite.py try no`，`trial2` 執行 `python3 -I removal_onsite.py try yes`。在 `trial2` 的視窗按 Ctrl-C，應該是「通過　連線沒有中斷」。
+6. 約好時間重新開機跳板機（所有人都會斷線），開好以後：`sudo python3 -I removal_onsite.py rebooted trial1 trial2`，再做一次第 5 步的 `try no` 和 `try yes`。
+
+每一步最後都要印「都通過」。之後 `trial1` 要再用的話，從「新增同事」重新登記、開通。沒有完全移除、再做一次接著做完的情形，在虛擬機器上用真的 systemd 演練過（`REVIEW.md`），現場不用刻意弄壞服務來試。
 
 ### 防火牆和檢查（VM 裡）
 
@@ -1680,6 +1724,6 @@ sudo sh -c 'grep -l dbg-container-exec /etc/sudoers.d/tmp* 2>/dev/null'
 
 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）。每個帳號裡的舊版設定（`~/.ssh/config` 的 `gpu-debug` 區塊等），`install-tp.py --remove` 會一起移除，清單見 `手冊-用戶.md` 的「移除」。
 
-## R2.3.4 測試狀態
+## R2.3.5 測試狀態
 
 見 `REVIEW.md`。本版未繼承其他版本的通過記錄。

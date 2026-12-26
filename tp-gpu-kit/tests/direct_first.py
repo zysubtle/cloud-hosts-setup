@@ -263,10 +263,48 @@ class First(joint.Rehearsal):
         out=call("jump",["10","127.0.0.1,127.0.0.9","y",""])
         verify("the Claude server's address may change",self.works("one") and
                'from="127.0.0.1,127.0.0.9"' in (jump/"tp-relay/authorized_keys").read_text())
-        out=call("jump",["3","three","y",""])
-        verify("removing a colleague closes the entry",24224 not in self.entries and not self.works("three") and self.works("one"))
 
-        # 10. What the Claude server and its console may never see, and that no Switch was ever involved
+        # 10. Removing a colleague while three, one and an administrator are all connected. First the entry does not stop
+        def ssh(name,*more):
+            return ["/usr/bin/ssh","-F",self.w/("home-"+name)/".ssh/tp-gpu.conf","-oControlPath=none","-oControlMaster=no",*more]
+        three,one=self.talk(ssh("three","-T","tp-gpu")),self.talk(ssh("one","-T","tp-gpu"))
+        admin=self.talk(self.admin_ssh(gpu/"admin")+["-T"])
+        spare=lab.free("127.0.0.1")
+        idle=lab.launch("idle-three",ssh("three","-oClearAllForwardings=no","-N","-L",f"{spare}:127.0.0.1:24224","tp-hop1"))
+        for _ in range(50):
+            if self.listening(spare):break
+            time.sleep(.1)
+        links=[self.links[k].pid for k in ("users","admin")]
+        verify("removal: long connections of three, one and an administrator are open",
+               all(self.answers(x) for x in (three,one,admin)) and idle.poll() is None and len(self.logins())==3)
+        real_entry=self.entry
+        self.entry=lambda action,port:0 if action=="stop" and port==24224 else real_entry(action,port)
+        out=call("jump",["3","three","y",""])
+        self.entry=real_entry
+        mark=state()["users"]["three"].get("removing",{})
+        verify("removal: the entry is still open, so it says so and keeps the record",
+               "✗ three 還沒有完全移除" in out and "tp-entry@24224.socket 還在執行" in out and "已完全移除" not in out
+               and mark.get("ports")==[24224] and 24224 in self.entries and (jump/"etc/tp-entry/24224.env").exists())
+        refused=lambda: "Too many authentication failures" in self.colleague("three").stderr      # the relay account allows one try
+        verify("removal: three cannot log in any more, and the open connections of three are gone",
+               "✓ 新連線的授權：已經撤銷" in out and refused()
+               and "tp:three" not in (jump/"tp-relay/authorized_keys").read_text()
+               and "✓ 已有的連線：已經確認中斷" in out and self.ends_soon(three) and self.ends_soon(idle))
+        verify("removal: the connections of one and of the administrator go on",self.answers(one) and self.answers(admin))
+        out=call("jump",["3","three","y",""])
+        verify("removal: once more, and it is complete",
+               "✓ 已完全移除 three" in out and "three" not in state()["users"] and 24224 not in self.entries
+               and not (jump/"etc/tp-entry/24224.env").exists() and refused())
+        verify("removal: one and the administrator were never interrupted, the direct connection is the same, one can connect again",
+               self.answers(one) and self.answers(admin) and [self.links[k].pid for k in ("users","admin")]==links
+               and self.works("one") and self.admin(gpu/"admin").stdout=="ADMIN-OK")
+        out=call("jump",["3","three",""])
+        verify("removal: once it is complete there is nothing left to remove",
+               "沒有要移除的" in out and "✗" not in out and self.answers(one))
+        for x in (one,admin):
+            lab.stop(x)
+
+        # 11. What the Claude server and its console may never see, and that no Switch was ever involved
         text="\n".join(self.feedback)
         for folder in (claude,self.w/"home-one/.ssh",self.w/"home-one/.config",self.w/"home-one/.local",self.w/"home-one/.claude"):
             text+="\n".join(p.read_text(errors="replace") for p in folder.rglob("*") if p.is_file() and not p.is_socket())

@@ -61,6 +61,8 @@ class Machine:
                   patch.object(self.m, "direct_account", lambda: (self.accounts.add("tp-direct"), (os.getuid(), os.getgid()))[1])):
             p.start()
             test.addCleanup(p.stop)
+        if hasattr(self.m, "entry_closed"):     # 只在跳板角色：入口關了沒有，看上面的表，不看這台真的埠（別的測試可能正在用）
+            self.m.entry_closed = lambda port: f"tp-entry@{port}.socket" not in self.active
         if hasattr(self.m, "direct_ids"):       # 只在 GPU 角色
             self.m.direct_ids = lambda: (os.getuid(), os.getgid())
 
@@ -94,6 +96,12 @@ class Machine:
             verb, units = cmd[1], [x for x in cmd[2:] if not x.startswith("-")]
             if verb == "is-active":
                 return done(cmd, 0 if units[-1] in self.active else 3)
+            if verb == "show":
+                on, known = units[-1] in self.active, self.path("/etc/systemd/system/" + re.sub(r"@.*(?=\.)", "@", units[-1])).exists()
+                return done(cmd, 0, f"LoadState={'loaded' if on or known else 'not-found'}\nActiveState={'active' if on else 'inactive'}\n"
+                            f"UnitFileState={'enabled' if self.wants(units[-1]).is_symlink() else 'disabled'}\n")
+            if verb == "list-units":
+                return done(cmd, 0, "".join(f"{u} loaded active running x\n" for u in sorted(self.active) if u.startswith("tp-entry@")))
             assert "tp-direct-change.service" not in units, "這裡沒有換設定的服務：用 direct_change.py 的 Host"
             if verb == "reload":
                 return done(cmd, self.reload_rc, "", "Job for ssh.service failed." if self.reload_rc else "")
