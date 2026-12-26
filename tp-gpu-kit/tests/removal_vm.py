@@ -423,6 +423,34 @@ class Lab:
         self.bob_connects()
         self.bob_never_noticed()
 
+    def unsure(self):
+        """入口關了，主程式也停了，卻還留下一個程式，systemctl show 的回答又少了兩項：不能確認就不說移除完成；回答完整、程式也結束以後接著做完。"""
+        self.begin()
+        unit = f"tp-entry@{A}.service"
+        # 真的程式，放進這個單元的 cgroup；停止時 systemd 只結束主程式，單元記成 failed、MainPID 是 0
+        self.jump.run(f"mkdir -p /etc/systemd/system/{unit}.d; printf '[Service]\nKillMode=process\nKillSignal=SIGKILL\n' > /etc/systemd/system/{unit}.d/lab.conf; "
+                      f"systemctl daemon-reload; nohup setsid sleep 99999 > /dev/null 2>&1 < /dev/null & "
+                      f"echo $! > \"/sys/fs/cgroup$(systemctl show -p ControlGroup --value {unit})/cgroup.procs\"")
+        # 執行的還是真的 systemctl，只拿掉回答裡的兩項（程式用的 PATH 先找 /usr/sbin）
+        self.jump.run("cat > /usr/sbin/systemctl; chmod 755 /usr/sbin/systemctl", input=f"""#!/bin/sh
+case "$*" in show*{unit}) /usr/bin/systemctl "$@" | grep -v -e ^TasksCurrent= -e ^ControlGroup= ;; *) exec /usr/bin/systemctl "$@" ;; esac
+""")
+        out = self.menu("3", "alice", "y", "")
+        real = self.jump.run(f"/usr/bin/systemctl show -p LoadState,ActiveState,MainPID,TasksCurrent,UnitFileState {unit}").split()
+        self.pending("回答不完整", out)
+        verify("說不能確認；程式真的還在，入口已經不收連線", f"查不到 {unit} 完整的狀態，不能確認" in out and "還有程式在等連線" not in out
+               and set(real) == {"LoadState=loaded", "ActiveState=failed", "MainPID=0", "TasksCurrent=1", "UnitFileState=static"}, f"{real}\n{out}")
+        verify("現場的核對也說核對不了，不說通過", f"不符  核對不了：systemctl show {unit} 的回答少了 TasksCurrent、ControlGroup" in (text := self.onsite("after", rc=1)), text)
+        self.jump.run("rm /usr/sbin/systemctl")
+        out = self.menu("3", "alice", "y", "")
+        verify("回答完整以後：看得出程式還在，還是沒有完成", f"{unit} 還在執行" in out and "✗ alice 還沒有完全移除" in out and self.record(), out)
+        self.jump.run(re.search(r"(?m)只結束這一個.*：sudo (systemctl kill .*)$", out)[1])
+        self.finish()
+        verify("照提示的指令結束它、再移除一次以後，逐項核對", "都通過" in self.onsite("after"))
+        self.alice_is_out()
+        self.bob_connects()
+        self.bob_never_noticed()
+
     def nokey(self):
         """授權的金鑰刪不掉（檔案設成不能改）。"""
         self.begin()
@@ -463,6 +491,8 @@ class Lab:
     def killed(self):
         """移除到一半，程式被強制結束，跳板機跟著斷電：授權沒有恢復，再執行一次就做完。"""
         self.begin()
+        # 驗收腳本的筆記是移除以前寫的，先落盤：要試的是移除的記錄經不經得起斷電，不是這份筆記（正式驗收是正常重新開機，筆記會在）
+        self.jump.run("sync /root/tp-removal-check.json")
         self.jump.run(f"mkdir -p /etc/systemd/system/tp-entry@{A}.service.d; printf '[Service]\\nKillSignal=SIGCONT\\nSendSIGKILL=no\\nTimeoutStopSec=60\\n'"
                       f" > /etc/systemd/system/tp-entry@{A}.service.d/lab.conf; systemctl daemon-reload")
         # 停在 systemctl stop 那裡等（停 socket 時，systemd 要先等 service 停好）：這時強制結束，馬上斷電
@@ -512,7 +542,7 @@ class Lab:
         self.bob_never_noticed()
 
 
-SCENARIOS = ("steps", "refuse", "stuck", "nokey", "arriving", "killed", "older")
+SCENARIOS = ("steps", "refuse", "stuck", "unsure", "nokey", "arriving", "killed", "older")
 
 
 def main():

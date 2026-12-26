@@ -4,7 +4,10 @@
 Simulated: systemd, the logins (ps, ss, journal, kill) and the reboot are a table in this file, no root and no real service.
 setup-relay.sh, the key file, the saved state and sshd -t/-T are real. The same scenarios with a real systemd, OpenSSH and
 reboot are in removal_vm.py (virtual machines) and removal_onsite.py (on site)."""
+import contextlib
 import importlib.util
+import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -72,18 +75,24 @@ class Host(direct.Machine):
             port = int(unit.split("@")[1].split(".")[0])
             self.logins = [x for x in self.logins if not (x["entry"] == port and x["channel"])]
 
+    def show(self, cmd, how):
+        """systemctl show。how：回答裡少了哪幾項，或 error（指令失敗）、empty（什麼都沒有回答）。"""
+        if how in ("error", "empty"):
+            return done(cmd, *((1, "", "Failed to connect to bus") if how == "error" else (0, "")))
+        said = dict(x.split("=", 1) for x in super().answer("systemctl", cmd).stdout.splitlines())
+        if cmd[-1] in self.left:                # 停不下來的：單元記成 failed、MainPID 是 0，程式還在它的 cgroup 裡
+            said.update(ActiveState="failed", TasksCurrent="3", ControlGroup=f"/system.slice/{cmd[-1]}")
+        return done(cmd, 0, "".join(f"{k}={v}\n" for k, v in said.items() if k not in (how or ())))
+
     def answer(self, name, cmd):
-        if name == "systemctl" and "tp-tunnel@" in cmd[-1] and self.faults.get((cmd[1], "tunnel")):
-            return done(cmd, *((1, "", "Failed to stop: Operation refused.") if self.faults[cmd[1], "tunnel"] == "refuse" else (0,)))
+        if name == "systemctl" and "tp-tunnel@" in cmd[-1] and (how := self.faults.get((cmd[1], "tunnel"))):
+            if cmd[1] == "show":
+                return self.show(cmd, how)
+            return done(cmd, *((1, "", "Failed to stop: Operation refused.") if how == "refuse" else (0,)))
         if name == "systemctl" and "tp-entry@" in cmd[-1] and cmd[1] in ("show", "stop", "disable", "is-active"):
             verb, units = cmd[1], [x for x in cmd[2:] if x.startswith("tp-entry@")]
             if verb == "show":
-                u, how = units[-1], self.faults.get(("show", cmd[-1].rsplit(".", 1)[1])) if str(A) in cmd[-1] else None
-                if how:
-                    return done(cmd, *((1, "", "Failed to connect to bus") if how == "error" else (0, "")))
-                r = super().answer(name, cmd)
-                return done(cmd, 0, r.stdout.replace("ActiveState=inactive", "ActiveState=failed\nMainPID=0\nTasksCurrent=3")
-                            if u in self.left else r.stdout + "MainPID=0\nTasksCurrent=[not set]\nControlGroup=\n")
+                return self.show(cmd, self.faults.get(("show", cmd[-1].rsplit(".", 1)[1])) if str(A) in cmd[-1] else None)
             if verb == "is-active":
                 return super().answer(name, cmd)
             rc = 0
@@ -123,7 +132,7 @@ class Host(direct.Machine):
             return done(cmd, 0, "\n".join(rows) + "\n")
         if name == "journalctl" and "_UID=0" in cmd:
             asked = {x[5:] for x in cmd if x.startswith("_PID=")}
-            return done(cmd, 0, "".join(json.dumps(x) + "\n" for x in self.journal_lines if x["_PID"] in asked))
+            return done(cmd, 0, "".join(json.dumps(x) + "\n" for x in self.journal_lines if not asked or x["_PID"] in asked))
         if name == "kill":
             if not (self.faults.get("kill") == "TERM" and cmd[1] == "-TERM" or self.faults.get("kill") == "all"):
                 self.logins = [x for x in self.logins if x["pid"] != cmd[2]]
@@ -249,6 +258,7 @@ class Removal(unittest.TestCase):
         self.assertNotIn("one", j.m.load_state()["users"])
         self.assertEqual(j.keys(), ["two"])
         self.assertEqual([x for x in j.active if str(A) in x] + [x for x in j.logins if x["name"] == "one"], [])
+        self.assertFalse(j.left, "說已完全移除，程式其實還在")
         self.assertFalse(j.wants(f"tp-entry@{A}.socket").is_symlink())
         self.assertEqual([p for p in tree(j.root/"etc") if str(A) in p or p.endswith("/one")], [])
 
@@ -325,6 +335,61 @@ class Removal(unittest.TestCase):
                 j.faults = {}
                 self.is_gone(*self.remove())
 
+    def test_state_is_incomplete(self):
+        """問題 6.1：systemctl show 說成功，回答卻少了幾項，看不出還有沒有程式。不說移除完成，記錄、設定和入口埠都留著，撤銷的授權不回來；再做一次也一樣。
+        回答完整以後照實際的狀態：程式還在就還是沒有完成，結束了就接著做完。"""
+        both = ("TasksCurrent", "ControlGroup")
+        for kind, lost, stuck in (("service", both, True), ("service", both, False), ("service", both[:1], True), ("service", both[:1], False),
+                                  ("service", both[1:], False), ("service", ("MainPID",), False), ("service", ("MainPID", *both), True),
+                                  *((k, (x,), False) for k in ("service", "socket") for x in ("LoadState", "ActiveState", "UnitFileState"))):
+            with self.subTest(kind=kind, lost=lost, stuck=stuck):       # stuck：程式真的還在，單元記成 failed、MainPID 是 0
+                j, c = self.new()
+                j.faults = {("show", kind): lost, **({("stop", "service"): "stuck"} if stuck else {})}
+                for _ in range(2):
+                    out, why = self.remove()
+                    self.is_pending(out, why, True, False, True, None)
+                    self.assertIn(f"tp-entry@{A}.{kind} 還在執行" if stuck and set(both) - set(lost) else
+                                  f"查不到 tp-entry@{A}.{kind} 完整的狀態，不能確認", out)
+                    self.assertEqual((j.keys(), [x for x in j.logins if x["name"] == "one"]), (["two"], []))
+                    self.two_is_untouched()
+                j.faults = {}
+                if stuck:
+                    out, why = self.remove()
+                    self.is_pending(out, why, True, False, True, None)
+                    self.assertIn(f"tp-entry@{A}.service 還在執行", out)
+                    j.left = set()
+                self.is_gone(*self.remove())
+                self.two_is_untouched()
+
+    def test_a_socket_has_no_program_of_its_own(self):
+        """不能過度檢查：socket 沒有自己的程式，少了程式的那幾項，正常的移除照樣做得完；說還有程式的話，照樣不算停了。"""
+        for lost in (("TasksCurrent",), ("ControlGroup",), ("TasksCurrent", "ControlGroup")):
+            with self.subTest(lost=lost):
+                j, c = self.new()
+                j.faults = {("show", "socket"): lost}
+                self.is_gone(*self.remove())
+                self.two_is_untouched()
+        j, c = self.new()
+        j.faults, j.left = {("show", "socket"): ("ControlGroup",)}, {f"tp-entry@{A}.socket"}
+        out, why = self.remove()
+        self.is_pending(out, why, True, False, True, None)
+        self.assertIn(f"tp-entry@{A}.socket 還在執行", out)
+
+    def test_state_is_incomplete_after_a_reboot(self):
+        """狀態不完整、移除未完成的時候重新開機：授權沒有回來，入口埠不給別人；還是看不出來就還是沒有完成，回答完整以後做得完。"""
+        j, c = self.jump, self.jump.m
+        j.faults = {("stop", "service"): "stuck", ("show", "service"): ("TasksCurrent", "ControlGroup")}
+        self.is_pending(*self.remove(), True, False, True, None)
+        j.reboot()
+        j.faults = {("show", "service"): ("TasksCurrent", "ControlGroup")}          # 留下的程式隨著重新開機結束了，回答還是不完整
+        self.is_pending(*self.remove(), True, False, True, None)
+        self.assertEqual(j.keys(), ["two"])
+        self.assertIsNone(self.register("late", c.ssh_key(key()))[1])
+        self.assertIn(f"入口埠 {A}（容器埠 2222）還沒有清理完（one 的移除未完成），不能給別人用", self.grant("late", 2222)[1])
+        j.faults = {}
+        self.is_gone(*self.remove())
+        self.two_is_untouched(reboot=True)
+
     def test_revoke_fails(self):
         """授權的金鑰刪不掉，或指令說成功但金鑰還在：明確說沒有撤銷；入口照樣關、連線照樣中斷。"""
         for how in ("error", "silent"):
@@ -357,7 +422,8 @@ class Removal(unittest.TestCase):
         one, two = "tp-tunnel@one.service", "tp-tunnel@two.service"
         for faults, text in (({}, ""), ({("stop", "tunnel"): "refuse"}, f"{one} 還在執行（systemctl stop 結束碼 1"),
                              ({("stop", "tunnel"): "silent"}, f"{one} 還在執行"), ({("disable", "tunnel"): "refuse"}, f"{one} 重新開機後還會自己啟動"),
-                             ({("disable", "tunnel"): "silent"}, f"{one} 重新開機後還會自己啟動"), ({"port": True}, f"127.0.0.1:{A} 還有程式在等連線")):
+                             ({("disable", "tunnel"): "silent"}, f"{one} 重新開機後還會自己啟動"), ({"port": True}, f"127.0.0.1:{A} 還有程式在等連線"),
+                             ({("show", "tunnel"): "error"}, f"查不到 {one} 完整的狀態，不能確認")):
             with self.subTest(faults=faults):
                 j, c = self.new(switch=True, path=None)
                 j.faults = dict(faults)
@@ -669,7 +735,8 @@ class Removal(unittest.TestCase):
         faults = [{("stop", x): how} for x in ("socket", "service") for how in ("refuse", "silent")] + [
             {("stop", "service"): "stuck"}, {("disable", "socket"): "refuse"}, {("disable", "socket"): "silent"}, {"port": True}, {"ps": True},
             {"ss": True}, {"kill": "TERM"}, {"kill": "all"}, *({"revoke": how} for how in ("error", "silent", "late", "partly")),
-            *({("show", x): how} for x in ("socket", "service") for how in ("error", "empty")),
+            *({("show", x): how} for x in ("socket", "service") for how in ("error", "empty", ("TasksCurrent",), ("ControlGroup",), ("TasksCurrent", "ControlGroup"))),
+            {("stop", "service"): "stuck", ("show", "service"): ("TasksCurrent", "ControlGroup")},
             *({("systemctl", verb): how} for verb in ("stop", "disable") for how in ("timeout", "late")), {("systemctl", "show"): "timeout"}]
         first, last = map(int, os.environ.get("TP_REMOVAL_SEEDS", "0-15").split("-"))
 
@@ -1081,9 +1148,13 @@ class Removal(unittest.TestCase):
                 (show("loaded", "failed", 0, "[not set]", "", "static"), 0, False, False),
                 (show("loaded", "failed", 0, 3, group, "static"), 0, True, False),              # systemctl stop 說成功，程式還在
                 (show("loaded", "failed", 0, "[not set]", group, "static"), 0, True, False),
+                (show("loaded", "failed", 0, (1 << 64) - 1, group, "static"), 0, True, False),
+                (show("loaded", "inactive", 0, 1, group, "static"), 0, True, False),            # KillMode=process，或 reset-failed 以後：說停了，還有程式
                 (show("loaded", "failed", 812, "[not set]", "", "static"), 0, True, False),
                 (show("loaded", "deactivating", 0, "[not set]", "", "static"), 0, True, False),
                 (show("not-found", "inactive", 0, "[not set]", "", ""), 0, False, False),
+                (show("not-found", "failed", 0, 2, group, ""), 0, True, False),                 # 單元檔刪了，留下的程式還在
+                (show("not-found", "inactive", 0, 2, group, ""), 0, True, False),
                 (show("loaded", "inactive", 0, "[not set]", "", "disabled"), 1, None, None),    # 指令失敗，印了什麼都不算
                 (show("loaded", "", 0, "[not set]", "", "disabled"), 0, None, None),
                 (show("", "inactive", 0, "[not set]", "", "disabled"), 0, None, None),
@@ -1092,6 +1163,103 @@ class Removal(unittest.TestCase):
                 self.assertEqual((c.unit_running("tp-entry@9.service"), c.unit_at_boot("tp-entry@9.service")), (running, boot))
         with patch.object(c, "run", lambda cmd, **kw: done(cmd, 0, show("loaded", "inactive", 0, "[not set]", "", "disabled"))):
             self.assertEqual(self.jump.call(lambda: self.assertTrue(c.unit_at_boot(f"tp-entry@{A}.socket")))[1], None)   # 連結還在
+
+    def test_incomplete_answers(self):
+        """問題 6.1：service 少了一項，或看不懂，就是不知道，不能當成 0。socket 沒有自己的程式，systemd 說沒有這個單元、也沒有在執行的也沒有：
+        這兩種不用回答程式的那三項。已經回答的看得出還有程式的話，不管哪一種、少了別的什麼，都是還在執行。"""
+        c, stopped = self.jump.m, dict(MainPID="0", TasksCurrent="[not set]", ControlGroup="")
+
+        def running(unit, **said):
+            with patch.object(c, "run", lambda cmd, **kw: done(cmd, 0, "".join(f"{k}={v}\n" for k, v in said.items()))):
+                state, now = c.unit_state(unit), c.unit_running(unit)
+            self.assertEqual(state is None, now is None)
+            return now
+        self.assertIsNone(running(f"tp-entry@{A}.service", LoadState="loaded", ActiveState="failed", MainPID=0, UnitFileState="static"))
+        for load in ("loaded", "not-found"):
+            for lost in ("LoadState", "ActiveState", "UnitFileState"):          # 這三項在哪一種單元都要有
+                said = dict(LoadState=load, ActiveState="inactive", UnitFileState="", **stopped)
+                self.assertFalse(running(f"tp-entry@{A}.service", **said))
+                said.pop(lost)
+                self.assertIsNone(running(f"tp-entry@{A}.service", **said), (load, lost))
+        for unit, load, active in itertools.product((f"tp-entry@{A}.service", f"tp-entry@{A}.socket", "tp-tunnel@one.service"),
+                                                    ("loaded", "masked", "not-found"), ("inactive", "failed", "active")):
+            for lost in (x for n in range(len(stopped) + 1) for x in itertools.combinations(stopped, n)):
+                said = dict(LoadState=load, ActiveState=active, UnitFileState="", **{k: v for k, v in stopped.items() if k not in lost})
+                with self.subTest(unit=unit, said=said):
+                    self.assertIs(running(unit, **said), True if active == "active" else
+                                  False if not lost or unit.endswith(".socket") or (load, active) == ("not-found", "inactive") else None)
+                    for k, v in dict(MainPID="812", TasksCurrent="3", ControlGroup="/system.slice/x").items():
+                        self.assertIs(running(unit, **{**said, k: v}), True, k)
+        for k, v in (("MainPID", ""), ("MainPID", "[not set]"), ("TasksCurrent", ""), ("TasksCurrent", "?"), ("TasksCurrent", "-1")):
+            for unit in (f"tp-entry@{A}.service", f"tp-entry@{A}.socket"):      # 看不懂的，哪一種都不當成 0
+                self.assertIsNone(running(unit, **{**dict(LoadState="loaded", ActiveState="failed", UnitFileState="static"), **stopped, k: v}), (unit, k, v))
+
+    @unittest.skipUnless(os.path.isdir("/run/systemd/system"), "這台沒有 systemd")
+    def test_real_systemctl(self):
+        """這台真的 systemctl show（只讀取狀態）：執行中的、停著的和沒有的單元都判斷得出來，不會因為少了一項就說查不到；替身回答的幾項和它一樣。"""
+        c, asked = self.jump.m, []
+
+        def real(cmd, **kw):
+            asked.append(cmd)
+            return subprocess.run(cmd, capture_output=True, text=True)
+        with patch.object(c, "run", real):
+            for unit, on, known in (("systemd-journald.service", True, True), ("systemd-journald.socket", True, True), ("emergency.service", False, True),
+                                    ("tp-none@9.service", False, False), ("tp-none@9.socket", False, False)):
+                with self.subTest(unit=unit):
+                    self.assertIs(c.unit_running(unit), on)
+                    said, ours = (dict(x.split("=", 1) for x in text.splitlines()) for text in (real(asked[-1]).stdout, direct.shown(asked[-1], on, known)))
+                    self.assertEqual(said if not known else said.keys(), ours if not known else ours.keys())
+
+    def onsite(self):
+        """現場驗收腳本 removal_onsite.py，看的是這裡模擬的跳板機。回傳一個函式：執行其中一步，回傳不符或核對不了的項目。"""
+        spec = importlib.util.spec_from_file_location("onsite", Path(__file__).with_name("removal_onsite.py"))
+        m, j = importlib.util.module_from_spec(spec), self.jump
+        spec.loader.exec_module(m)
+        m.STATE, m.SAVED, m.KEYS, m.ENTRY_DIR = (str(j.path(x)) for x in (
+            "/var/lib/tp-gpu-setup/jump.json", "/saved.json", "/etc/ssh/tp-relay/authorized_keys", "/etc/tp-entry"))
+
+        def out(*cmd):
+            r = j.answer(cmd[0], list(cmd))
+            return r.stdout.replace(f"for {direct.USER} ", "for tp-relay ") if not r.returncode else sys.exit("不符  核對不了")
+        m.out, m.refused = out, lambda port: j.m.entry_closed(port)
+        m.started = lambda pid: "1" if pid in {"77", *(x["pid"] for x in j.logins)} else None
+        m.of, m.my_login = lambda account: {"77": "1"}, dict            # 直連的連線一直都在；管理員在主控臺
+
+        def step(name, *more):
+            m.FAILED.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    getattr(m, name)("one", "two", *more)
+                except SystemExit as e:
+                    return str(e)
+            return "；".join(m.FAILED)
+        return step
+
+    def test_onsite_script(self):
+        """現場驗收腳本：正常移除以後每一項都通過。systemctl show 少了哪一項就說核對不了，不能當成 0；留下了程式就說不符。"""
+        j, step, unit = self.jump, self.onsite(), f"tp-entry@{A}.service"
+        self.assertEqual(step("before"), "")
+        self.assertIn("已有的連線", step("after", False))                  # 還沒有移除
+        self.is_gone(*self.remove())
+        self.assertEqual(step("after", False), "")
+        for kind, fields in (("service", ("ActiveState", "UnitFileState", "MainPID", "TasksCurrent", "ControlGroup")), ("socket", ("ActiveState", "UnitFileState"))):
+            for lost in (*((x,) for x in fields), fields[-2:]):
+                j.faults = {("show", kind): lost}
+                self.assertEqual(step("after", False), f"不符  核對不了：systemctl show tp-entry@{A}.{kind} 的回答少了 {'、'.join(lost)}")
+        j.faults = {("show", "socket"): ("MainPID", "TasksCurrent", "ControlGroup")}
+        self.assertEqual(step("after", False), "")                          # socket 沒有自己的程式，不問這幾項
+        j.faults, j.left = {}, {unit}
+        self.assertEqual(step("after", False), f"個人入口：{unit} 停了，開機時不會啟動")
+        j.left, real = set(), j.show
+        for change, stopped in ((dict(TasksCurrent="[not set]", ControlGroup="/system.slice/x"), False), (dict(TasksCurrent=""), False), (dict(MainPID="812"), False),
+                                (dict(MainPID=""), False), (dict(TasksCurrent="0", ControlGroup="/system.slice/x"), True)):
+
+            def show(cmd, how):
+                said = dict(x.split("=", 1) for x in real(cmd, how).stdout.splitlines())
+                return done(cmd, 0, "".join(f"{k}={v}\n" for k, v in {**said, **(change if cmd[-1] == unit else {})}.items()))
+            with self.subTest(change=change), patch.object(j, "show", show):
+                self.assertEqual(step("after", False), "" if stopped else f"個人入口：{unit} 停了，開機時不會啟動")
+        self.assertEqual(step("after", False), "")
 
     def test_closed_port_is_checked_for_real(self):
         """入口有沒有在收連線，用真的埠：有人在等就不算關了，連線排隊排滿也一樣；沒有人在等才算。"""
@@ -1311,8 +1479,10 @@ class Removal(unittest.TestCase):
                 return j.call(lambda: c.grant_direct(st, "new", st["users"]["new"], data, A), *(() if st.get("busy") else ("y",)))
         st["busy"] = True
         self.assertIn("未變更現有服務", grant()[1])
-        st.pop("busy")
         j.off(f"tp-entry@{A}.service")
+        j.faults = {("show", "service"): ("TasksCurrent", "ControlGroup")}      # 停了，但是看不出有沒有留下程式：也不給別人用
+        self.assertIn("未變更現有服務", grant()[1])
+        st.pop("busy")
         j.faults = {("stop", "socket"): "refuse"}
         out, why = grant()
         self.assertIn("沒有通到 new 的容器", why)

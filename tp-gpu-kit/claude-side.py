@@ -1804,25 +1804,31 @@ def systemctl(*args):
 
 
 def unit_state(unit):
-    """systemd 記的實際狀態（systemctl show 的幾項）；查不到，或答案不完整時是 None。"""
+    """systemd 記的實際狀態：systemctl show 的幾項，加上 running（還在執行，或還有留下的程式）。查不到，或看不出來時是 None。
+    程式停不下來、systemd 等到逾時的時候，systemctl stop 照樣回報成功，單元記成 failed、MainPID 是 0，程式卻還在：所以也看單元裡還有沒有程式。
+    有一項說有就是有；說沒有的，要每一項都回答了才算：少了一項是不知道，不能當成 0。
+    沒有自己的程式的，不用回答程式的那三項：socket（轉送的程式在它的 service 裡），和 systemd 說沒有、也沒有在執行的單元。"""
     try:
         r = run(["systemctl", "show", "-p", "LoadState,ActiveState,MainPID,TasksCurrent,ControlGroup,UnitFileState", unit],
                 check=False, capture=True, show=False, timeout=30)
     except Fail:
         return None
     v = dict(x.split("=", 1) for x in (r.stdout or "").splitlines() if "=" in x)
-    return v if r.returncode == 0 and v.get("LoadState") and v.get("ActiveState") and "UnitFileState" in v else None
+    if r.returncode or not v.get("LoadState") or not v.get("ActiveState") or "UnitFileState" not in v:
+        return None
+    if unit.endswith(".socket") or (v["LoadState"], v["ActiveState"]) == ("not-found", "inactive"):
+        v = {"MainPID": "0", "TasksCurrent": "[not set]", "ControlGroup": "", **v}      # 有回答的還是照回答的
+    pid, n, group = v.get("MainPID", ""), v.get("TasksCurrent", ""), v.get("ControlGroup")
+    left = n != "0" if n.isdigit() and int(n) < 1 << 63 else bool(group)    # 沒有在計數（[not set]，舊版是最大的數）時，看它的 cgroup 還在不在
+    v["running"] = v["ActiveState"] not in ("inactive", "failed") or pid.isdigit() and pid != "0" or left
+    whole = pid.isdigit() and (n.isdigit() or n == "[not set]") and group is not None
+    return v if v["running"] or whole else None
 
 
 def unit_running(unit):
-    """unit 還在執行嗎；查不到時是 None。程式停不下來、systemd 等到逾時的時候，systemctl stop 照樣回報成功，單元記成 failed、
-    MainPID 是 0，程式卻還在：所以也看單元裡還有沒有程式。"""
+    """unit 還在執行，或還有留下的程式嗎；查不到時是 None。"""
     s = unit_state(unit)
-    if not s:
-        return None
-    n = s.get("TasksCurrent", "")
-    left = 0 < int(n) < 1 << 63 if n.isdigit() else bool(s.get("ControlGroup"))
-    return s["ActiveState"] not in ("inactive", "failed") or s.get("MainPID", "0") != "0" or left
+    return s and s["running"]
 
 
 def unit_at_boot(unit):
@@ -1840,7 +1846,7 @@ def unit_off(verb, unit):
     said, now = systemctl(verb, unit), still(unit)
     if now is False and not said:
         return ""
-    return (f"查不到 {unit} 的狀態，不能確認" if now is None else f"{unit} {text}" if now else
+    return (f"查不到 {unit} 完整的狀態，不能確認" if now is None else f"{unit} {text}" if now else
             f"{unit} 的狀態已經對了，但是指令說失敗：再做一次確認") + (f"（{said}）" if said else "")
 
 

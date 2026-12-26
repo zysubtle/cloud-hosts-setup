@@ -64,7 +64,12 @@ def alive(saved):
 
 
 def unit(name):
-    return dict(x.split("=", 1) for x in out("systemctl", "show", "-p", "ActiveState,MainPID,TasksCurrent,UnitFileState", name).splitlines())
+    """systemd 記的狀態。少了哪一項就停下來，不能當成 0。程式的那三項只問 service：轉送的程式在那裡，socket 沒有自己的程式。"""
+    want = ["ActiveState", "UnitFileState"] + ["MainPID", "TasksCurrent", "ControlGroup"] * name.endswith(".service")
+    u = dict(x.split("=", 1) for x in out("systemctl", "show", "-p", ",".join(want), name).splitlines() if "=" in x)
+    if lost := [x for x in want if x not in u]:
+        sys.exit(f"不符  核對不了：systemctl show {name} 的回答少了 {'、'.join(lost)}")
+    return u
 
 
 def linked(port):
@@ -163,8 +168,10 @@ def after(gone, stay, rebooted):
     check(f"新連線的授權：tp-relay 的清單裡沒有 {gone} 的金鑰", not any(a["key"] in x or f"tp:{gone}" in x for x in key_lines()))
     for name in (f"tp-entry@{port}.socket", f"tp-entry@{port}.service"):
         u = unit(name)
-        check(f"個人入口：{name} 停了，開機時不會啟動", u["ActiveState"] in ("inactive", "failed") and u.get("MainPID", "0") == "0"
-              and u.get("TasksCurrent", "0") in ("0", "[not set]") and not u["UnitFileState"].startswith("enabled"), str(u))
+        none_left = name.endswith(".socket") or u["MainPID"] == "0" and (
+            u["TasksCurrent"] == "0" or u["TasksCurrent"] == "[not set]" and not u["ControlGroup"])     # 沒有在計數時，看它的 cgroup 還在不在
+        check(f"個人入口：{name} 停了，開機時不會啟動", u["ActiveState"] in ("inactive", "failed") and none_left
+              and not u["UnitFileState"].startswith("enabled"), str(u))
     check(f"個人入口：127.0.0.1:{port} 拒絕連線", refused(port))
     check(f"已有的連線：{gone} 原來的登入都結束了，沒有人連著他的入口", not alive(a["logins"]) and not linked(port))
     check(f"已有的連線：沒有任何登入用的是 {gone} 的金鑰", not (left := logged_in_with(a["key"])), f"還有 PID {'、'.join(sorted(left))}")

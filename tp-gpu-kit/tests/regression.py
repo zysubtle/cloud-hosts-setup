@@ -101,7 +101,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.5",
+            self.assertEqual(meta["release"], {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.6",
                                                "build": "R2.2.4"}.get(role, "R2.2.2"))
             # R2.3.0：直連只放進跳板包和 GPU 包；Switch、build、Claude 包和以前的相同，不認得兩個新代碼
             script = "claude-side.py" if role in ("jump", "claude") else "gpu-side.py"

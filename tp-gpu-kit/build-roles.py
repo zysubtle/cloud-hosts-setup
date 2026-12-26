@@ -32,9 +32,9 @@ ROLES = {
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
 # GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles; R2.3.2 to
-# R2.3.4 change only the GPU role; R2.3.5 changes only the jump role. The Switch archive stays byte-for-byte identical to
-# R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6, the GPU archive to R2.3.4.
-RELEASE = {role: {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.5", "build": "R2.2.4"}.get(role, "R2.2.2")
+# R2.3.4 change only the GPU role; R2.3.5 and R2.3.6 change only the jump role. The Switch archive stays byte-for-byte
+# identical to R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6, the GPU archive to R2.3.4.
+RELEASE = {role: {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.6", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -134,6 +134,15 @@ CARDS = {
 3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
 
 選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
+
+## R2.3.6 的變動
+
+修正 R2.3.5 核對入口有沒有停掉時的一個漏洞：`systemctl show` 說成功、回答卻少了幾項（例如沒有 `TasksCurrent` 和 `ControlGroup`）時，以前把少的當成沒有，可能說「已完全移除」，程式其實還在。
+
+- 現在少了一項就是不能確認：標成「移除未完成」，授權照樣先撤銷，記錄、入口的設定和入口埠都留著，再選一次 3 會接著做。
+- 正常停掉的入口、沒有裝的單元（例如只走直連時的通道）照樣移除得完。移除的步驟和其他核對都沒有改。
+
+已部署的跳板機，包括已經是 R2.3.5 的：獨立解壓這個包，執行上方指令一次，再選一次 5「檢查設定」：用 R2.3.5 移除同事時誤報、其實還留著的入口，它找得到，問過才關。現有的同事、通道、直連和代碼都不變，連線不會中斷。
 
 ## R2.3.5 的變動
 
@@ -480,6 +489,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.3.5 distribution: GPU R2.3.4, jump R2.3.5, Claude R2.2.6,"
+    print(f"Created {len(ROLES)} independent archives (R2.3.6 distribution: GPU R2.3.4, jump R2.3.6, Claude R2.2.6,"
           " build R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

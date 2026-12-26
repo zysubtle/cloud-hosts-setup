@@ -34,6 +34,16 @@ def done(cmd, rc=0, out="", err=""):
     return subprocess.CompletedProcess(cmd, rc, out, err)
 
 
+def shown(cmd, on, known=True, boot=False):
+    """systemctl show -p <問的幾項> <單元> 的回答，和真的 systemd 一樣（removal.py 的 test_real_systemctl 會核對）：問的每一項都回答，
+    沒有這個單元時也是，只是沒有值；只有 socket 沒有 MainPID。少印一項的替身，會讓「少了一項就當成沒有」的程式一直通過。"""
+    unit, sock = cmd[-1], cmd[-1].endswith(".socket")
+    said = {"LoadState": "loaded" if known else "not-found", "ActiveState": "active" if on else "inactive", "MainPID": 812 if on else 0,
+            "TasksCurrent": "[not set]" if not on else 0 if sock else 1, "ControlGroup": f"/system.slice/{unit}" if on else "",
+            "UnitFileState": "enabled" if boot else "disabled" if known else ""}
+    return "".join(f"{k}={v}\n" for k, v in said.items() if k in cmd[cmd.index("-p") + 1].split(",") and not (sock and k == "MainPID"))
+
+
 def tree(root):
     return {str(p.relative_to(root)): p.read_bytes() for p in Path(root).rglob("*") if p.is_file()}
 
@@ -98,8 +108,7 @@ class Machine:
                 return done(cmd, 0 if units[-1] in self.active else 3)
             if verb == "show":
                 on, known = units[-1] in self.active, self.path("/etc/systemd/system/" + re.sub(r"@.*(?=\.)", "@", units[-1])).exists()
-                return done(cmd, 0, f"LoadState={'loaded' if on or known else 'not-found'}\nActiveState={'active' if on else 'inactive'}\n"
-                            f"UnitFileState={'enabled' if self.wants(units[-1]).is_symlink() else 'disabled'}\n")
+                return done(cmd, 0, shown(cmd, on, on or known, self.wants(units[-1]).is_symlink()))
             if verb == "list-units":
                 return done(cmd, 0, "".join(f"{u} loaded active running x\n" for u in sorted(self.active) if u.startswith("tp-entry@")))
             assert "tp-direct-change.service" not in units, "這裡沒有換設定的服務：用 direct_change.py 的 Host"

@@ -211,8 +211,11 @@ class Rehearsal:
         """"systemctl show" for an entry or a tunnel: the state of the real process."""
         name=unit.split("@")[1].rsplit(".",1)[0]
         on=(self.entry("is-active",int(name)) if unit.startswith("tp-entry@") else self.tunnel("is-active",name))==0
-        return ("LoadState=loaded\nActiveState="+("active" if on else "inactive")+"\nUnitFileState="
-                +("enabled" if unit in self.enabled else "disabled")+"\n")
+        # every field the real one answers; a socket has no MainPID
+        return ("LoadState=loaded\nActiveState="+("active" if on else "inactive")
+                +("" if unit.endswith(".socket") else "\nMainPID="+("812" if on else "0"))
+                +"\nTasksCurrent="+("1" if on else "[not set]")+"\nControlGroup="+("/system.slice/"+unit if on else "")
+                +"\nUnitFileState="+("enabled" if unit in self.enabled else "disabled")+"\n")
 
     def entry(self,action,port):
         """tp-entry@<port>.socket, as systemd would run it from the unit and /etc/tp-entry/<port>.env"""
