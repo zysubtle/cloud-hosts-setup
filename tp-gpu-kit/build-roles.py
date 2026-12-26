@@ -31,10 +31,10 @@ ROLES = {
     "build": ["gpu-side.py"] + BASE,
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
-# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles; R2.3.2 and
-# R2.3.3 change only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4,
+# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles; R2.3.2 to
+# R2.3.4 change only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2, the build archive to R2.2.4,
 # the Claude archive to R2.2.6, the jump archive to R2.3.1.
-RELEASE = {role: {"gpu": "R2.3.3", "claude": "R2.2.6", "jump": "R2.3.1", "build": "R2.2.4"}.get(role, "R2.2.2")
+RELEASE = {role: {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.1", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -187,20 +187,29 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
 5. 在 VM 選 1 貼上跳板給的 `APPLY`。`GRANT`：走直連的直接交給跳板管理員，經 Switch 的先交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
 
+## R2.3.4 的變動
+
+補上 R2.3.3 缺的核對：直連的檔案都在、ssh 也讀得懂，但是**指到別的地方**的，也算不能用，要先補回來才能換。**用直連的請儘快換上，換好以前不要貼新的 `DIRECT`，也不要換金鑰。**
+
+- 現在照 ssh 自己讀到的逐項核對兩條連線：用哪一把私鑰（檔案裡也要是這一條的金鑰）、哪一個 `known_hosts`、怎樣核對主機金鑰、跳板機的位址、埠和帳號、每一個埠轉到哪裡。這台記下了直連碼時，每一項和 `known_hosts` 裡的主機金鑰都要和它一樣。R2.3.3 只看檔案完不完整：例如 `admin.conf` 指到不存在的私鑰時，貼上新的 `DIRECT` 照樣換，新的沒有連上就換不回來。
+- 不對的會說出是哪一個檔案、哪一項、應該是什麼。連著的連線不動；補回來以前不能換跳板機，也不能換金鑰。
+- 不會自動接受別的主機金鑰：`known_hosts` 和記下的不同時，先看跳板機現在用的是哪一把，是記下的那一把才補；不是的話先不補，請和跳板機的管理員核對指紋。
+- 第一次設定、原來的跳板機已經連不上時的做法和換金鑰，都和以前一樣。
+
+已部署的，宿主機和 VM 都換上這個包（兩邊要同一版）：
+
+1. 宿主機選 6。用 R2.3.2 或 R2.3.3 改過直連設定的，會列出「/srv/tp-vm/tp-direct-change.py 換成這一版」，回答 y；其他的會說不用做什麼。正在用的直連不會中斷；如果 R2.3.2 剛好停在一條連著新的、一條連著原來的，它會自己把那一條換回來。VM 選 12 會說不用做什麼。
+2. 宿主機再選 7，兩條都應該是「連上跳板機了」。列出不能用的檔案時，問「現在補回來？」按 Enter：只動列出的那幾個，不會斷線。私鑰補不回來：選 1 產生 `DKEY`，交給**現在這台**跳板機的管理員貼上。
+
+還有變更沒有結果時（選 7 會說），不要換回舊版的包。跳板機照用 R2.3.1 的包，同事和 Claude 伺服器都不用更新。步驟見 `手冊-GPU伺服器.md` 的「換設定時，連不上會自動換回來」和「設定檔或私鑰不見了、不能用時」。
+
 ## R2.3.3 的變動
 
-修正 R2.3.2 自動換回來的兩個問題。**用直連的請儘快換上，換好以前不要貼新的 `DIRECT`，也不要換金鑰。**
+修正 R2.3.2 自動換回來的兩個問題。
 
 - 換回來時，systemd 剛好有一次沒有接受重新啟動的要求，會一直停在一條連著新的、一條連著原來的跳板機，還顯示都連上了。現在每一條都要真的用該用的設定重新啟動過才算，沒有的話每 5 秒再要求一次，不會動到已經換好的另一條。選 7 和「檢查」看的是每一條實際連著哪一台。
 - 這台設定過直連，但是 `users.conf`、`admin.conf` 或 `tp-direct@.service` 不見了時，貼上新的 `DIRECT` 會被當成第一次設定：直接覆寫、重新啟動兩條還連著的連線，連不上也換不回來。現在直連的檔案（包括 `known_hosts` 和私鑰）有不見了、壞了，或帳號 `tp-direct` 讀不到的，會列出是哪幾個，連著的不動；先補回來，才能換跳板機或換金鑰。
 - 換金鑰：先確認這台換得了，才印出新的 `DKEY`。沒有印出來就是沒有換，照用原來的。
-
-已部署的，宿主機和 VM 都換上這個包（兩邊要同一版）：
-
-1. 宿主機選 6。用 R2.3.2 改過直連設定的，會列出「/srv/tp-vm/tp-direct-change.py 換成這一版」，回答 y；其他的會說不用做什麼。正在用的直連不會中斷；如果剛好停在上面第一個問題，它會自己把那一條換回來。VM 選 12 會說不用做什麼。
-2. 宿主機再選 7，兩條都應該是「連上跳板機了」。列出不能用的檔案時，問「現在補回來？」按 Enter：只動列出的那幾個，不會斷線。私鑰補不回來：選 1 產生 `DKEY`，交給**現在這台**跳板機的管理員貼上。
-
-還有變更沒有結果時（選 7 會說），不要換回舊版的包。跳板機照用 R2.3.1 的包，同事和 Claude 伺服器都不用更新。步驟見 `手冊-GPU伺服器.md` 的「換設定時，連不上會自動換回來」和「設定檔或私鑰不見了、不能用時」。
 
 ## R2.3.2 的變動
 
@@ -458,6 +467,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.3.3 distribution: GPU R2.3.3, jump R2.3.1, Claude R2.2.6,"
+    print(f"Created {len(ROLES)} independent archives (R2.3.4 distribution: GPU R2.3.4, jump R2.3.1, Claude R2.2.6,"
           " build R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")

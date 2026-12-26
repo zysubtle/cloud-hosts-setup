@@ -49,8 +49,31 @@ DAMAGE = {"users.conf": ["users.conf"], "admin.conf": ["admin.conf"], "known_hos
           "known_hosts only for root": ["!0:0:600 known_hosts"], "users.key put back by root": ["!0:0:600 users.key"],
           "admin.key open to others": ["!990:990:640 admin.key"], "the folder": ["!0:0:750 /etc/tp-direct/"],
           "all kinds": ["admin.conf", "? users.conf", "!0:0:640 known_hosts", "!0:0:600 admin.key"]}
-WHY = {"": "不見了", "~": "不完整", "-": "不完整", "?": "ssh 讀不懂（line", "!": "擁有者或權限不對"}
-LOST_KEYS = {"users.key": ["users.key"], "admin.key": ["admin.key"], "both keys": ["users.key", "admin.key"], "half of users.key": ["~users.key"]}
+# 檔案都在、ssh 也讀得懂，但是指到別的地方，斷線以後連不回來（R2.3.4 起）。前三個是 R2.3.3 獨立複審回報的
+NO_KEY, WRONG_KEY, WRONG_HOST = ["=/admin.key>/gone.key admin.conf"], ["=/admin.key>/users.key admin.conf"], ["*known_hosts"]
+ASTRAY = {"a key that is not there": NO_KEY, "the key of the other connection": WRONG_KEY, "another host key": WRONG_HOST,
+          "users.conf with the other key": ["=/users.key>/admin.key users.conf"],
+          "a second key": ["=IdentitiesOnly yes>identityfile /etc/tp-direct/other.key admin.conf"],
+          "another known_hosts": ["=/known_hosts>/known_hosts.old users.conf"],
+          "another alias": ["=HostKeyAlias tp-jump>HostKeyAlias jump admin.conf"],
+          "new host keys accepted": ["=StrictHostKeyChecking yes>StrictHostKeyChecking accept-new users.conf"],
+          "host keys from elsewhere": ["=GlobalKnownHostsFile /dev/null>GlobalKnownHostsFile /etc/ssh/ssh_known_hosts admin.conf"],
+          "another name in known_hosts": ["=tp-jump>jump known_hosts"], "ports that may fail": ["=ExitOnForwardFailure yes>ExitOnForwardFailure no users.conf"],
+          "another address": [f"=HostName {JUMP}>HostName {OTHER} admin.conf"],
+          "another SSH port": ["=Port 22>Port 2200 users.conf"], "another account": ["=User tp-direct>User tp-other admin.conf"],
+          "another container": ["=172.31.251.2:2230>172.31.251.2:2231 users.conf"],
+          "another port on the jump host": ["=127.0.0.1:26230>127.0.0.1:26330 users.conf"],
+          "not this host's sshd": ["=127.0.0.1:22>127.0.0.1:2200 admin.conf"],
+          "a service that may not connect": [f"=IPAddressAllow={JUMP}>IPAddressAllow={OTHER} {UNIT}"],
+          "a service with other settings": [f"=-F /etc/tp-direct/%i.conf>-F /etc/tp-direct/%i.old {UNIT}"]}
+# 這幾個和別的檔案沒有矛盾，只有和記下的直連碼比才看得出來
+ONLY_THE_RECORD = {"another host key": WRONG_HOST, "the administrators' port": ["=127.0.0.1:26022>127.0.0.1:26023 admin.conf"],
+                   "another jump host": [*(f"=HostName {JUMP}>HostName {OTHER} {x}" for x in ("users.conf", "admin.conf")),
+                                         f"=IPAddressAllow={JUMP}>IPAddressAllow={OTHER} {UNIT}", "*known_hosts"]}
+WHY = {"": "不見了", "~": "不完整", "-": "不完整", "?": "ssh 讀不懂（line", "!": "擁有者或權限不對", "=": "內容不對，",
+       "*": "主機金鑰和這台記下的直連碼不同，", "@": "是另一條連線的"}
+LOST_KEYS = {"users.key": ["users.key"], "admin.key": ["admin.key"], "both keys": ["users.key", "admin.key"], "half of users.key": ["~users.key"],
+             "admin.key is users.key": ["@users.key admin.key"], "each has the other's key": ["@admin.key users.key", "@users.key admin.key"]}
 
 
 class Killed(BaseException):
@@ -90,6 +113,7 @@ class World:
         self.nameless = False   # systemctl show 沒有 InvocationID
         self.torn = False       # 這個測試弄丟了設定檔：服務啟動時讀不到，算連不上（平常不應該發生，直接當成錯誤）
         self.blind = False      # ss 看不出連著哪一台
+        self.fds = (3, 5)       # ssh 的連線的編號：到跳板機的，和轉送進來以後再連出去的
         self.runs, self.needless = 0, []    # needless：重新啟動了本來就用著現在這組設定、連著的連線：(時間, 服務)
         self.full = 0           # 磁碟滿了，到這個時間為止
         self.ups = []           # 每一次連上：(時間, 服務)
@@ -179,8 +203,9 @@ class World:
             if not self.readable(p) or p == key and (mode, owner) != (0o600, (TP, TP)):
                 raise PermissionError(errno.EACCES, f"Can't open user config file: Permission denied ({owner}, {mode:o})", str(p))
         return dict(host=get("HostName")[0], port=int(get("Port")[0]), pub=self.pub(key), kind=kind,
-                    hostkey=hosts.read_text().removeprefix("tp-jump ").strip(),
+                    hostkey=hosts.read_text().removeprefix(get("HostKeyAlias")[0] + " ").strip(),
                     listen=[int(x.split()[0].rsplit(":", 1)[1]) for x in get("RemoteForward")],
+                    to=[x.split()[1] for x in get("RemoteForward")],
                     allowed=re.search(r"^IPAddressAllow=(.*)$", text, re.M)[1].split())
 
     def outcome(self, name, s=None):
@@ -191,12 +216,13 @@ class World:
             return 15, f"error: ssh: connect to host {s['host']} port {s['port']}: Connection timed out", s
         if jump.hostkey != s["hostkey"]:
             return 1, "fatal: Host key verification failed.", s
-        if jump.keys.get(s["kind"]) != s["pub"]:
+        if s["pub"] not in jump.keys.values():
             jump.refusals += 1                          # MaxAuthTries 1 的 sshd 是第一種；兩種 ssh 都會寫
             return 1, (f"error: Received disconnect from {s['host']} port {s['port']}:2: Too many authentication failures\n"
                        f"Disconnected from {s['host']} port {s['port']}" if jump.refusals % 2 == 0 else
                        f"fatal: tp-direct@{s['host']}: Permission denied (publickey)."), s
-        taken = [p for p in s["listen"] if jump.ports.get(p) not in (None, name)]
+        # 另一條連線的金鑰登入得了，但是不准開這一條的埠（permitlisten），看起來和埠被佔用一樣
+        taken = [p for p in s["listen"] if jump.ports.get(p) not in (None, name) or jump.keys.get(s["kind"]) != s["pub"]]
         if taken:
             return 1, f"fatal: Error: remote port forwarding failed for listen port {taken[0]}", s
         return 1, None, s
@@ -275,13 +301,13 @@ class World:
         return 1000 + int(u.run, 16) if u.state == "active" else 0
 
     def sockets(self):
-        """ss -Htnp state established：連到跳板機的，和從跳板機轉送進來、再連到 VM 或這台 sshd 的。"""
+        """ss -Htnp state established：連到跳板機的（ssh 最先開的），和從跳板機轉送進來、再連到 VM 或這台 sshd 的。"""
         rows = []
-        for n, to in zip(LINKS, ("172.31.251.2:2222", "127.0.0.1:22")):
+        for n in LINKS:
             if self.pid(n) and not self.blind:
                 s = self.units[n].used
-                rows += [f"0      0      192.168.50.4:50{i}  {x}  users:((\"ssh\",pid={self.pid(n)},fd={3 + i}))"
-                         for i, x in enumerate((to, f"{s['host']}:{s['port']}"))]
+                rows += [f"0      0      192.168.50.4:50{fd}  {x}  users:((\"ssh\",pid={self.pid(n)},fd={fd}))"
+                         for fd, x in ((self.fds[1], s["to"][0]), (self.fds[0], f"{s['host']}:{s['port']}"))]
         return "".join(x + "\n" for x in rows)
 
     # -- systemd --
@@ -590,6 +616,11 @@ class Change(unittest.TestCase):
     def agree(self, code):
         """貼上直連碼，其他問什麼都答應。"""
         return self.h.call(lambda: self.h.m.direct_connect(self.st), lambda prompt: code if "貼上直連碼" in prompt else "y")
+
+    def checked(self):
+        """腳本說直連的檔案齊不齊全、對不對得上（用這台測試用的 sshd 設定）。"""
+        with patch.dict(os.environ, self.h.env):
+            return self.h.m.direct_check(self.st)
 
     def files(self):
         """正在用的設定、金鑰和服務。"""
@@ -993,26 +1024,30 @@ class Change(unittest.TestCase):
 
     def test_newer_code_after_the_last_step(self):
         """上一次的兩條都連上了，停在收尾的時候又交來一次：先收尾。之後換不成的話，回到剛換好的那一組，不是更早的。"""
-        h, g, w = self.site(switch_off=True)
-        w.jumps[(JUMP, 2200)] = self.a
-        c = w.jumps[("100.64.3.50", 22)] = Jump(support.key(), self.keys())
-        c.ports, h.auto = {26022: "something else"}, False
+        for record in (False, True):            # 腳本知道更早的那一組時，也不拿它來核對剛換好的這一組
+            with self.subTest(record=record):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                w.jumps[(JUMP, 2200)] = self.a
+                c = w.jumps[("100.64.3.50", 22)] = Jump(support.key(), self.keys())
+                c.ports, h.auto = {26022: "something else"}, False
 
-        def stop():
-            rec = self.d/"change.json"
-            if rec.exists() and '"phase": "keep"' in rec.read_text():
-                raise Killed
-        with patch.object(g, "direct_follow", lambda ident: "same"):
-            self.paste(JUMP, 2200, "y")
-            w.watch = stop
-            self.assertRaises(Killed, w.run)
-            w.watch = lambda: None
-            self.assertIn("等它做完再", h.call(lambda: g.direct_connect(self.st))[1])
-            j = g.code_decode(self.code("100.64.3.50", 22), "DIRECT")[1]
-            self.assertIsNone(h.call(lambda: g.direct_request(g.direct_texts(j), j))[1])
-        self.assertTrue(w.run())
-        self.assertEqual((self.result(), w.up(), [w.units[n].used["port"] for n in LINKS]), ("back", ["users", "admin"], [2200, 2200]))
-        self.clean()
+                def stop():
+                    rec = self.d/"change.json"
+                    if rec.exists() and '"phase": "keep"' in rec.read_text():
+                        raise Killed
+                with patch.object(g, "direct_follow", lambda ident: "same"):
+                    self.paste(JUMP, 2200, "y")
+                    w.watch = stop
+                    self.assertRaises(Killed, w.run)
+                    w.watch = lambda: None
+                    self.assertIn("等它做完再", h.call(lambda: g.direct_connect(self.st))[1])
+                    j = g.code_decode(self.code("100.64.3.50", 22), "DIRECT")[1]
+                    self.assertIsNone(h.call(lambda: g.direct_request(
+                        g.direct_texts(j), j, **({"trust": self.st["direct"]["jump"]} if record else {})))[1])
+                self.assertTrue(w.run())
+                self.assertEqual((self.result(), w.up(), [w.units[n].used["port"] for n in LINKS]), ("back", ["users", "admin"], [2200, 2200]))
+                self.clean()
 
     def test_not_in_the_middle_of_a_change(self):
         """兩條都連上了，但是還沒維持夠久：還不算換好，不能停用 Switch 的入口。這台的 sshd 沒有在等連線時不開始換。"""
@@ -1072,25 +1107,57 @@ class Change(unittest.TestCase):
 
     def test_newer_code_replaces_a_waiting_one(self):
         """兩組都連不上時可以再貼一個直連碼：以原來的設定為底，不是以那個連不上的為底。"""
-        h, g, w = self.site(switch_off=True)
-        before = self.files()
-        w.switch_off(self.a)
-        w.jumps[(OTHER, 22)] = Jump(support.key())
-        c = w.jumps[("100.64.3.50", 22)] = Jump(support.key())
-        h.patience = 130                                # 停在輪到新的設定時
-        out, why = self.paste(OTHER, 22, "y")
-        self.assertIn("現在沒有一組設定是兩條都連上的", out)
-        for answer, works in (("y", False), ("y", True)):
-            c.keys = self.keys() if works else {}
-            out, why = self.paste("100.64.3.50", 22, answer)
-            self.assertIsNone(why, out)
-            rec = json.loads((self.d/"change.json").read_text()) if (self.d/"change.json").exists() else {}
-            self.assertEqual(rec.get("from"), None if works else f"{JUMP}:22")
-            if not works:
-                self.assertEqual({p.name: p.read_bytes() for p in (self.d/"old").iterdir()},
-                                 {"users.conf": before["users.conf"], "admin.conf": before["admin.conf"], "unit": before["unit"]})
-        self.assertEqual((self.result(), w.up(), w.units[LINKS[0]].jump), ("new", ["users", "admin"], c))
-        self.clean()
+        for record in (True, False):
+            with self.subTest(record=record):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                if not record:
+                    self.st["direct"].pop("jump")
+                before = self.files()
+                w.switch_off(self.a)
+                w.jumps[(OTHER, 22)] = Jump(support.key())
+                c = w.jumps[("100.64.3.50", 22)] = Jump(support.key())
+                h.patience = 130                                # 停在輪到新的設定時
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertIn("現在沒有一組設定是兩條都連上的", out)
+                for answer, works in (("y", False), ("y", True)):
+                    c.keys = self.keys() if works else {}
+                    out, why = self.paste("100.64.3.50", 22, answer)
+                    self.assertIsNone(why, out)
+                    rec = json.loads((self.d/"change.json").read_text()) if (self.d/"change.json").exists() else {}
+                    self.assertEqual(rec.get("from"), None if works else f"{JUMP}:22")
+                    if not works:
+                        self.assertEqual({p.name: p.read_bytes() for p in (self.d/"old").iterdir()},
+                                         {"users.conf": before["users.conf"], "admin.conf": before["admin.conf"], "unit": before["unit"]})
+                self.assertEqual((self.result(), w.up(), w.units[LINKS[0]].jump), ("new", ["users", "admin"], c))
+                self.clean()
+
+    def test_newer_code_after_the_original_is_gone(self):
+        """換的時候原來的跳板機也不見了，正在試的是新的那一組：再貼一個直連碼時照最初的設定核對，不是照檔案裡現在這一組的，所以換得過去。
+        returns：這時原來的跳板機又好了，先連回去，再換。"""
+        for record, returns in itertools.product((True, False), repeat=2):
+            with self.subTest(record=record, returns=returns):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                if not record:
+                    self.st["direct"].pop("jump")
+                b, c = Jump(support.key(), self.keys()), Jump(support.key(), self.keys())
+                w.jumps.update({(OTHER, 22): b, ("100.64.3.50", 22): c})
+                b.ports = {26222: "something else"}
+
+                def look():
+                    rec = json.loads((self.d/"change.json").read_text())
+                    w.limit = w.now if (rec["phase"], rec["side"]) == ("wait", "new") else w.limit
+                    w.at(1, look)
+                w.at(1, look)
+                w.at(20, lambda: w.switch_off(self.a))
+                self.paste(OTHER, 22, "y")
+                rec, w.events = json.loads((self.d/"change.json").read_text()), []
+                self.assertEqual((rec["phase"], rec["side"], rec["was"]), ("wait", "new", [*KINDS]))
+                self.a.up = returns
+                out, why = self.paste("100.64.3.50", 22, "y")
+                self.assertEqual((why, self.result(), w.where()), (None, "new", [c, c]), out)
+                self.clean()
 
     def test_session_gone(self):
         """腳本在交出去以後馬上停掉（SSH 連線斷了）：服務照樣做完，下次登入看得到結果。"""
@@ -1403,6 +1470,7 @@ class Change(unittest.TestCase):
                 if isinstance(works, str):
                     self.assertIn("✗ 沒有換。", out)
                     self.assertNotIn("都沒有動過", out)
+                    self.assertNotIn("指到別的地方", out)
                     self.assertEqual((w.where(), c.logins), ([self.b, self.a], 0), out)
                 if w.due():
                     self.assertTrue(w.run())
@@ -1546,23 +1614,27 @@ class Change(unittest.TestCase):
         self.clean()
 
     def test_program_checks_the_originals(self):
-        """換設定的程式自己也看一次：原來的設定、主機金鑰、單元檔或私鑰缺了，就換不回來，所以不換；連著的連線不動。"""
-        for f in ("users.conf", "admin.conf", "known_hosts", UNIT, "users.key", "admin.key"):
-            with self.subTest(f=f):
+        """換設定的程式自己也看一次：原來的設定、主機金鑰、單元檔或私鑰缺了，或指到別的地方，就換不回來，所以不換；連著的連線不動。"""
+        lost = {f: [f] for f in ("users.conf", "admin.conf", "known_hosts", UNIT, "users.key", "admin.key")}
+        for name, files in {**lost, **ASTRAY, **ONLY_THE_RECORD}.items():
+            said = "換了以後會換不回來" + ("，缺了" if name in lost else "")
+            with self.subTest(name=name):
                 shutil.rmtree(self.w/"gpu", ignore_errors=True)
                 h, g, w = self.site(switch_off=True)
                 b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
                 h.auto = False
                 with patch.object(g, "direct_follow", lambda ident: "same"):
                     self.paste(OTHER, 22, "y")
-                self.lose(f)                # 交出去以後才不見的
+                self.lose(*files)           # 交出去以後才不見的（或被改過的）
                 runs = self.runs()
                 self.assertTrue(w.run())
                 self.assertEqual((self.result(), self.runs(), w.where(), b.logins), ("same", runs, [self.a, self.a], 0))
-                self.assertIn("換了以後會換不回來，缺了：" + (f if "/" in f else f"/etc/tp-direct/{f}"),
-                              json.loads((self.d/"last.json").read_text())["log"][-1])
+                log = json.loads((self.d/"last.json").read_text())["log"][-1]
+                self.assertIn(f"{said}：/{self.part(files[0])[1].relative_to(h.root)}", log)
+                for f in files:
+                    self.assertIn(f"/{self.part(f)[1].relative_to(h.root)}", log)
                 self.assertIn(UNIT.rsplit("/", 1)[1], w.loaded)         # 沒有讓 systemd 忘記連著的那兩條
-                if f.endswith(".key"):
+                if name.endswith(".key"):
                     continue
                 # 只換金鑰也一樣：不換，也就不印出新的直連金鑰碼
                 shutil.rmtree(self.w/"gpu")
@@ -1571,16 +1643,130 @@ class Change(unittest.TestCase):
 
                 def answer(name, cmd):
                     if cmd[1:] == ["restart", CHANGE]:
-                        self.lose(f)
+                        self.lose(*files)
                     return real(name, cmd)
                 with patch.object(h, "answer", answer):
                     out, why = h.call(lambda: g.direct_begin(self.st), "", "y")
                 self.assertIn("沒有換金鑰，照用原來的", why)
-                self.assertIn("換了以後會換不回來，缺了：", out)
+                self.assertIn(f"{said}：", out)
                 self.assertEqual((self.dkey(out), self.result(), self.runs(), w.where()), (None, "same", runs, [self.a, self.a]))
                 self.assertFalse(list(self.d.glob("*.new")))
 
-    # ---- 設定過，但是檔案不完整 ----
+    def test_changed_while_the_script_asks(self):
+        """腳本檢查過以後，停在問題上的時候檔案才被改過（known_hosts 換成別的主機金鑰）：交給程式的是記下的直連碼說的，所以程式看得出來，不換。"""
+        h, g, w = self.damaged([])
+
+        def answer(prompt):
+            if re.search("改連到|換成新的？|執行？", prompt):
+                self.lose(*WRONG_HOST)
+                return "y"
+            return self.code(OTHER, 22) if "貼上直連碼" in prompt else ""
+        old = h.path(UNIT).read_text().replace("RestartSec=10", "RestartSec=30")
+        for name, act, unit in (("another code", g.direct_connect, None), ("new keys", g.direct_begin, None), ("new kit", g.gpu_kit, old)):
+            with self.subTest(name=name):
+                h, g, w = self.damaged([])
+                h.path(UNIT).write_text(unit or h.path(UNIT).read_text())
+                w.reload()
+                runs = self.runs()
+                with patch.object(g, "gpu_status"):
+                    out, why = h.call(lambda: getattr(g, act.__name__)(self.st), answer)
+                self.assertIn("✗ 沒有換。原來的設定和連線都沒有動過。原來的設定指到別的地方", out)
+                self.assertIn(f"/etc/tp-direct/known_hosts 裡不是 {JUMP}:22 的主機金鑰", out)
+                self.assertEqual((self.result(), self.runs(), self.b.logins, self.dkey(out)), ("same", runs, 0, None))
+
+    def test_two_host_keys(self):
+        """known_hosts 裡有兩把主機金鑰，ssh 哪一把都接受：只能有一把。沒有記下直連碼時也說得出來。"""
+        for record in (True, False):
+            with self.subTest(record=record):
+                h, g, w = self.damaged([])
+                if not record:
+                    self.st["direct"].pop("jump")
+                (self.d/"known_hosts").write_text((self.d/"known_hosts").read_text() + f"tp-jump {support.key()}\n")
+                how, bad, lost = self.checked()
+                self.assertEqual((how, list(bad), lost), ("broken", ["known_hosts"], []))
+                self.assertIn("主機金鑰和這台記下的直連碼不同" if record else "有 2 把主機金鑰", bad["known_hosts"])
+                runs = self.runs()
+                out, why = h.call(lambda: g.direct_connect(self.st), "", "") if record else self.agree(self.code(JUMP, 22))
+                self.assertEqual((why, self.files(), self.runs(), self.checked()[0]), (None, self.whole, runs, "ready"), out)
+
+    def test_record_of_another_jump(self):
+        """這台記下的是別台的（以前的），設定檔和連線都是現在這一台：照檔案比，不會因為和記下的不同就說壞了，也不照它補。"""
+        h, g, w = self.damaged([])
+        self.st["direct"]["jump"] = dict(self.st["direct"]["jump"], jump=OTHER, hostkey=self.b.hostkey)
+        self.assertEqual(self.checked(), ("ready", {}, []))
+        for files in (NO_KEY, WRONG_KEY):
+            with self.subTest(files=files):
+                self.lose(*files)
+                self.assertEqual((self.checked()[0], list(self.checked()[1])), ("broken", ["admin"]))
+                before, runs = direct.tree(self.d), self.runs()
+                out, why = h.call(lambda: g.direct_connect(self.st), self.code(OTHER, 22))
+                self.assertIn("先貼上現在這台跳板機的直連碼", why)
+                self.assertEqual((direct.tree(self.d), self.runs()), (before, runs))
+                out, why = h.call(lambda: g.direct_connect(self.st), self.code(JUMP, 22), "")
+                self.assertEqual((why, self.files(), self.runs(), self.st["direct"]["jump"]["jump"]), (None, self.whole, runs, JUMP), out)
+                self.st["direct"]["jump"] = dict(self.st["direct"]["jump"], jump=OTHER, hostkey=self.b.hostkey)
+        out, why = self.paste(OTHER, 22, "y")           # 照樣換得過去：程式也不拿那一台的來核對
+        self.assertEqual((why, self.result(), w.where()), (None, "new", [self.b, self.b]), out)
+
+    def test_other_ways_to_write_the_same(self):
+        """ssh 也接受的寫法（大小寫、等號、引號、方括號、true、註解、空行）：腳本和換設定的程式都當成一樣，不會一個說齊全、另一個不肯換。"""
+        for name, old, new in (("users.conf", "  StrictHostKeyChecking yes", "\tstricthostkeychecking = \"True\""),
+                               ("admin.conf", "  ExitOnForwardFailure yes", "  EXITONFORWARDFAILURE=Yes  "),
+                               ("admin.conf", " 127.0.0.1:22", " [127.0.0.1]:22"), ("users.conf", " 172.31.251.2:2222", " [172.31.251.2]:2222"),
+                               ("users.conf", "  LogLevel INFO", "# HostName 192.0.2.1\n\n  LogLevel VERBOSE\n  ServerAliveInterval 20"),
+                               ("users.conf", "  LogLevel INFO", "  LogLevel INFO\n  StrictHostKeyChecking no"),     # ssh 只看第一個
+                               ("known_hosts", "\n", " jump host\n\n# another line\n")):
+            with self.subTest(new=new):
+                h, g, w = self.damaged([])
+                text = (self.d/name).read_text()
+                self.assertEqual(len(re.findall(re.escape(old) + "$", text, re.M)) if old != "\n" else text.count(old), 1)
+                (self.d/name).write_text(re.sub(re.escape(old) + ("$" if old != "\n" else ""), lambda m: new, text, flags=re.M))
+                self.assertEqual(self.checked(), ("ready", {}, []))
+                out, why = self.paste(OTHER, 22, "y")
+                self.assertEqual((why, self.result()), (None, "new"), out)
+
+    def test_program_without_a_record(self):
+        """這台沒有記下連到哪一台：和交出去的時候比，之後才被改過的照樣不換。R2.3.3 的腳本交出去的沒有說要比什麼：照以前的方式換。"""
+        for old in (False, True):
+            for name, files in {"changed later": WRONG_HOST, "the key": NO_KEY, "nothing": []}.items():
+                with self.subTest(old=old, name=name):
+                    shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                    h, g, w = self.site(switch_off=True)
+                    b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+                    self.st["direct"].pop("jump")
+                    h.auto = False
+                    with patch.object(g, "direct_follow", lambda ident: "same"):
+                        self.paste(OTHER, 22, "y")
+                    if old:
+                        path = self.d/"request/change.json"
+                        rec = json.loads(path.read_text())
+                        self.assertIsInstance(rec.pop("check"), dict)
+                        path.write_text(json.dumps(rec))
+                    self.lose(*files)
+                    self.assertTrue(w.run())
+                    same = bool(files) and not old
+                    self.assertEqual((self.result(), w.where()), ("same", [self.a, self.a]) if same else ("new", [b, b]), w.said)
+
+    def test_program_does_not_check_what_was_not_connected(self):
+        """原來就沒有連著的那一條，沒有連線要換回去：它的設定指到別的地方，不會擋住換到新的跳板機。連著的那一條才要換得回來。"""
+        for down, files, result in ((KINDS, NO_KEY, "new"), (KINDS, WRONG_HOST, "new"), (("admin",), NO_KEY, "new"),
+                                    (("admin",), WRONG_HOST, "same"), (("users",), NO_KEY, "same")):
+            with self.subTest(down=down, files=files):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+                self.a.keys = {k: v for k, v in self.a.keys.items() if k not in down}       # 原來的跳板機不收這幾把了
+                w.kick(self.a)
+                w.advance(w.now + 60)
+                h.auto = False
+                with patch.object(g, "direct_follow", lambda ident: "same"):
+                    self.paste(OTHER, 22, "y")
+                self.lose(*files)
+                self.assertTrue(w.run())
+                there = [b, b] if result == "new" else [None if k in down else self.a for k in KINDS]
+                self.assertEqual((self.result(), w.where()), (result, there), w.said)
+
+    # ---- 設定過，但是檔案不完整，或指到別的地方 ----
 
     def part(self, f):
         """lose 的寫法：(怎麼了, 檔案, 其他的)。"""
@@ -1590,7 +1776,7 @@ class Change(unittest.TestCase):
 
     def lose(self, *files):
         """弄丟這些檔案。連著的連線不受影響：ssh 只在啟動時讀它們。~ 開頭的只剩一半；-X 少了有 X 的那一行；? 多了一行 ssh 不認得的；
-        !uid:gid:mode 內容沒有壞，但是擁有者和權限變成這樣（帳號 tp-direct 是 990:990）。"""
+        !uid:gid:mode 內容沒有壞，但是擁有者和權限變成這樣（帳號 tp-direct 是 990:990）；=A>B 有 A 的地方變成 B；* 換成另一把主機金鑰；@F 內容是原來的 F。"""
         self.h.world.torn = True
         for how, p, what in map(self.part, files):
             if how == "~":
@@ -1599,6 +1785,14 @@ class Change(unittest.TestCase):
                 p.write_text("".join(x for x in p.read_text().splitlines(True) if f"  {what} " not in x))
             elif how == "?":
                 p.write_text(p.read_text() + "  Compresion yes\n")
+            elif how == "=":
+                old, new = what.split(">")
+                self.assertEqual(len(re.findall(re.escape(old) + r"\b", p.read_text())), 1)
+                p.write_text(re.sub(re.escape(old) + r"\b", new, p.read_text()))
+            elif how == "*":
+                p.write_text(f"tp-jump {support.key()}\n")
+            elif how == "@":
+                p.write_bytes(self.whole[what])
             elif how == "!":
                 uid, gid, mode = what.split(":")
                 os.setxattr(p, "user.tp-owner", f"{uid}:{gid}".encode())
@@ -1609,7 +1803,8 @@ class Change(unittest.TestCase):
     def named(self, f):
         """腳本怎樣說這個檔案。"""
         how, p, _ = self.part(f)
-        return f"/{p.relative_to(self.h.root)}{'/' if p.is_dir() else ''}：{WHY[how]}"
+        why = "不完整，或和其他設定檔對不上" if how == "=" and p.suffix != ".conf" else WHY[how]
+        return f"/{p.relative_to(self.h.root)}{'/' if p.is_dir() else ''}：{why}"
 
     def damaged(self, files, **k):
         """設定好直連、兩條都連著，然後缺了 files。另一台跳板機是 self.b，接受這台的金鑰。"""
@@ -1620,10 +1815,173 @@ class Change(unittest.TestCase):
         self.lose(*files)
         return h, g, w
 
+    def reported(self, files, name, why):
+        """R2.3.3 獨立複審回報的情形：檔案都在、格式也對，兩條都連著，但是 files 指到別的地方，斷線以後連不回來。說得出是哪一個檔案；沒有補就
+        不換，連著的一次都沒有斷；補回來也不會斷，之後新的跳板機管理用的埠被佔用時，兩條都連回原來那台；換得過去的照樣換。"""
+        with self.subTest("found"):
+            h, g, w = self.damaged(files)
+            how, bad, lost = self.checked()
+            self.assertEqual((how, list(bad), lost), ("broken", [name], []))
+            self.assertIn(why, bad[name])
+            self.assertIn(why, h.call(lambda: g.direct_state(self.st))[0])
+        with self.subTest("not repaired"):
+            h, g, w = self.damaged(files)
+            self.b.ports = {26022: "something else"}
+            runs, before = self.runs(), direct.tree(h.path("/etc"))
+            out, stop = h.call(lambda: g.direct_connect(self.st), lambda prompt: self.code(OTHER, 22) if "貼上直連碼" in prompt else
+                               "n" if "現在補回來" in prompt else "y")
+            self.assertIn("沒有換。原來的設定檔不完整，或指到別的地方", stop or out)
+            self.assertEqual((self.runs(), w.where(), self.b.logins, direct.tree(h.path("/etc"))), (runs, [self.a, self.a], 0, before))
+        for ports, result in (({26022: "something else"}, "back"), ({}, "new")):
+            with self.subTest("repaired", result=result):
+                h, g, w = self.damaged(files)
+                self.b.ports, runs, seen = dict(ports), self.runs(), []
+                real = g.direct_request
+                with patch.object(g, "direct_request", lambda *a, **k: (seen.append((self.runs(), self.files())), real(*a, **k))[1]):
+                    out, stop = self.agree(self.code(OTHER, 22))
+                there = self.a if result == "back" else self.b
+                self.assertEqual({k: x and x.hostkey for k, x in zip(KINDS, w.where())}, dict.fromkeys(KINDS, there.hostkey), out)
+                self.assertEqual((stop, self.result()), (None, result), out)
+                self.assertEqual(seen, [(runs, self.whole)])            # 交給程式以前就補好了，連線沒有斷
+                if result == "back":
+                    self.assertEqual(self.files(), self.whole)
+                    self.assertIn("✓ 已經恢復原來的設定：兩條都連回", out)
+                w.torn = False
+                w.reboot()                  # 之後重新開機，兩條都連得回來
+                w.advance(w.now + 60)
+                self.assertEqual(w.where(), [there, there])
+
+    def test_reported_key_file_is_not_there(self):
+        """複審的情形 1：admin.conf 的 IdentityFile 指到不存在的私鑰，標準位置的 admin.key 還在。"""
+        self.reported(NO_KEY, "admin", "/etc/tp-direct/gone.key，應該是 ")
+
+    def test_reported_key_of_the_other_connection(self):
+        """複審的情形 2：admin.conf 的 IdentityFile 指到同事用的 users.key。"""
+        self.reported(WRONG_KEY, "admin", "/etc/tp-direct/users.key，應該是 ")
+
+    def test_reported_another_host_key(self):
+        """複審的情形 3：known_hosts 的格式正確，但是存的主機金鑰和這台記下的（可信的）直連碼不同。"""
+        self.reported(WRONG_HOST, "known_hosts", "主機金鑰和這台記下的直連碼不同")
+
+    def test_host_key_conflict_is_not_guessed(self):
+        """known_hosts 和記下的直連碼不同（或不見了），跳板機現在用的又不是記下的那一把，或連不到它：不知道是哪一邊舊了，不寫、不換，也不接受
+        別的主機金鑰。貼上現在這台跳板機的直連碼才補得回來，連線不斷；之後換不成時兩條都換得回來。"""
+        for files in (WRONG_HOST, ["*known_hosts", "? known_hosts"], ["known_hosts"], ["~known_hosts"]):
+            for live in ("the one in the file", "a third one", "out of reach"):
+                with self.subTest(files=files, live=live):
+                    h, g, w = self.damaged(files)
+                    text, runs = (self.d/"known_hosts").read_text() if files != ["known_hosts"] else "", self.runs()
+                    if "known_hosts" in files[0] and "*" not in files[0]:       # 不見了，或只剩一半
+                        if live == "the one in the file":
+                            continue
+                        if live == "out of reach":          # 只有記下的可以用：照它補
+                            self.a.up = False
+                            out, why = h.call(lambda: g.direct_connect(self.st), "", "")
+                            self.assertEqual((why, self.files(), self.runs()), (None, self.whole, runs), out)
+                            continue
+                    if live == "out of reach":              # 連著的還在，只是現在連不進去
+                        self.a.up = False
+                    else:                                   # 跳板機換過主機金鑰
+                        self.a.hostkey = support.key() if live == "a third one" else " ".join(text.split()[1:3])
+                    before = direct.tree(self.d)
+                    out, why = self.agree(self.code(OTHER, 22))
+                    self.assertIn("沒有換。原來的設定檔不完整，或指到別的地方", why)
+                    self.assertIn("現在連不到跳板機" if live == "out of reach" else g.fingerprint(self.a.hostkey), out)
+                    self.assertIn("先不補", out)
+                    self.assertNotIn("現在補回來", out)
+                    self.assertIn("不能換金鑰", h.call(lambda: g.direct_begin(self.st), "", "y")[1])
+                    self.assertEqual((direct.tree(self.d), self.runs(), self.b.logins), (before, runs, 0))
+                    if live == "out of reach":
+                        self.assertIsNotNone(self.agree(self.code(JUMP, 22))[1])
+                        self.assertEqual((direct.tree(self.d), self.runs()), (before, runs))
+                        continue
+                    out, why = self.agree(self.code(JUMP, 22))
+                    self.assertEqual((why, self.runs(), self.checked()[0]), (None, runs, "ready"), out)
+                    self.assertIn("和這台現在的設定相同，不用換", out)
+                    self.assertEqual((self.d/"known_hosts").read_text(), f"tp-jump {self.a.hostkey}\n")
+                    self.assertEqual(self.st["direct"]["jump"]["hostkey"], self.a.hostkey)
+                    self.b.ports = {26022: "something else"}
+                    out, why = self.paste(OTHER, 22, "y")
+                    self.assertEqual((why, self.result(), w.where()), (None, "back", [self.a, self.a]), out)
+
+    def test_astray_and_the_old_jump_is_gone(self):
+        """檔案指到別的地方，原來的跳板機也已經連不上了：照樣換得到新的那一台。先補回來再換，或不補、另外答應以後從頭設定。"""
+        for files in (NO_KEY, WRONG_KEY, WRONG_HOST):
+            for mend in ("y", "n"):
+                with self.subTest(files=files, mend=mend):
+                    h, g, w = self.damaged(files)
+                    w.switch_off(self.a)
+                    w.advance(w.now + 60)
+                    out, why = h.call(lambda: g.direct_connect(self.st), lambda prompt: self.code(OTHER, 22) if "貼上直連碼" in prompt else
+                                      mend if "現在補回來" in prompt else "y")
+                    self.assertEqual((why, w.where(), self.st["direct"]["jump"]["jump"]), (None, [self.b, self.b], OTHER), out)
+                    self.assertEqual("放棄原來的設定" in out, mend == "n" or files == WRONG_HOST)
+                    self.assertEqual(self.checked(), ("ready", {}, []))
+
+    def test_result_that_is_not_recorded_yet(self):
+        """跳板機換了主機金鑰，背景剛換好，這台還沒有記下來（腳本先結束了）：照剛換好的比，不會說主機金鑰不對。"""
+        h, g, w = self.site(switch_off=True)
+        self.a.hostkey = support.key()
+        with patch.object(g, "direct_news"):
+            out, why = self.paste(JUMP, 22, "y")
+        self.assertEqual((why, self.result(), w.where()), (None, "new", [self.a, self.a]), out)
+        self.assertNotEqual(self.st["direct"]["jump"]["hostkey"], self.a.hostkey)
+        self.assertEqual(self.checked(), ("ready", {}, []))
+        self.assertIn("上次換直連設定的結果", h.call(lambda: g.direct_next(self.st))[0])
+        self.assertEqual((self.st["direct"]["jump"]["hostkey"], self.checked()[0]), (self.a.hostkey, "ready"))
+
+    def test_ssh_port_of_this_host_changed(self):
+        """這台的 SSH 換了埠，管理用的還轉到舊的埠：說得出來。補回來只寫設定檔、連線不斷；再貼一次同樣的直連碼才重新連過，轉到新的埠。
+        沒有記下直連碼時，貼上現在這台的也一樣。沒有再貼就換到別台的話，換不成也是照新的埠連回來。"""
+        for record, then in ((True, "same"), (False, "same"), (True, "other")):
+            with self.subTest(record=record, then=then):
+                h, g, w = self.damaged([])
+                h.sshd(first="Port 2222\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n")
+                if not record:
+                    self.st["direct"].pop("jump")
+                runs, new = self.runs(), "RemoteForward 127.0.0.1:26022 127.0.0.1:2222\n"
+                self.assertIn("應該是 127.0.0.1:26022 127.0.0.1:2222", h.call(lambda: g.direct_state(self.st))[0])
+                if record:
+                    out, why = h.call(lambda: g.direct_connect(self.st), "y", "")
+                    self.assertIsNone(why, out)
+                    self.assertIn("再貼一次現在這台跳板機的直連碼", out)
+                    self.assertEqual((self.runs(), w.units[LINKS[1]].used["to"]), (runs, ["127.0.0.1:22"]))
+                    self.assertIn(new, (self.d/"admin.conf").read_text())
+                    self.assertEqual(self.checked()[0], "ready")
+                self.b.ports = {26022: "something else"}
+                out, why = self.agree(self.code(JUMP if then == "same" else OTHER, 22))
+                self.assertEqual((why, self.result(), w.where()), (None, "new" if then == "same" else "back", [self.a, self.a]), out)
+                self.assertEqual(w.units[LINKS[1]].used["to"], ["127.0.0.1:2222"])
+                self.assertIn(new, (self.d/"admin.conf").read_text())
+                if then == "same":          # 已經重新連過了：再貼就不用換
+                    runs = self.runs()
+                    out, why = self.paste(JUMP, 22)
+                    self.assertIn("和這台現在的設定相同，不用換", out)
+                    self.assertEqual((why, self.runs()), (None, runs))
+
+    def test_ssh_ports_that_are_right(self):
+        """這台的 sshd 有兩個埠時，管理用的轉到哪一個都對；它的設定寫錯了、看不出來時，不說設定檔有問題。
+        最後是手冊的做法：新的埠寫在前面、兩個都開著，再貼一次直連碼，之後才關掉原來的埠。"""
+        h, g, w = self.site(switch_off=True)
+        for text in ("Port 22\nPort 2222\n", "Port 2222\nPort 22\n"):
+            h.sshd(first=text)
+            self.assertEqual(self.checked(), ("ready", {}, []))
+        h.config.write_text("NoSuchOption yes\n")
+        path = self.d/"admin.conf"
+        for text in (path.read_text(), path.read_text().replace(" 127.0.0.1:22", " [127.0.0.1]:22")):
+            path.write_text(text)
+            self.assertEqual(self.checked(), ("ready", {}, []))
+        h.sshd(first="Port 2222\nPort 22\n")
+        out, why = self.agree(self.code(JUMP, 22))
+        self.assertEqual((why, self.result(), w.where()), (None, "new", [self.a, self.a]), out)
+        self.assertEqual(w.units[LINKS[1]].used["to"], ["127.0.0.1:2222"])
+        h.sshd(first="Port 2222\n")
+        self.assertEqual(self.checked(), ("ready", {}, []))
+
     def test_damaged_then_another_jump(self):
-        """直連正常連著，但是設定檔缺了一部分，這時貼上另一台的直連碼：不當成第一次設定。先照原來的補回來（連線不斷），再照平常的方式換；
-        新的那台不接受金鑰時原來的連線一次都沒有斷，埠被佔用時換回來。"""
-        for name, files in DAMAGE.items():
+        """直連正常連著，但是設定檔缺了一部分，或指到別的地方，這時貼上另一台的直連碼：不當成第一次設定。先照原來的補回來（連線不斷），
+        再照平常的方式換；新的那台不接受金鑰時原來的連線一次都沒有斷，埠被佔用時換回來。"""
+        for name, files in {**DAMAGE, **ASTRAY, **ONLY_THE_RECORD}.items():
             for case, result in (("refused", "same"), ("taken", "back"), ("works", "new")):
                 with self.subTest(name=name, case=case):
                     h, g, w = self.damaged(files)
@@ -1645,7 +2003,7 @@ class Change(unittest.TestCase):
                         self.assertEqual(self.files(), self.whole)
                     self.assertEqual(self.st["direct"]["jump"]["jump"], OTHER if case == "works" else JUMP)
                     for how, p, _ in map(self.part, files):             # 內容不對的那一份留著
-                        self.assertEqual(p.with_name(p.name + ".tp-bak").exists(), how in ("~", "-", "?"), p)
+                        self.assertEqual(p.with_name(p.name + ".tp-bak").exists(), how in ("~", "-", "?", "=", "*"), p)
                         p.with_name(p.name + ".tp-bak").unlink(missing_ok=True)
                     self.clean()
                     # 之後重新開機，兩條都連得回來
@@ -1653,10 +2011,12 @@ class Change(unittest.TestCase):
                     w.reboot()
                     w.advance(w.now + 60)
                     self.assertEqual(w.where(), [there, there])
+                    self.assertEqual([w.units[n].used["to"] for n in LINKS],
+                                     [[f"172.31.251.2:{x}" for x in range(2222, 2300)], ["127.0.0.1:22"]])
 
     def test_damaged_and_not_repaired(self):
         """選擇先不補：什麼都不換、不寫，連著的連線不動；換金鑰也不行。單元檔缺了的時候，選單 6 也停下來。"""
-        for name, files in DAMAGE.items():
+        for name, files in {**DAMAGE, **ASTRAY, **ONLY_THE_RECORD}.items():
             with self.subTest(name=name):
                 h, g, w = self.damaged(files)
                 if UNIT not in files and "~" + UNIT not in files:       # 服務是舊版的：選單 6 本來會換它，再重新連線
@@ -1682,7 +2042,7 @@ class Change(unittest.TestCase):
 
     def test_damaged_then_new_keys_or_new_kit(self):
         """缺了檔案的時候換金鑰、換新版的設定包（選單 6）：一樣先補回來。正在用的金鑰不會被覆寫，連著的連線不會重新啟動。"""
-        for name, files in DAMAGE.items():
+        for name, files in {**DAMAGE, **ASTRAY, **ONLY_THE_RECORD}.items():
             with self.subTest(name=name):
                 h, g, w = self.damaged(files)
                 runs, old = self.runs(), self.keys()
@@ -1708,16 +2068,16 @@ class Change(unittest.TestCase):
                 self.assertIn("\nRestart=always\n", w.loaded["tp-direct@.service"])      # 斷線的話還會自己連回來
 
     def test_lost_keys(self):
-        """私鑰不見了：沒有東西可以補。不能換到另一台（換不成的話換不回來），也不會直接產生一把蓋上去。準備一組新的放在旁邊，
+        """私鑰不見了，或檔案裡是另一條連線的：沒有東西可以補。不能換到另一台（換不成的話換不回來），也不會直接產生一把蓋上去。準備一組新的放在旁邊，
         現在這台跳板機的管理員貼上以後，兩條都換成新的，之後才能換。中間連著的連線一次都沒有斷。"""
         for name, files in LOST_KEYS.items():
             for drops in (False, True):
                 with self.subTest(name=name, drops=drops):
                     h, g, w = self.damaged(files)
                     runs, left = self.runs(), {p.name: p.read_bytes() for p in self.d.iterdir()}
-                    lost = [k for k in KINDS if any(f"{k}.key" in f for f in files)]
+                    lost = [k for k in KINDS if any(f.endswith(f"{k}.key") for f in files)]
                     out, why = h.call(lambda: g.direct_connect(self.st))
-                    self.assertIn(f"{'、'.join({'users': '同事用', 'admin': '管理用'}[k] for k in lost)}的私鑰不見了或讀不出來", why)
+                    self.assertIn(f"{'、'.join({'users': '同事用', 'admin': '管理用'}[k] for k in lost)}的私鑰不見了或讀不出來", why or out)
                     self.assertEqual({p.name: p.read_bytes() for p in self.d.iterdir()}, left)
                     h.patience = 60
                     out, why = h.call(lambda: g.direct_begin(self.st), "")
@@ -1783,7 +2143,7 @@ class Change(unittest.TestCase):
                 w.at(1, look)
                 self.assertEqual(w.run(600), case == "new", w.said)
                 if case != "new":
-                    self.assertEqual(g.direct_check(self.st)[0], "ready")
+                    self.assertEqual(self.checked()[0], "ready")
                     self.assertNotIn("有檔案不能用了", h.call(lambda: g.direct_next(self.st))[0])
                     out, why = self.paste("100.64.3.50", 22, "y")
                     self.assertIsNone(why, out)
@@ -1810,22 +2170,24 @@ class Change(unittest.TestCase):
         self.clean()
 
     def test_damaged_and_no_record(self):
-        """缺了檔案，也沒有記下連到哪一台：只有現在這台跳板機的直連碼能用來補，要和還在的設定、連著的位址對得上；
+        """缺了檔案，或檔案彼此對不上，也沒有記下連到哪一台：只有現在這台跳板機的直連碼能用來補，要和還在的設定、連著的位址對得上；
         貼別台的不會寫入，也不會動到連線。"""
-        for name, files in {**DAMAGE, "blind": DAMAGE["admin.conf"], "nothing to compare": DAMAGE["all but the keys"]}.items():
+        astray = {k: v for k, v in ASTRAY.items() if k not in ("another host key", "not this host's sshd")}     # 見各自的測試
+        for name, files in {**DAMAGE, "blind": DAMAGE["admin.conf"], "nothing to compare": DAMAGE["all but the keys"], **astray}.items():
             with self.subTest(name=name):
                 h, g, w = self.damaged(files)
                 if all(f[0] == "!" for f in files):         # 內容沒有壞：不用直連碼就改得回來（後面那個 Enter 是先不貼）
                     self.st["direct"].pop("jump")
                     runs = self.runs()
                     out, why = h.call(lambda: g.direct_connect(self.st), "", "")
-                    self.assertEqual((why, g.direct_check(self.st)[0], self.files(), self.runs()), (None, "ready", self.whole, runs), out)
+                    self.assertEqual((why, self.checked()[0], self.files(), self.runs()), (None, "ready", self.whole, runs), out)
                     continue
                 w.blind = name in ("blind", "nothing to compare")
                 self.st["direct"].pop("jump")
                 g.save_state(self.st)
                 runs, before = self.runs(), direct.tree(self.d)
-                gone = " ".join(files)
+                gone = " ".join(files) + (" users.conf admin.conf" if name in ("another address", "another SSH port", "another account")
+                                          else "")      # 兩個設定檔不同，看不出是哪一個錯了
                 for f, wrong in (("", self.code(OTHER, 22)), ("users.conf", self.code(JUMP, 22, listen=26300)),
                                  ("admin.conf", self.code(JUMP, 22, admin=26023)), ("known_hosts", self.code(JUMP, 22, hostkey=self.b.hostkey))):
                     if f and f in gone:             # 不同的地方只寫在不見了的那個檔案裡：看不出來
@@ -1895,58 +2257,87 @@ class Change(unittest.TestCase):
         self.assertEqual((why, w.where()), (None, [self.b, self.b]), out)
 
     def test_damaged_is_reported(self):
-        """缺了檔案時，選單、「檢查」都說得出缺了哪些、會怎樣；不能停用 Switch 的入口。連線本身照樣說連著。"""
-        for name, files in {**DAMAGE, **LOST_KEYS}.items():
+        """缺了檔案，或檔案指到別的地方時，選單、「檢查」都說得出是哪些、會怎樣；不能停用 Switch 的入口。連線本身照樣說連著。"""
+        damage = {**DAMAGE, **ASTRAY, **ONLY_THE_RECORD}
+        for name, files in {**damage, **LOST_KEYS}.items():
             with self.subTest(name=name):
                 h, g, w = self.damaged(files)
-                st = dict(self.st, switch_off=0)
+                st, elsewhere = dict(self.st, switch_off=0), [f for f in files if f.startswith(("=HostName", "=Port"))]
                 for fn in (lambda: g.direct_state(self.st), lambda: g.direct_drop_switch(st)):
                     out, why = h.call(fn)
                     for f in files:
-                        self.assertIn(self.named(f) if name in DAMAGE else self.named(f).split("：")[0] + "：", out)
-                    self.assertEqual(out.count("連上跳板機了"), 2)
+                        self.assertIn(self.named(f) if name in damage else self.named(f).split("：")[0] + "：", out)
+                    self.assertEqual((out.count("連上跳板機了"), out.count("是這個設定檔的內容不對，見下面")),
+                                     (2 - len(elsewhere), len(elsewhere)), out)
                     self.assertIn("斷線或重新開機以後，會連不回來", out)
                 self.assertIn("檔案都齊全", why)
                 self.assertIn("請現在就選 7 處理", h.call(lambda: g.direct_next(self.st))[0])
+                self.assertNotIn("再貼一次", out)
                 got = []
                 with patch.object(g, "menu_loop"):          # 進選單 7 就先問要不要補
-                    out, why = h.call(lambda: got.append(g.gpu_direct(self.st)), *([""] if name in DAMAGE else []))
+                    out, why = h.call(lambda: got.append(g.gpu_direct(self.st)), *([""] if name in damage else []))
                 self.assertIsNone(why, out)
-                if name in DAMAGE:
+                if name in damage:
                     self.assertEqual((self.files(), w.where()), (self.whole, [self.a, self.a]))
                     self.assertNotIn("不能用了", h.call(lambda: g.direct_state(self.st))[0])
                     self.assertEqual(h.call(lambda: g.direct_next(self.st))[0], "")
 
     def test_connected_somewhere_else(self):
         """設定檔被改回原來那台的，連線其實還連著後來換的那一台（沒有變更在進行）：狀態說得出來，不叫人直接重新啟動；
-        再貼一次直連碼不會說「不用換」，照平常的方式先試再換。"""
-        h, g, w = self.site(switch_off=True)
-        files = {p: p.read_bytes() for p in (*(self.d/f for f in ("users.conf", "admin.conf", "known_hosts")), h.path(UNIT))}
-        b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
-        self.paste(OTHER, 22, "y")
-        self.assertEqual(w.where(), [b, b])
-        for p, data in files.items():
-            p.write_bytes(data)
-        out, _ = h.call(lambda: g.direct_state(self.st))
-        self.assertEqual((out.count(f"還沒有換成現在的設定（{JUMP}:22），連著的是 {OTHER}:22"), out.count("連上跳板機了")), (2, 0), out)
-        self.assertIn("會先試過才換", out)
-        self.assertNotIn("sudo systemctl", out)
-        self.a.keys, runs = {}, self.runs()
-        out, why = self.paste(JUMP, 22, "y")            # 那台現在不收這台的金鑰：連著的不動
-        self.assertEqual((why, self.result(), w.where(), self.runs()), (None, "same", [b, b], runs), out)
-        self.a.keys = self.keys()
-        out, why = self.paste(JUMP, 22, "y")
-        self.assertEqual((why, self.result(), w.where()), (None, "new", [self.a, self.a]), out)
-        self.clean()
+        再貼一次直連碼不會說「不用換」，照平常的方式先試再換。這台記下的就是連著的那一台時（R2.3.4 起），設定檔才是錯的：
+        先補回來，不然換不成的時候會改連另一台。"""
+        for record in (None, "the one in the files", "the connected one"):
+            with self.subTest(record=record):
+                shutil.rmtree(self.w/"gpu", ignore_errors=True)
+                h, g, w = self.site(switch_off=True)
+                first = self.st["direct"]["jump"]
+                files = {p: p.read_bytes() for p in (*(self.d/f for f in ("users.conf", "admin.conf", "known_hosts")), h.path(UNIT))}
+                b = w.jumps[(OTHER, 22)] = Jump(support.key(), self.keys())
+                self.paste(OTHER, 22, "y")
+                self.assertEqual(w.where(), [b, b])
+                whole = self.files()
+                for p, data in files.items():
+                    p.write_bytes(data)
+                if record != "the connected one":
+                    self.st["direct"]["jump"] = first if record else None
+                wrong = record == "the connected one"
+                out, _ = h.call(lambda: g.direct_state(self.st))
+                self.assertEqual((out.count(f"還沒有換成現在的設定（{JUMP}:22），連著的是 {OTHER}:22"), out.count("連上跳板機了")), (2, 0), out)
+                self.assertEqual(("會先試過才換" in out, "有檔案不能用了" in out), (not wrong, wrong), out)
+                self.assertNotIn("sudo systemctl", out)
+                self.a.keys, runs = {}, self.runs()
+                if wrong:
+                    out, why = h.call(lambda: g.direct_connect(self.st), "n", self.code(JUMP, 22))
+                    self.assertIn("沒有換", why)
+                    self.assertEqual((w.where(), self.runs(), h.path(UNIT).read_bytes()), ([b, b], runs, files[h.path(UNIT)]), out)
+                    out, why = h.call(lambda: g.direct_connect(self.st), "", "")
+                    self.assertEqual((why, self.files(), self.runs()), (None, whole, runs), out)
+                out, why = self.paste(JUMP, 22, "y")            # 那台現在不收這台的金鑰：連著的不動
+                self.assertEqual((why, self.result(), w.where(), self.runs()), (None, "same", [b, b], runs), out)
+                self.a.keys = self.keys()
+                if wrong:
+                    self.a.ports = {26022: "something else"}
+                    out, why = self.paste(JUMP, 22, "y")
+                    self.assertEqual((why, self.result(), w.where(), self.files()), (None, "back", [b, b], whole), out)
+                    self.a.ports = {}
+                out, why = self.paste(JUMP, 22, "y")
+                self.assertEqual((why, self.result(), w.where()), (None, "new", [self.a, self.a]), out)
+                for p in (*self.d.glob("*.tp-bak"), *h.path("/etc/systemd/system").glob("*.tp-bak")):
+                    p.unlink()
+                self.clean()
 
     def test_status_while_the_sshd_settings_are_wrong(self):
-        """這台的 sshd_config 寫錯了（sshd 還照原來的執行）：直連的狀態照樣看得到。"""
+        """這台的 sshd_config 寫錯了（sshd 還照原來的執行）：直連的狀態照樣看得到。同一個 ssh 也連著 VM 和這台的 sshd，
+        不論編號的先後，都不會當成跳板機。"""
         h, g, w = self.site(switch_off=True)
-        h.config.write_text("NoSuchOption yes\n")
-        self.assertIn("sshd -T 失敗", h.call(g.local_ssh_port)[1])
-        out, why = h.call(lambda: g.direct_state(self.st))
-        self.assertEqual((why, out.count("連上跳板機了")), (None, 2), out)
-        self.assertEqual({k: x[1] for k, x in g.direct_links().items()}, dict.fromkeys(KINDS, f"{JUMP}:22"))
+        for settings, w.fds in itertools.product((h.config.read_text(), "NoSuchOption yes\n"), ((3, 5), (5, 3))):
+            with self.subTest(settings=settings, fds=w.fds):
+                h.config.write_text(settings)
+                why = h.call(g.local_ssh_port)[1]
+                self.assertEqual("sshd -T 失敗" in (why or ""), "NoSuchOption" in settings, why)
+                out, why = h.call(lambda: g.direct_state(self.st))
+                self.assertEqual((why, out.count("連上跳板機了")), (None, 2), out)
+                self.assertEqual({k: x[1] for k, x in g.direct_links().items()}, dict.fromkeys(KINDS, f"{JUMP}:22"))
 
     def apart(self, kinds):
         """kinds 這幾條連著的是另一台（self.b），設定檔裡是原來那台；沒有變更在進行（R2.3.2 會留下這個樣子）。"""
@@ -2009,6 +2400,25 @@ class Change(unittest.TestCase):
                     self.assertIn(f"✓ 已經恢復原來的設定：同事用的連線連回 {JUMP}:22 了。新的設定沒有留下。"
                                   "管理用的連線沒有動過，連著的還是換以前的那一台。", out)
                 self.clean()
+
+    def test_connected_somewhere_else_and_astray(self):
+        """連著的不是設定檔裡那一台，設定檔又指到別的地方：照這台記下的補回來（設定檔就是那一台的），連著的不動。"""
+        for kinds in (("users",), ("admin",), KINDS):
+            for files in (NO_KEY, WRONG_KEY, WRONG_HOST):
+                with self.subTest(kinds=kinds, files=files):
+                    h, g, w = self.apart(kinds)
+                    whole, runs = self.files(), self.runs()
+                    self.lose(*files)
+                    self.assertEqual(self.checked()[0], "broken")
+                    out, why = h.call(lambda: g.direct_connect(self.st), "", "")
+                    self.assertEqual((why, self.files(), self.runs(), self.checked()[0]), (None, whole, runs, "ready"), out)
+                    if files != WRONG_HOST:             # 沒有記下連到哪一台：檔案和連線說的不同，不知道哪一邊才對
+                        self.lose(*files)
+                        self.st["direct"].pop("jump")
+                        before = direct.tree(self.d)
+                        out, why = h.call(lambda: g.direct_connect(self.st), self.code(JUMP, 22))
+                        self.assertIn("沒有換", why)
+                        self.assertEqual((direct.tree(self.d), self.runs()), (before, runs))
 
     def test_link_drops_while_the_service_file_is_missing(self):
         """單元檔不見了，systemd 又重新讀取過（例如裝了別的套件），這時斷線的連線不會自己再啟動：補回來的時候一起啟動。"""
@@ -2289,6 +2699,30 @@ class Change(unittest.TestCase):
         out, why = self.paste(OTHER, 22, "y")
         self.assertEqual((why, self.result(), w.where(), self.runs()), (None, "same", [self.a, self.a], runs), out)
 
+    def test_waiting_keys_are_not_a_conflict(self):
+        """新的金鑰在等跳板機接受，兩組輪流試：設定檔現在指到哪一組的私鑰、主機金鑰都對。指到別的地方的照樣說得出來。"""
+        h, g, w = self.site(switch_off=True)
+        h.patience = 60
+        h.call(lambda: g.direct_begin(self.st), "", "y")
+        w.switch_off(self.a)
+        seen = {}
+
+        def look():
+            side, text = json.loads((self.d/"change.json").read_text())["side"], (self.d/"admin.conf").read_text()
+            seen.setdefault(side, []).append((self.checked(), "admin.key.new" in text, "/wait/known_hosts" in text))
+            w.at(7, look)
+        w.at(1, look)
+        self.assertFalse(w.run(600))
+        self.assertEqual({k: set(map(str, v)) for k, v in seen.items()},
+                         {k: {str((("ready", {}, []), k == "new", k == "new"))} for k in ("old", "new")})
+        path = self.d/"admin.conf"
+        text = path.read_text()
+        for right in ("admin.key", "tp-direct/known_hosts" if "/wait/" not in text else "wait/known_hosts"):
+            self.assertIn(right, text)
+            path.write_text(text.replace(right, right.replace("admin", "users").replace("known", "other")))
+            self.assertEqual((self.checked()[0], list(self.checked()[1])), ("broken", ["admin"]))
+        path.write_text(text)
+
     def test_paste_while_keys_take_turns(self):
         """新的金鑰在等的時候，原來的跳板機不見了：兩組金鑰輪流試，輪到哪一組的時候都貼得了另一台的直連碼，不會被擋住。"""
         for side in ("old", "new"):
@@ -2316,13 +2750,13 @@ class Change(unittest.TestCase):
         h, g, w = self.site(switch_off=True)
         runs, before, have = self.runs(), self.files(), []
         with patch.object(g, "direct_ids", lambda: (TP, TP) if have else None):
-            how, bad, lost = g.direct_check(self.st)
+            how, bad, lost = self.checked()
             self.assertEqual((how, sorted(bad), lost), ("broken", ["", "admin", "admin.key", "known_hosts", "users", "users.key"], []))
             put = g.direct_put
             with patch.object(g, "direct_put", lambda *a, **k: (have.append(1), put(*a, **k))), patch.object(g, "menu_loop"):
                 out, why = h.call(lambda: g.gpu_direct(self.st), "")
         self.assertIn("帳號 tp-direct 要讀得到", out)
-        self.assertEqual((why, g.direct_check(self.st)[0], self.files(), self.runs()), (None, "ready", before, runs), out)
+        self.assertEqual((why, self.checked()[0], self.files(), self.runs()), (None, "ready", before, runs), out)
 
     def test_first_setup_with_a_broken_key(self):
         """第一次設定，產生好的私鑰卻是空的或只剩一半（例如剛寫好就停電）：重新產生那一把，壞的留一份，另一把不動；不會卡住。"""
@@ -2357,7 +2791,7 @@ class Change(unittest.TestCase):
                             else:
                                 p.write_bytes(data)
                                 left[f"{k}.key.tp-bak"] = data
-                        self.assertEqual((g.direct_check(self.st)[0], g.direct_check(self.st)[2]), ("first", names))
+                        self.assertEqual((self.checked()[0], self.checked()[2]), ("first", names))
                         self.assertIn("先選「產生直連金鑰碼」", h.call(lambda: g.direct_connect(self.st))[1])
                         out, why = h.call(lambda: g.direct_begin(self.st), "")
                         self.assertIsNone(why, out)

@@ -101,7 +101,7 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"gpu": "R2.3.3", "claude": "R2.2.6", "jump": "R2.3.1",
+            self.assertEqual(meta["release"], {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.1",
                                                "build": "R2.2.4"}.get(role, "R2.2.2"))
             # R2.3.0：直連只放進跳板包和 GPU 包；Switch、build、Claude 包和以前的相同，不認得兩個新代碼
             script = "claude-side.py" if role in ("jump", "claude") else "gpu-side.py"
@@ -114,10 +114,12 @@ class Audit(unittest.TestCase):
                                  direct and not (role == "gpu" and word == "tp-entry@"), (role, word))
             for name in ("jp_direct", "direct_sshd", "entry_start", "jp_move", "jp_route"):
                 self.assertEqual(hasattr(mod, name), role == "jump", (role, name))
-            # R2.3.2：換直連的設定、連不上就換回來，只在 GPU 包；R2.3.3：檔案不完整時先補回來、看實際連著哪一台，也是
+            # R2.3.2：換直連的設定、連不上就換回來，只在 GPU 包；R2.3.3：檔案不完整時先補回來、看實際連著哪一台，也是；
+            # R2.3.4：檔案彼此、和記下的直連碼對不對得上，也是
             for name in ("gpu_direct", "direct_connect", "direct_drop_switch", "vm_admin_keys", "no_switch", "direct_guard",
                          "direct_replace", "direct_request", "direct_follow", "direct_kit_unit", "DIRECT_CHANGE",
-                         "direct_mend", "direct_damage", "direct_apart", "direct_kit_check", "direct_kit_program"):
+                         "direct_mend", "direct_damage", "direct_apart", "direct_kit_check", "direct_kit_program",
+                         "direct_right", "direct_wrong", "direct_other_key"):
                 self.assertEqual(hasattr(mod, name), role == "gpu", (role, name))
             for f in ("host/tp-direct-change.py", "host/systemd/tp-direct-change.service"):
                 self.assertEqual((kit/f).is_file(), role == "gpu", (role, f))

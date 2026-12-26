@@ -7,6 +7,7 @@ gpu-side.py 只把要換的設定放進 /etc/tp-direct/request，再啟動 tp-di
 
 階段（change.json 的 phase）：
   try   兩條連線都不動。用新的設定另外登入跳板機（同事用、管理用各一次，不開埠）。登入不了就到此為止，沒有變更。
+        原來的設定缺了檔案，或指到別的地方時也是（incomplete）：換了以後會換不回來。
         只換金鑰時還登入不了：先確定這個程式換得了（ready），才到 wait；之後 gpu-side.py 才印出新的直連金鑰碼。
   new   換成新的設定：先換同事用的，連上以後才換管理用的。兩條都開好每個埠、維持 20 秒，才到 keep。
   old   新的沒有連上：換回原來的設定，重新連線。原來連著的都連回來了，才算換回來。
@@ -69,6 +70,19 @@ def read(path):
 def load(path):
     data = read(path)
     return None if data is None else json.loads(data)
+
+
+def content(path):
+    return (read(path) or b"").decode(errors="replace")
+
+
+def options(path):
+    """ssh 設定檔裡寫的選項：{小寫的名稱: [值]}。和 ssh 一樣不分大小寫，也可以寫成「選項=值」、加引號或方括號，yes 也可以寫成 true。"""
+    found = {}
+    for name, value in re.findall(r"^[ \t]*(\w+)(?:[ \t]*=[ \t]*|[ \t]+)(.*)$", content(path), re.M):
+        value = " ".join(re.sub(r'["\[\]]', "", value).split())
+        found.setdefault(name.lower(), []).append("yes" if value.lower() in ("yes", "true") else value)
+    return found
 
 
 def sync(folder):
@@ -196,7 +210,7 @@ def note(*lines):
 # ---- 一次變更 ----
 
 class Change:
-    """rec 是 change.json 的內容：gpu-side.py 寫的部分（id、phase、new、keys、from、to、jump、hints、refused），
+    """rec 是 change.json 的內容：gpu-side.py 寫的部分（id、phase、new、keys、from、to、jump、check、hints、refused），
     和這裡加上的（was、off、side、why、at、todo、log）。
 
     把一條連線換成另一組設定有三步，每一步都確認過才往下，都記在 change.json，停在哪一步都接得下去：
@@ -439,13 +453,38 @@ class Change:
                  *((f, f) for f in (f"{DIR}/known_hosts", *(f"{DIR}/{k}.key" for k in self.rec.get("was", ()))))]
         return [name.removeprefix(ROOT) for f, name in files if not read(f)]
 
+    def astray(self):
+        """原來的設定有哪些不是 gpu-side.py 說的那樣（check：連到哪一台、用哪一把私鑰、怎樣核對主機金鑰、轉送到哪裡），例如交過來以後
+        才被改過的：照它重新啟動的話連不回去。沒有連著的那一條不用看。R2.3.3 以前留下的記錄沒有 check。"""
+        kinds, check, out = self.rec.get("was", KINDS), self.rec.get("check"), []
+        if not check or not kinds:
+            return out
+        for k in kinds:
+            found = options(f"{OLD}/{k}.conf")
+            for name, right in check.get(k, {}).items():
+                now, n = found.get(name.lower(), []), len(right)
+                if name not in ("IdentityFile", "RemoteForward"):
+                    now = now[:1]               # 其他的寫了幾次，ssh 都只看第一個
+                if now != right:                # 只說第一個不同的地方
+                    a, b = next((a, b) for a, b in zip(now + [""] * n, right + [""] * (len(now) + 1)) if a != b)
+                    out.append(f"{DIR}/{k}.conf " + (f"的 {name} 是 {a or '空的'}，應該是 {b}" if b else f"多了 {name} {a}"))
+        unit, keys = content(f"{OLD}/unit"), [x for x in content(f"{DIR}/known_hosts").splitlines() if x.strip() and x[0] != "#"]
+        if not re.search(r"^ExecStart=/usr/bin/ssh -F /etc/tp-direct/%i\.conf .*tp-jump$", unit, re.M) or \
+                check["unit"] not in " ".join(re.findall(r"^IPAddressAllow=(.*)$", unit, re.M)).split():
+            out.append(f"{UNIT} 用的不是這兩個設定檔，或不准連到 {check['unit']}")
+        if {" ".join(x.split()[:3]) for x in keys} != {f"tp-jump {x}" for x in check["known_hosts"]}:
+            out.append(f"{DIR}/known_hosts 裡不是 {self.rec['from']} 的主機金鑰")
+        return [x.replace(ROOT, "") for x in out]
+
     def incomplete(self):
-        """原來的設定不完整時說明，到此為止：回傳 True。"""
+        """原來的設定不完整，或指到別的地方時說明，到此為止：回傳 True。"""
         lost = self.lost()
-        if lost:
-            self.finish("same", "✗ 沒有換。原來的設定和連線都沒有動過。原來的設定不完整，換了以後會換不回來，缺了："
-                        + "、".join(lost))
-        return bool(lost)
+        astray = [] if lost else self.astray()
+        if lost or astray:
+            self.finish("same", "✗ 沒有換。原來的設定和連線都沒有動過。" + (
+                f"原來的設定不完整，換了以後會換不回來，缺了：{'、'.join(lost)}" if lost else
+                f"原來的設定指到別的地方，換了以後會換不回來：{'；'.join(astray)}"))
+        return bool(lost or astray)
 
     def ready(self):
         """只換金鑰：跳板機改收新的金鑰以後，原來的就連不上了，全靠這個程式換過去。所以對方貼上以前，先確定換得了：
@@ -627,19 +666,20 @@ def adopt():
         return remove(REQUEST)                  # 不是 gpu-side.py 放的，或不完整：不換，什麼都還沒有動
     if not rec or rec["id"] != req["id"]:
         if rec and rec["phase"] == "keep":
-            Change(rec).do_keep()               # 上一次的已經連上，只差收尾
-            rec = None
+            Change(rec).do_keep()               # 上一次的已經連上，只差收尾。原來的設定就是剛連上的這一組，不用再核對
+            rec, req["check"] = None, None
         if rec:
             Change(rec).move("old", KINDS)      # 上一次的還沒有結果：回到原來的設定（還在 old 裡）再開始
-            # 還沒有重新啟動的接著要求。它們現在用的是上一次的新設定，不是這一次的；最初有沒有連著也記下來（before）
-            req.update(at=rec["at"], apart=rec["apart"],
+            # 還沒有重新啟動的接著要求。它們現在用的是上一次的新設定，不是這一次的；最初有沒有連著也記下來（before）。
+            # 原來的設定還是上一次開始時的那一組，也照那時的核對
+            req.update(at=rec["at"], apart=rec["apart"], check=rec.get("check"),
                        todo={k: {"was": k in rec.get("was", KINDS), **t, "uses": None} for k, t in rec["todo"].items()})
         else:
             for f in (OLD, OLD + ".tp-new", f"{DIR}/wait"):     # 上次做完、還沒刪乾淨就停電時留下的
                 remove(f)
             os.mkdir(OLD + ".tp-new", 0o700)
             for src, name in (*((f"{DIR}/{k}.conf", f"{k}.conf") for k in KINDS), (UNIT, "unit")):
-                if os.path.exists(src):         # 缺了的話不會換：見 lost
+                if os.path.exists(src):         # 缺了，或指到別的地方的話不會換：見 incomplete
                     place(src, f"{OLD}.tp-new/{name}")
             os.rename(OLD + ".tp-new", OLD)
         Change(req).save()

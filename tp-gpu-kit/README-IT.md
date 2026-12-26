@@ -1,6 +1,6 @@
 # GPU 隔離環境（tp）：技術說明（審核、手動做法、測試）
 
-**R2.3.3 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
+**R2.3.4 技術參考，僅供可信管理員。** 操作順序、角色與授權以 `README.md`、`REVIEW.md` 和角色手冊為準。本文保留原來的硬體、VM、網路、容器及維修資料。手動命令會略過部分檢查，請勿照抄部署或作為驗收證明。
 
 下文的 `GPU_VPN_IP` 為代號。Claude 伺服器與跳板分屬不同信任範圍。所有關於網路隔離的預期行為必須另行實證。使用者在容器可讀的內容可以經指令、日誌或檔案傳回。
 
@@ -165,7 +165,7 @@ Switch 碼、開通碼、直連金鑰碼和直連碼只在獨立管理員間傳�
 | 開機與變更 | `restart: "no"`：開機時 Docker 不會自己啟動容器。`tp-gpu.service` 依序套用防火牆、啟動容器、檢查設定。之後每分鐘重新套用並檢查一次，任何一步失敗就停止容器 | systemd/、check-containers.py |
 | 建置 | 共用映像在別台電腦建置後搬進 VM；每位同事的映像建置時不能上網，也不從任何 registry 下載；Python 只裝預先編譯好的套件 | Dockerfile.base、Dockerfile、compose.yaml |
 | 加裝的 Python 套件 | 也在建置用的電腦打包（見「加裝的 Python 套件」），只用預先編譯好的套件，每個檔案核對 PyPI 給的 SHA-256，打包時不執行套件的程式。VM 只接受一般檔案和目錄，換上前確認是照 VM 上同一個共用映像打包的；解開後擁有者是 root，以唯讀掛在每個容器的 `/opt/tp-extra`，同事改不了，所以不能用它影響別人的容器。加裝的套件和映像裡的一樣，是在容器裡執行的第三方程式，加之前請同樣審核 | `gpu-side.py`、Dockerfile、compose.yaml；check-containers.py 檢查掛載 |
-| 專案的套件環境（`tp env`） | 同事自己要的套件：在 Claude Code 伺服器下載、核對 SHA-256 後傳進這位同事的 `/workspace`，在容器裡以 `dev` 的身分核對、解開和安裝，只有這位同事的容器用得到。不提高權限，不改映像和 `/opt/tp-extra`；解開時去掉 setuid、setgid，拒絕寫到環境外面的路徑，不執行套件的安裝腳本。和映像裡的套件一樣，是在容器裡執行的第三方程式；容器的連出、連入限制照舊 | `claude-side/tp-env.py`、`claude-side/tp`（見「R2.3.1 客戶端設定」） |
+| 專案的套件環境（`tp env`） | 同事自己要的套件：在 Claude Code 伺服器下載、核對 SHA-256 後傳進這位同事的 `/workspace`，在容器裡以 `dev` 的身分核對、解開和安裝，只有這位同事的容器用得到。不提高權限，不改映像和 `/opt/tp-extra`；解開時去掉 setuid、setgid，拒絕寫到環境外面的路徑，不執行套件的安裝腳本。和映像裡的套件一樣，是在容器裡執行的第三方程式；容器的連出、連入限制照舊 | `claude-side/tp-env.py`、`claude-side/tp`（見「R2.3.4 客戶端設定」） |
 | 指定資料夾、放入資料（R2.2.5 起，預設關閉） | 只在 VM 上多一個給 tpadmin 的入口，容器的設定和掛載都不變。開啟後，這位同事的 workspace 以 ID 對應掛載再掛一次到 `/srv/tp-gpu/export/user<編號>`（`nosymfollow,noexec,nosuid,nodev`），上層目錄只有 tpadmin 能進入。「放入資料」以 root 把 VM 上的資料夾複製到這位同事專案的 `data/`，暫存區 `/srv/tp-gpu/user<編號>/incoming` 只有 root 能進入。這兩處容器都看不到，也不能掛進容器。R2.2.6 起也可以在 GPU 伺服器用管理員自己的帳號一步放入（經平常登入 VM 的 SSH，不新增帳號、金鑰、連接埠或防火牆規則），並另外寫一份唯讀的放入記錄到這位同事原本就唯讀掛進容器的 `keys`，容器的設定不變。做法、限制和使用規則見「指定資料夾」 | `container/tp-gpu-export.py`、`systemd/tp-gpu-export@.service`、`gpu-side.py`；check-containers.py 檢查掛載 |
 | 資源 | 每個容器有記憶體和程序數上限，紀錄檔會自動輪替 | compose.yaml |
 | VM 的帳號 | 同事不需要 VM 的帳號。不要把任何人加進 VM 的 docker 群組（等同 VM 的 root） | — |
@@ -509,7 +509,7 @@ sudo ss -ltnH 'sport >= :26022 and sport <= :26299' | awk '{print $4}'     # 78 
 
 | 階段 | 做什麼 | 接下來 |
 |---|---|---|
-| `try` | 記下原來哪幾條連著（剛好在重新連線時最多等 60 秒）。用臨時的 `tp-direct-try@` 登入新的位址，兩把金鑰各一次，不開埠；明確被拒絕就不再試。只換金鑰時不登入（跳板機還不收新的），只確認換得了：原來的設定檔都在、systemd 會照做、讀得到兩條連線的狀態 | 都登入得了 → `new`；換金鑰、換得了 → `wait`；不行 → 結束，沒有變更 |
+| `try` | 記下原來哪幾條連著（剛好在重新連線時最多等 60 秒）。用臨時的 `tp-direct-try@` 登入新的位址，兩把金鑰各一次，不開埠；明確被拒絕就不再試。只換金鑰時不登入（跳板機還不收新的），只確認換得了：原來的設定檔都在、內容也對（見下面「原來的設定要完整才換」）、systemd 會照做、讀得到兩條連線的狀態 | 都登入得了 → `new`；換金鑰、換得了 → `wait`；不行 → 結束，沒有變更 |
 | `new` | 換同事用的，連上後換管理用的；每條最多等 60 秒，最後兩條一起維持 20 秒 | 成功 → `keep`；失敗、中途停掉或重新開機 → `old` |
 | `old` | 換回原來的設定、重新連線，最多等 90 秒，連上後維持 10 秒 | 兩條都重新啟動過、原來連著的都連回來 → 結束；沒有 → 說明恢復失敗，到 `wait` |
 | `wait` | 兩組輪流試，每組 60 秒（被拒絕時 20 秒），直到有一組連上。只連上一條時不動它，另一條照樣重試：只要它還連著，就一直停在這一組，重新開機以後也是。維持不到 20 秒就斷的不算連上；一直這樣的話，5 分鐘後也換另一組 | 新的連上 → `keep`；原來的連上 → 結束 |
@@ -527,15 +527,31 @@ sudo ss -ltnH 'sport >= :26022 and sport <= :26299' | awk '{print $4}'     # 78 
 - **不會兩邊都沒有**：原來的設定檔、單元檔複製到 `/etc/tp-direct/old`，私鑰和 `known_hosts` 在 `keep` 以前不動。設定檔一次整個換掉並寫進磁碟；不管停在哪一步，正在用的設定檔指到的主機金鑰和私鑰都是完整的一組。連線只會重新啟動，不會只是停掉。換的時候 `IPAddressAllow` 同時有新舊兩個位址。
 - **換金鑰**：新的是 `users.key.new`、`admin.key.new`。先在 `try` 確認換得了，到 `wait` 以後 `gpu-side.py` 才印出新的直連金鑰碼（R2.3.3 起）：對方貼上以後原來的金鑰就沒有用了，全靠這個服務換過去；它沒有接手或換不了的話，新的金鑰刪掉、不印。在 `wait` 先用原來的；跳板機改收新的、原來的連不上時才輪到新的。兩條都用新的連上、還在維持 20 秒的時候，不接受另一個直連碼。
 - **限制**：這個服務寫得了的只有 `/etc/tp-direct` 和 `/etc/systemd/system`，沒有改網路設定的權限（`CapabilityBoundingSet` 沒有 `CAP_NET_ADMIN`），只執行 `systemctl` 和 `journalctl`，只碰 `tp-direct@`、`tp-direct-try@`。
-- **原來的設定要完整才換**（R2.3.3 起）：換不回來的話就不換。`gpu-side.py` 把這台分成三種（`direct_check()`）：
+- **原來的設定要完整才換**（R2.3.3 起；R2.3.4 起內容也要對得上）：換不回來的話就不換。`gpu-side.py` 把這台分成三種（`direct_check()`）：
 
   | 狀態 | 怎樣算 | 貼上直連碼時 |
   |---|---|---|
   | 第一次設定 | 檔案不齊全，而且沒有設定過的跡象。只產生過金鑰、停在第一次寫檔案的時候都算 | 直接寫入、啟動 |
-  | 完整 | `known_hosts`、`users.conf`、`admin.conf`、`tp-direct@.service` 都在，內容完整、位址對得上，`ssh -G` 讀得懂；兩把私鑰都讀得出來；照擁有者和權限，帳號 `tp-direct` 都讀得到，私鑰別人讀不到 | 上面的步驟 |
-  | 設定過，但是不完整 | 不符合上面任何一項，但是有任何一樣設定過的跡象：`gpu.json` 記下的直連碼、`last.json`、還沒有結果的變更、服務設成開機時啟動，或有一條正連著 | 先補回來才換；不補就不換，連著的不動 |
+  | 完整 | `known_hosts`、`users.conf`、`admin.conf`、`tp-direct@.service` 都在，內容完整，`ssh -G` 讀得懂，每一項都對得上（R2.3.4 起，見下）；兩把私鑰都讀得出來，也各是自己那一條的（R2.3.4 起，見下）；照擁有者和權限，帳號 `tp-direct` 都讀得到，私鑰別人讀不到 | 上面的步驟 |
+  | 設定過，但是不完整或不對 | 不符合上面任何一項，但是有任何一樣設定過的跡象：`gpu.json` 記下的直連碼、`last.json`、還沒有結果的變更、服務設成開機時啟動，或有一條正連著 | 先補回來才換；不補就不換，連著的不動 |
 
-  補設定檔時先核對：直連碼要和還在的設定檔、`known_hosts`、服務，以及兩條連線實際連著的位址都對得上，才照它寫入有問題的那幾個。只是擁有者、權限不對的，改回來就好，不用直連碼。都不重新啟動；`tp-direct@.service` 不見過的話另外執行 `systemctl start`，對連著的沒有影響，只啟動這段時間斷掉、systemd 不再重試的。換金鑰和選 6 也先經過同樣的檢查：不完整時不換金鑰、不換直連的服務；`tp-direct@.service` 不見了又補不回來、還有連線連著時，選 6 整個停下來，因為換其他檔案時的 `daemon-reload` 會讓連著的斷線以後不再重試。`tp-direct-change.py` 開始換以前自己也再核對一次原來的檔案。
+  **對得上**（R2.3.4 起，`direct_right()`、`direct_wrong()`）看的是 `ssh -G` 印出來的，也就是 ssh 自己讀到的，不是檔案的文字，所以大小寫、引號、寫法不同沒有關係：
+
+  - `IdentityFile` 只有一把，是 `/etc/tp-direct/<users 或 admin>.key`；
+  - `UserKnownHostsFile` 是 `/etc/tp-direct/known_hosts`，`GlobalKnownHostsFile` 是 `/dev/null`，`HostKeyAlias` 是 `tp-jump`，`StrictHostKeyChecking` 是 `yes`；
+  - `HostName`、`Port`、`User` 是同一台跳板機，`IPAddressAllow` 也准連到那裡，`ExecStart` 用的是這兩個設定檔；
+  - 每一個 `RemoteForward`：在跳板機開哪個埠、轉到哪裡，順序和數量都相同，`ExitOnForwardFailure` 是 `yes`。管理用的那一個轉到這台 sshd 的哪一個埠都對；sshd 的設定寫錯、看不出來時不比；
+  - `known_hosts` 只有一把主機金鑰，名稱是 `tp-jump`。
+
+  這台記下的直連碼就是這一台的（有一個設定檔寫的是它，或連著的都是它），每一項都要和它一樣，包括主機金鑰。沒有記下（正常設定過的都會記下），或記下的是更早的另一台時，只看兩條連線彼此、和其他檔案對不對得上；這時整組都一致卻是錯的，例如 `known_hosts` 換成另一把格式正確的金鑰，看不出來，斷線或換不成要換回來時才會發現。沒有列的選項不看，例如自己加的 `ProxyCommand`：說它不對、照直連碼補回去的話，反而會拿掉連線需要的東西。有新的金鑰在等時，設定檔指到 `wait` 裡的 `known_hosts` 和 `<users 或 admin>.key.new` 也對。
+
+  **私鑰檔裡是哪一條的金鑰**（R2.3.4 起，`direct_pub()`）：看金鑰的註解，產生時寫的是 `tp-direct:users` 或 `tp-direct:admin`。兩個檔案放反了，或 `admin.key` 裡其實是同事用的金鑰時，登入得了，所以 `try` 看不出來；但是跳板機不准它開另一條的埠（`permitlisten`），斷線以後就連不回來。這和私鑰不見了一樣：不能換跳板機，要換一組新的金鑰。放回來的是這一條以前用過、跳板機已經不收的舊金鑰時，註解沒有錯，看不出來。
+
+  設定檔不對的列出是哪一項、應該是什麼，和缺檔案一樣，先補回來才能換。同一份內容寫進 `change.json` 的 `check`，`tp-direct-change.py` 開始換以前再比一次（`astray()`），只看換以前連著的那幾條；不同就結束，沒有變更。R2.3.3 以前留下、還沒有結果的變更沒有這一項，照原來的做法接著做。
+
+  **主機金鑰不同時不猜**（`direct_other_key()`）：先用 `ssh-keyscan` 看跳板機現在用的是不是記下的那一把。是的話才照記下的補；不是，或連不到它而檔案寫的是別的一把時，不補，說出兩邊的指紋，請管理員核對。它只決定要不要照記下的補，看到的金鑰不會寫進任何檔案。
+
+  補設定檔時先核對：直連碼要和還在的設定檔、`known_hosts`、服務，以及兩條連線實際連著的位址都對得上，才照它寫入有問題的那幾個；有問題的那幾個本來就不對，不拿來比。只是擁有者、權限不對的，改回來就好，不用直連碼。都不重新啟動；`tp-direct@.service` 不見過的話另外執行 `systemctl start`，對連著的沒有影響，只啟動這段時間斷掉、systemd 不再重試的。換金鑰和選 6 也先經過同樣的檢查：不完整或不對時不換金鑰、不換直連的服務；`tp-direct@.service` 不見了又補不回來、還有連線連著時，選 6 整個停下來，因為換其他檔案時的 `daemon-reload` 會讓連著的斷線以後不再重試。`tp-direct-change.py` 開始換以前自己也再核對一次原來的檔案。
 - 結果在 `/etc/tp-direct/last.json`，下次執行 `gpu-side.py` 時印出來。過程：`sudo journalctl -u tp-direct-change`。換好或換回來以後磁碟才滿、只差結果寫不下來的話，`gpu-side.py` 會說沒有留下結果，連線不受影響。換到一半就滿了的話，每一步都要先記進 `change.json` 才做，所以要等有空間才會接著換好或換回來：在那之前服務每 5 秒再試一次，連線停在那時的樣子：可能只有一條連著，也可能兩條連著不同的跳板機。換以前先看 `df -h /`。
 
 ## VM 裡：驅動、Docker、映像
@@ -1069,7 +1085,7 @@ findmnt -rn -o TARGET,OPTIONS | grep '^/srv/tp-gpu/export/'          # 實際掛
 
 GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同事以前：試用驗收」試一次（每一步寫了目的和應該看到什麼）。逐項的完整做法見「驗收」的「指定資料夾、放入資料（VM 裡）」。
 
-## R2.3.3 客戶端設定
+## R2.3.4 客戶端設定
 
 `tp mode` 讓每個帳號依專案選擇 local 或 gpu（預設）。R2.2.4 起取消 auto：`tp mode auto` 會被拒絕，modes.json 裡舊版存的 auto 讀作 gpu，下次儲存時寫成 gpu。設定放在 `~/.config/tp/modes.json`。`tp mode show` 和切換均可離線操作；切換只接受終端輸入，由 Claude Code 執行時（有環境變數 `CLAUDECODE`，或標準輸入不是終端）只能查詢。子資料夾另有 `.git` 或 `.tp-project` 而未另行設定時，沿用上層最近一個已設定的模式。local 下所有遠端子指令在連線前結束，狀態碼為 2。另有個人 `SessionStart` 和 `PreToolUse` Hooks 提示執行位置、防止常見的 Bash 誤操作，並阻止 Claude 用 Bash 或編輯工具修改 `~/.config/tp` 和 tp 程式。gpu 模式的 Bash 只接受一個 tp、唯讀指令、整理檔案的指令（cd mkdir rmdir touch rm mv cp ln chmod）或 Git（含 init、clone；會執行程式的選項如 `--exec`、`--upload-pack`、`-u`、`--template`、`-c`/`--config` 除外）。唯讀指令是 pwd ls cat head tail wc rg grep stat file du df which、sha256sum sha1sum sha512sum md5sum b2sum cksum cmp diff、realpath readlink basename dirname、date id whoami uname hostname nproc free uptime ps pgrep、cut tr nl tac jq 和 find sort uniq sed（pkill、pidwait 和 pgrep 是同一支程式，但只有以 pgrep 的名稱執行時才只印出、不送信號也不等待，所以只放行 pgrep），會寫檔或執行其他程式的選項一律拒絕：find 的 -exec、-execdir、-ok、-okdir、-delete、-fprint、-fprint0、-fprintf、-fls，sort 的 -o、-T、--compress-program，diff 的 -l（經 pr 分頁），file 的 -C，rg 的 --pre、--pre-glob、--hostname-bin，以及 uniq 在輸入檔之後的輸出檔（`*.txt`、`{a,b}` 可能展開成兩個檔，也拒絕）；長選項的縮寫（如 `--out`）和合併的短選項（如 `-ro`）也算。sed 只接受 `sed -n '10,20p' 檔案` 這種只印出幾行的寫法。唯讀指令之間可以用 `|` 接起來，最前面也可以是 `tp log`、`tp ps` 或只查閱的 Git（status log show diff ls-files rev-parse blame）；其他 tp 指令不接 `|`，因為後面的指令先結束時，`tp run` 會連帶停掉容器裡的程式。tp 以外的指令可以加 `2>&1`、`2>/dev/null`（也接受 `2> /dev/null`）；tp 指令不加轉向，tp 的錯誤和狀態訊息才不會被過濾或丟掉。整理檔案的指令（含接在 `|` 後面的）碰到 `~/.config/tp`、`~/.local/bin/tp`、`~/.local/bin/tp-mode.py`、`~/.local/bin/tp-env.py` 或含有它們的資料夾（例如家目錄，所以 `cp 檔案 ~` 也會被拒絕）時拒絕：`~`（含 `~+`；`~-` 一律拒絕）、萬用字元、`{a,b}`、`{1..3}`、相對路徑和選項裡的路徑都照 shell 的方式展開後比對，展開超過 4096 個時拒絕。gpu 模式依引號判斷 Bash 指令：單引號裡的內容原樣交給容器；雙引號裡不能有 `$` 或反引號（會先在本機展開）；引號外除了上述的 `|`、`2>&1` 和 `2>/dev/null`，不能串接、轉向、換行或展開。在家目錄（或它的上層、`/`）開啟時，SessionStart 另外提示先進入專案資料夾。modes.json 無法安全讀取時，`tp` 不連線，Claude 只能執行唯讀指令、整理檔案和 Git，不會改用預設的 gpu，訊息會寫明原因和修正方式。一般終端不會自動改道。升級細節見 `手冊-Claude伺服器.md`，操作與限制見 `手冊-用戶.md`。Switch 角色沿用 R2.2.2（R2.2.2 只因共用的 `gpu-side.py` 修正維護連線指令而改版），GPU 角色到 R2.2.4 為止也是。R2.2.3 只改 Claude 角色；R2.2.4 改了 Claude、跳板和構建機角色：跳板見「隔離方式」連線路徑表的「跳板機」一列，構建機見「共用映像 tp-gpu-base」的「建置用的電腦缺 Docker 時」。R2.2.5 改了 GPU 和 Claude 角色：GPU 角色見「指定資料夾」，Claude 角色見下一段的 `tp data`。R2.2.6 也只改 GPU 和 Claude 角色：GPU 角色見「放入資料」的唯讀放入記錄和 GPU 伺服器上一步放入，Claude 角色見下一段 `tp data` 的放入記錄；跳板和構建機角色沿用 R2.2.4，Switch 角色沿用 R2.2.2。R2.2.7 只改 GPU 角色（放入資料的選單）。R2.3.0 改了 GPU 和跳板角色（見「連線路徑」的直連），Claude 角色沿用 R2.2.6：連線碼、同事的 SSH 設定和 `tp` 都不變。
 
@@ -1111,7 +1127,7 @@ GPU 管理員交給同事以前，照 `手冊-GPU伺服器.md` 的「交給同�
 
 ## 驗收
 
-以下是原開發架構的參考案例。R2.3.3 實測範圍及現場核對項目以 `REVIEW.md` 為準。
+以下是原開發架構的參考案例。R2.3.4 實測範圍及現場核對項目以 `REVIEW.md` 為準。
 
 ### GPU 伺服器
 
@@ -1273,6 +1289,7 @@ UDP：在 VM 上開一個接收端（上一節的 `python3` 指令），在 30 �
   4. 不執行第 2 步，再貼一次同一個直連碼：應該看到「✓ 直連換好了」。
   5. 跳板機照第 1 步把埠填回原來的，印出直連碼，GPU 伺服器貼上換回來；看到「✓ 直連換好了」以後，再關掉跳板機的 2200。
   6. 試一次設定檔不見了（R2.3.3 起）。在 GPU 伺服器執行 `sudo mv /etc/tp-direct/admin.conf /root/`，再執行腳本：進主選單時應該提醒選 7，選 7 應該列出「/etc/tp-direct/admin.conf：不見了」並問「現在補回來？」，按 Enter 補回來。`sudo cmp /etc/tp-direct/admin.conf /root/admin.conf` 沒有輸出就是和原來相同，最後刪掉 `/root/admin.conf`。前後各執行一次 `systemctl show -p ActiveEnterTimestamp tp-direct@users tp-direct@admin`，時間應該相同：兩條連線都沒有斷過。
+  7. 再試一次檔案都在、內容卻不對（R2.3.4 起）。GPU 伺服器先留一份 `sudo cp -p /etc/tp-direct/admin.conf /root/`，再把私鑰的路徑改錯：`sudo sed -i 's#/admin.key#/gone.key#' /etc/tp-direct/admin.conf`。選 7 應該列出「內容不對，IdentityFile 是 /etc/tp-direct/gone.key，應該是 /etc/tp-direct/admin.key」。這時貼上任何直連碼，都應該先問「現在補回來？」：回答 n 就不會換。最後按 Enter 補回來，照第 6 步用 `cmp` 核對、刪掉 `/root/admin.conf`，並確認兩條連線都沒有斷過。這幾步只改檔案，不要自己重新啟動 `tp-direct@admin`。
 
 ### 防火牆和檢查（VM 裡）
 
@@ -1663,6 +1680,6 @@ sudo sh -c 'grep -l dbg-container-exec /etc/sudoers.d/tmp* 2>/dev/null'
 
 不會動：舊版的專案資料夾和裡面的 `debug/`、`/etc/ssh/sshd_config.before-gpu-debug`（舊版的備份，確認不需要以後自己刪）。每個帳號裡的舊版設定（`~/.ssh/config` 的 `gpu-debug` 區塊等），`install-tp.py --remove` 會一起移除，清單見 `手冊-用戶.md` 的「移除」。
 
-## R2.3.3 測試狀態
+## R2.3.4 測試狀態
 
 見 `REVIEW.md`。本版未繼承其他版本的通過記錄。

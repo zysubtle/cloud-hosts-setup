@@ -2848,7 +2848,8 @@ def journal_tail(unit, n=8):
 # 第一次設定（還沒有設定檔）由這裡直接寫入、啟動。之後的變更（貼上另一個直連碼、換金鑰、換新版的服務）這裡只準備，
 # 放進 /etc/tp-direct/request，由服務 tp-direct-change 先試、再換，連不上就自動換回原來的（host/tp-direct-change.py）。
 # 管理員多半是沿著直連登入這台的：換到一半他的連線就斷了，這個腳本也跟著結束，所以那些步驟不能靠它做完。
-# 換得回來的前提是原來的設定完整：設定過以後缺了檔案的話，不當成第一次設定，先補回來才換（direct_check、direct_mend）。
+# 換得回來的前提是原來的設定完整、對得上：設定過以後缺了檔案，或檔案指到別的私鑰、主機金鑰、跳板機的話，不當成第一次設定，
+# 先補回來才換（direct_check、direct_mend）。
 DIRECT_DIR = "/etc/tp-direct"
 DIRECT_UNIT = "tp-direct@.service"
 DIRECT_CHANGE = "tp-direct-change.service"
@@ -2956,20 +2957,24 @@ def direct_unit(kind):
 
 def direct_pub(kind, new=None):
     """這條連線的公開金鑰（從私鑰算出來）；還沒產生時是 None。有新的金鑰在等跳板機接受時是新的那一把；
-    new 是空字串時一定是正在用的那一把。"""
+    new 是空字串時一定是正在用的那一把。讀不出來，或是另一條連線的金鑰時丟出 Fail。"""
     path = P(f"{DIRECT_DIR}/{kind}.key") + ((".new" if direct_staged() else "") if new is None else new)
     if not os.path.exists(path):
         return None
     # 從標準輸入給：權限不對的檔案 ssh-keygen 不讀，那是另一回事（direct_shut）。-P：不會停下來問密碼
     r = run(["ssh-keygen", "-y", "-P", "", "-f", "/dev/stdin"], check=False, capture=True, show=False, input=read_text(path))
     try:
-        return ssh_key((r.stdout or "").strip())
+        pub = ssh_key((r.stdout or "").strip())
     except ValueError:
         raise Fail(f"讀不出 {DIRECT_DIR}/{kind}.key 的公開金鑰：{(r.stderr or '').strip()}") from None
+    # 註解寫著是哪一條的（direct_new_key）。放錯的話登入得了，試登入看不出來；但是跳板機不准它開這一條的埠，斷線就連不回來
+    if any(r.stdout.split()[2:] == [f"tp-direct:{k}"] for k, _ in DIRECT_LINKS if k != kind):
+        raise Fail(f"{DIRECT_DIR}/{kind}.key 裡是另一條連線的金鑰")
+    return pub
 
 
 def direct_has_key(kind, new=None):
-    """這把私鑰在，也讀得出來。new 同 direct_pub。"""
+    """這把私鑰在，讀得出來，也是這一條的。new 同 direct_pub。"""
     try:
         return bool(direct_pub(kind, new))
     except Fail:
@@ -3051,8 +3056,9 @@ def direct_conf_text(kind, j):
 
 
 def direct_jump(st):
-    """直連碼的內容；還沒貼上時是 None。"""
-    return (st.get("direct") or {}).get("jump")
+    """這台現在用的直連碼的內容：這台記下的，或背景剛換好、還沒有記下的（見 direct_news）。還沒貼上時是 None。"""
+    last, d = direct_json("last.json") or {}, st.get("direct") or {}
+    return last.get("result") == "new" and last["id"] != d.get("seen") and last["jump"] or d.get("jump")
 
 
 def direct_links():
@@ -3060,6 +3066,7 @@ def direct_links():
     ssh 只在啟動時讀設定檔：設定檔換了、服務是 active，都不表示連著的就是設定檔裡的那一台，要看它的 TCP 連線。
     看不出來時是空的。"""
     rows = (run(["ss", "-Htnp", "state", "established"], check=False, capture=True, show=False).stdout or "").splitlines()
+    rows.sort(key=lambda x: int((re.findall(r"fd=(\d+)", x) or ["0"])[0]))      # ssh 最先開的是到跳板機的那一條
     out = {}
     for kind, _ in DIRECT_LINKS:
         unit = direct_unit(kind)
@@ -3110,6 +3117,8 @@ def direct_state(st):
                 say(f"  {DIRECT_CHANGE} 會一直要求 systemd 重新啟動它，不用操作")
             elif rec and any(read_text(P(dst)) != kit_text(rel) for rel, dst in DIRECT_CHANGE_FILES):
                 say("  這台換設定的程式不是這一版的，不會再試。先選 6「套用新版的設定包」")
+            elif kind in bad:
+                say("  是這個設定檔的內容不對，見下面。不要直接重新啟動服務，會連不回來")
             else:
                 say(f"  要換的話，再貼一次 {where} 的直連碼：會先試過才換。不要直接重新啟動服務，連不上的話沒有人會換回來")
             continue
@@ -3137,37 +3146,79 @@ def direct_state(st):
     return up
 
 
-# ---- 直連的設定檔和私鑰齊不齊全 ----
+# ---- 直連的設定檔和私鑰齊不齊全、對不對得上 ----
 
 def direct_core(kind, text):
-    """設定檔裡決定連到哪裡、開哪些埠的部分：(位址, 埠, 帳號, 在跳板機開的埠)。不完整時是 None。"""
+    """設定檔裡決定連到哪裡的部分：(位址, 埠, 帳號, 在跳板機開的第一個埠)。不完整時是 None。寫的對不對見 direct_wrong。"""
     one = [re.findall(rf"^\s*{x}\s+(\S+)\s*$", text, re.M)
            for x in ("HostName", "Port", "User", "HostKeyAlias", "UserKnownHostsFile", "IdentityFile")]
     ports = re.findall(r"^\s*RemoteForward\s+127\.0\.0\.1:(\d+)\s+\S+\s*$", text, re.M)
     if any(len(x) != 1 for x in one) or len(ports) != (1 if kind == "admin" else PORT_LAST - PORT_FIRST + 1):
         return None
-    return *(x[0] for x in one[:3]), ports
+    return *(x[0] for x in one[:3]), ports[0]
 
 
-def direct_hostkey(text):
-    """known_hosts 裡跳板機的主機金鑰；沒有或不完整時是 None。"""
+def direct_want(kind, j):
+    """照直連碼 j 寫的設定檔，direct_core 是什麼。"""
+    return j["jump"], str(j["port"]), j["user"], str(j["admin" if kind == "admin" else "listen"])
+
+
+def direct_hostkeys(text):
+    """known_hosts 裡跳板機的主機金鑰，應該只有一把（ssh 每一行都接受）。有別的內容，或不完整時是空的。"""
+    lines = [x for x in text.splitlines() if x.strip() and not x.startswith("#")]
     try:
-        return next((ssh_key(x[8:], HOSTKEY_TYPES) for x in text.splitlines() if x.startswith("tp-jump ")), None)
+        return list(dict.fromkeys(ssh_key(x[8:] if x.startswith("tp-jump ") else "", HOSTKEY_TYPES) for x in lines))
     except ValueError:
-        return None
+        return []
 
 
 def direct_allowed(text):
-    """服務可以連到哪些位址（IPAddressAllow）；沒有這一行，或不是完整的服務時是空的。"""
+    """服務可以連到哪些位址（IPAddressAllow）；沒有這一行、不是完整的服務，或用的不是這兩個設定檔時是空的。"""
     m = re.search(r"^IPAddressAllow=(.*)$", text, re.M)
-    return m.group(1).split() if m and re.search(r"^ExecStart=\S.*\n(.*\n)*\[Install\]$", text, re.M) else []
+    whole = re.search(r"^ExecStart=/usr/bin/ssh -F /etc/tp-direct/%i\.conf .*tp-jump\n(.*\n)*\[Install\]$", text, re.M)
+    return m.group(1).split() if m and whole else []
 
 
-def direct_garbled(kind):
-    """ssh 讀不讀得懂這條連線的設定檔：讀不懂時回傳它說的原因。連著的那一個早就讀過了，不會發現。"""
-    path = P(DIRECT_FILES[kind])
-    r = run(["ssh", "-G", "-F", path, "tp-jump"], check=False, capture=True, show=False)       # -G：只讀設定，不連線
-    return (r.stderr.strip() or f"結束碼 {r.returncode}").splitlines()[0].replace(path, "").strip(": ") if r.returncode else ""
+def direct_dest(text):
+    """設定檔裡每個埠轉到哪裡：[「位址:埠」]。"""
+    return [re.sub(r"[][]", "", x) for x in re.findall(r"^\s*RemoteForward\s+\S+\s+(\S+)\s*$", text, re.M)]
+
+
+def direct_right(kind, want, text, new=False):
+    """這條連線的設定檔（現在的內容是 text）應該寫什麼：{選項: [值]}。連到 want 那一台（見 direct_core），用這一條自己的私鑰，照
+    known_hosts 嚴格核對主機金鑰，每個埠轉到該去的地方。new：等跳板機接受的那一組金鑰。tp-direct-change 也照這一份核對原來的設定。"""
+    d, to = P(DIRECT_DIR), [f"{VM_IP}:{p}" for p in range(PORT_FIRST, PORT_LAST + 1)]
+    if kind == "admin":         # 這台的 sshd 可能不只一個埠，寫哪一個都對；它的設定寫錯了、看不出來時不比
+        to = direct_dest(text)
+        try:
+            mine = [f"127.0.0.1:{p}" for p in sshd_settings().get("port", ["22"])]
+        except Fail:
+            mine = to
+        to = to if set(to) & set(mine) else mine[:1]
+    return {"HostName": [want[0]], "Port": [want[1]], "User": [want[2]], "HostKeyAlias": ["tp-jump"],
+            "UserKnownHostsFile": [f"{d}/wait/known_hosts" if new else f"{d}/known_hosts"], "GlobalKnownHostsFile": ["/dev/null"],
+            "StrictHostKeyChecking": ["yes"], "IdentityFile": [f"{d}/{kind}.key" + (".new" if new else "")],
+            "ExitOnForwardFailure": ["yes"], "RemoteForward": [f"127.0.0.1:{int(want[3]) + i} {x}" for i, x in enumerate(to)]}
+
+
+def direct_wrong(kind, want, text, waiting):
+    """這條連線的設定檔（內容是 text）有沒有指到別的地方；沒有的話是空的，有的話說明是哪一項、應該是什麼（direct_right）。照 ssh
+    自己讀到的比（-G：只讀設定，不連線）：連著的那一個早就讀過了，不會發現。waiting：有新的金鑰在等，現在試的可能是那一組，也對。"""
+    path, got, out = P(DIRECT_FILES[kind]), {}, []
+    r = run(["ssh", "-G", "-F", path, "tp-jump"], check=False, capture=True, show=False)
+    if r.returncode:
+        error = (r.stderr.strip() or f"結束碼 {r.returncode}").splitlines()[0].replace(path, "").strip(": ")
+        return f"ssh 讀不懂（{error}）"
+    for x in r.stdout.replace("stricthostkeychecking true", "stricthostkeychecking yes").splitlines():  # yes 它印成 true
+        name, _, value = x.partition(" ")
+        got.setdefault(name, []).append(re.sub(r"[][]", "", value) if name == "remoteforward" else value)
+    new = waiting and got.get("userknownhostsfile") == [f"{P(DIRECT_DIR)}/wait/known_hosts"]
+    for name, right in direct_right(kind, want, text, new).items():
+        now, n = got.get(name.lower(), []), len(right)
+        if now != right:                # 只說第一個不同的地方
+            a, b = next((a, b) for a, b in zip(now + [""] * n, right + [""] * (len(now) + 1)) if a != b)
+            out.append(f"{name} 是 {a or '空的'}，應該是 {b}" if b else f"多了 {name} {a}")
+    return "內容不對，" + "；".join(out) if out else ""
 
 
 def direct_owner(path):
@@ -3199,29 +3250,39 @@ def direct_shut(name=""):
 def direct_check(st):
     """直連設定到哪裡了：(狀態, 不能用的檔案 {名稱: 怎麼了}, 補不回來的私鑰 [kind])。名稱見 direct_paths。狀態是：
       first   第一次設定：沒有設定過，檔案也不齊全（什麼都沒有、只產生了金鑰、停在寫檔案的時候）
-      ready   檔案都齊全，服務重新啟動的話用得了
-      broken  設定過，但是有檔案不見了、不完整、ssh 讀不懂，或帳號 tp-direct 讀不到（DIRECT_SHUT：內容沒有壞）
+      ready   檔案都齊全、對得上，服務重新啟動的話用得了
+      broken  設定過，但是有檔案不見了、不完整、ssh 讀不懂、指到別的地方（私鑰、known_hosts、跳板機、埠），主機金鑰不是記下的
+              那一把，或帳號 tp-direct 讀不到（DIRECT_SHUT：內容沒有壞）
 
     broken 不能當成第一次設定：兩條連線可能還連著（ssh 只在啟動時讀這些檔案），直接覆寫、重新啟動的話，連不上也換不回來。
     記下了連到哪一台、有換過設定的記錄、設成開機時啟動，或正在連著，有一樣就是設定過。
     正在換成另一個直連碼時，設定檔由 tp-direct-change 管（它有兩組的備份），這裡只看私鑰。"""
-    rec, now, bad = direct_pending(), direct_texts(), {}
-
-    def fault(name):
-        bad[name] = "不完整，或和其他設定檔對不上" if os.path.exists(P(DIRECT_FILES[name])) else "不見了"
+    rec, now, j, bad = direct_pending(), direct_texts(), direct_jump(st), {}
     if not (rec and rec["new"] == "next"):
         cores = {kind: direct_core(kind, now[kind]) for kind, _ in DIRECT_LINKS}
-        if not direct_hostkey(now["known_hosts"]):
-            fault("known_hosts")
-        for kind in cores:
-            error = direct_garbled(kind) if cores[kind] else ""
-            if not cores[kind]:
-                fault(kind)
-            elif error:
-                bad[kind] = f"ssh 讀不懂（{error}）"
-        allowed = direct_allowed(now["unit"])
-        if not allowed or any(x and x[0] not in allowed for x in cores.values()):
-            fault("unit")
+        keys, allowed, whole = direct_hostkeys(now["known_hosts"]), direct_allowed(now["unit"]), [x for x in cores.values() if x]
+        # 記下的直連碼是這一台的（有一個設定檔寫的，或連著的就是它），每個檔案都要和它一樣；不是的話，只看檔案彼此對不對得上
+        if j and (j["jump"], str(j["port"])) not in [x[:2] for x in whole] and \
+                {there for _, there, _ in direct_links().values() if there} != {f"{j['jump']}:{j['port']}"}:
+            j = None
+        half = "不完整，或和其他設定檔對不上"
+        if not keys:
+            bad["known_hosts"] = half
+        elif j and keys != [j["hostkey"]]:
+            bad["known_hosts"] = (f"主機金鑰和這台記下的直連碼不同，檔案裡的指紋是 {'、'.join(map(fingerprint, keys))}，"
+                                  f"直連碼的是 {fingerprint(j['hostkey'])}")
+        elif len(keys) > 1:
+            bad["known_hosts"] = f"有 {len(keys)} 把主機金鑰，只能有一把"
+        for kind, core in cores.items():
+            why = direct_wrong(kind, direct_want(kind, j) if j else core, now[kind], bool(rec)) if core else half
+            if not why and any(x[:3] != core[:3] for x in whole) and not j:
+                why = f"和另一條連線的不同，這裡連到 {core[0]}:{core[1]}（帳號 {core[2]}）"
+            if why:
+                bad[kind] = why
+        places = {j["jump"]} if j else {x[0] for x in whole}
+        if not allowed or len(places) == 1 and not places <= set(allowed):
+            bad["unit"] = half
+        bad = {name: why if os.path.exists(P(DIRECT_FILES[name])) else "不見了" for name, why in bad.items()}
         for name in ("known_hosts", *cores):
             if name not in bad and direct_shut(os.path.basename(DIRECT_FILES[name])):
                 bad[name] = DIRECT_SHUT
@@ -3249,48 +3310,60 @@ def direct_damage(bad, lost):
     for name, why in bad.items():
         say(f"    {direct_paths([name])}：{why}")
     for kind in lost:
-        say(f"    {DIRECT_DIR}/{kind}.key：{direct_names([kind])}的私鑰，不見了或讀不出來")
+        say(f"    {DIRECT_DIR}/{kind}.key：{direct_names([kind])}的私鑰，不見了或讀不出來，或者裡面是另一條連線的金鑰")
     say("  已經連著的連線不受影響，這裡也不會動它們；但是斷線或重新開機以後，會連不回來。")
     if any(why != DIRECT_SHUT for why in bad.values()):
-        say("  設定檔可以補回來：照這台記下的直連碼；沒有記下的話，選「貼上直連碼」貼現在這台跳板機的（請對方再印一次）。")
+        say("  設定檔可以補回來：照這台記下的直連碼；沒有記下，或跳板機後來改過的話，選「貼上直連碼」貼現在這台跳板機的"
+            "（請對方再印一次）。")
     if DIRECT_SHUT in bad.values():
         say("  擁有者和權限可以改回來，檔案的內容不動。")
     if lost:
         say("  私鑰補不回來：選「產生直連金鑰碼」會準備一組新的，請現在這台跳板機的管理員貼上，兩邊就會換成新的。")
 
 
-def direct_fits(j, links):
-    """直連碼 j 是不是這台現在用的那一個：還在的設定檔、連著的位址都要對得上。沒有東西可以比時回傳 None。"""
-    new, now, same = direct_texts(j), direct_texts(), []
-    for kind, (_, there, _) in links.items():
-        core = direct_core(kind, now[kind])
-        if core:
-            same.append(core == direct_core(kind, new[kind]))
-        if there:
-            same.append(there == f"{j['jump']}:{j['port']}")
-    key, allowed = direct_hostkey(now["known_hosts"]), direct_allowed(now["unit"])
-    if key:
-        same.append(key == j["hostkey"])
-    if allowed:
-        same.append(j["jump"] in allowed)
+def direct_fits(j, links, gone, pasted):
+    """直連碼 j 是不是這台現在用的那一個：設定檔（gone 裡的是不能用的，對不上也沒關係）和連著的位址都要對得上。
+    沒有東西可以比時回傳 None。是這台記下的（不是 pasted），設定檔也是它的話，連著別台沒關係：補的是設定檔（見 direct_apart）。"""
+    now = direct_texts()
+    same = {kind: direct_core(kind, now[kind]) == direct_want(kind, j) for kind, _ in DIRECT_LINKS}
+    there = [] if any(same.values()) and not pasted else [x == f"{j['jump']}:{j['port']}" for _, x, _ in links.values() if x]
+    same.update(known_hosts=direct_hostkeys(now["known_hosts"]) == [j["hostkey"]], unit=j["jump"] in direct_allowed(now["unit"]))
+    same = [x for name, x in same.items() if x or name not in gone] + there
     return all(same) if same else None
+
+
+def direct_other_key(j, text):
+    """要照這台記下的直連碼 j 補 known_hosts（現在的內容是 text）以前，先看跳板機現在用的是不是記下的那一把：它換過主機金鑰、這台記下的
+    卻是以前的話，照著補反而會連不回去。不是的話說明以後回傳 True，不接受任何別的金鑰。連不到它時，檔案不見了或只剩前面一段才照 j 補；
+    寫的是別的，就不知道是哪一邊舊了。"""
+    where, got = f"{j['jump']}:{j['port']}", keyscan(j["jump"], j["port"], j["hostkey"].split()[0])
+    if j["hostkey"] in got or not got and f"tp-jump {j['hostkey']}".startswith(text.strip()):
+        return False
+    warn((f"跳板機 {where} 現在用的主機金鑰（指紋 {'、'.join(map(fingerprint, got))}）不是這台記下的那一把" if got else
+          f"現在連不到跳板機 {where}，沒辦法確定哪一把主機金鑰才對") + "，先不補。請和那台的管理員核對指紋："
+         "對方換過主機金鑰的話，請他再印一次直連碼，選「貼上直連碼」貼上；沒有換過就先停下來查")
+    return True
 
 
 def direct_mend(st, bad, pasted=None):
     """把不能用的檔案（bad）補回來：設定檔照直連碼，這台記下的，或剛貼上的（pasted），要是現在用的那一個；只是 tp-direct
     讀不到的，改擁有者和權限。只動那幾個檔案，連著的連線不重新啟動。補好了回傳 True；直連碼對不上，或選擇先不補時回傳 False。"""
-    j, rec, texts = pasted or direct_jump(st), direct_pending(), direct_texts()
+    j, rec, texts, links = pasted or direct_jump(st), direct_pending(), direct_texts(), direct_links()
     shut = [x for x in bad if bad[x] == DIRECT_SHUT]
     gone = [x for x in bad if x not in shut]
     if rec and rec["phase"] != "wait" or gone and not j or pasted and not gone:
         return False
+    moved = False
     if gone:
-        fits = direct_fits(j, direct_links())
-        if fits is False or fits is None and pasted:
+        fits = direct_fits(j, links, gone, pasted)
+        if fits is False or fits is None and pasted or "known_hosts" in gone and not pasted and direct_other_key(j, texts["known_hosts"]):
             return False
         say(f"可以照{'剛貼上的' if pasted else '這台記下的'}直連碼（{j['jump']}:{j['port']}）補回來。只寫入 "
             + direct_paths(gone) + "，連著的連線不會斷。")
-        texts.update((x, text) for x, text in direct_texts(j).items() if x in gone)
+        new = direct_texts(j)
+        old, to = direct_dest(texts["admin"]), direct_dest(new["admin"])
+        moved = "admin" in gone and links["admin"][0] == "active" and len(old) == 1 and old != to
+        texts.update((x, new[x]) for x in gone)
     if shut:
         say(f"可以改回 {direct_paths(shut)} 的擁有者和權限。內容不動，連著的連線不會斷。")
     if not yes("現在補回來？"):
@@ -3301,6 +3374,11 @@ def direct_mend(st, bad, pasted=None):
         run(["systemctl", "enable", *units])
         run(["systemctl", "start", "--no-block", *units])
     ok("補回來了")
+    if moved:               # 記下這一次執行：再貼一次同樣的直連碼時，照樣要重新連線（見 direct_replace）
+        st["direct"] = dict(st.get("direct") or {}, moved=links["admin"][2])
+        save_state(st)
+        say(f"  管理用的連線原來寫的是轉到 {old[0]}，現在是這台的 SSH（{to[0]}）。這台的 SSH 換過埠的話，再貼一次現在這台跳板機的直連碼："
+            "管理用的連線要重新連過，才會轉到新的埠。沒有換過就不用。")
     return True
 
 
@@ -3352,7 +3430,7 @@ def direct_begin(st):
             # 還沒有設定過；或兩組設定正在輪流試、設定補不回來只能從頭設定（見 direct_connect）：沒有別的金鑰可以用，直接補
             for k in lost or kinds:                     # 都有的話是要換新的；不然只補缺的
                 path = P(f"{DIRECT_DIR}/{k}.key")
-                if k in lost and os.path.exists(path):  # 讀不出來的那一把留著
+                if k in lost and os.path.exists(path):  # 讀不出來，或不是這一條的那一把留著
                     os.replace(path, path + ".tp-bak")
                 direct_new_key(k)
         elif bad:
@@ -3361,7 +3439,7 @@ def direct_begin(st):
         else:                           # 設定過：不動正在用的金鑰，新的放在旁邊
             direct_rotate(st)
             if lost:
-                warn(f"{direct_names(lost)}的私鑰已經不見了：那條連線斷線以後，要等對方貼上才連得回來。請對方儘快貼上")
+                warn(f"{direct_names(lost)}的私鑰已經不能用了：那條連線斷線以後，要等對方貼上才連得回來。請對方儘快貼上")
     st["direct"] = d
     save_state(st)
     code_show("DKEY", {"from": v, "users": direct_pub("users"), "admin": direct_pub("admin"), "hostkey": hostkey,
@@ -3413,8 +3491,8 @@ def direct_texts(j=None):
 
 def direct_where(texts):
     """設定裡的跳板機：(位址, 「位址:埠」)。"""
-    m = re.search(r"^  HostName (\S+)\n  Port (\d+)$", texts["users"], re.M)
-    return (m.group(1), f"{m.group(1)}:{m.group(2)}") if m else ("", "")
+    core = direct_core("users", texts["users"])
+    return (core[0], f"{core[0]}:{core[1]}") if core else ("", "")
 
 
 def direct_json(name):
@@ -3478,16 +3556,21 @@ def direct_waiting():
     return True
 
 
-def direct_request(new, jump=None, rotate=False):
+def direct_request(new, jump=None, rotate=False, trust=None):
     """把直連換成 new（direct_texts 的內容）：準備好，交給 tp-direct-change 換，印出它的進度。回傳結果（見 direct_follow）。
-    rotate：只換金鑰，它確定換得了、開始等跳板機接受時就返回（wait）。jump 是直連碼的內容。正在用的設定、金鑰和連線，這裡都不動。"""
+    rotate：只換金鑰，它確定換得了、開始等跳板機接受時就返回（wait）。jump 是直連碼的內容；trust 是這台記下的（direct_jump），原來的
+    設定要和它一樣，那個程式開始換以前會再核對一次（check）。正在用的設定、金鑰和連線，這裡都不動。"""
     changed = [install_file(os.path.join(KIT, rel), dst) for rel, dst in DIRECT_CHANGE_FILES]
     if any(changed):
         run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", DIRECT_CHANGE], capture=True)
-    rec, keys, links = direct_pending(), rotate or direct_staged(), direct_links()
+    rec, keys, links, now = direct_pending(), rotate or direct_staged(), direct_links(), direct_texts()
     there, to = direct_where(new)
-    here = rec["from"] if rec else direct_where(direct_texts())[1]
+    here = rec["from"] if rec else direct_where(now)[1]
+    trust = trust if trust and here == f"{trust['jump']}:{trust['port']}" else None     # 沒有記下，或原來的是另一台的：照檔案寫的
+    cores = {k: direct_want(k, trust) if trust else direct_core(k, now[k]) for k, _ in DIRECT_LINKS}
+    check = {k: direct_right(k, core, now[k]) for k, core in cores.items() if core}
+    check.update(known_hosts=[trust["hostkey"]] if trust else direct_hostkeys(now["known_hosts"]), unit=here.rsplit(":", 1)[0])
     base, folder = P(DIRECT_DIR), P(f"{DIRECT_DIR}/{'wait' if rotate else 'next'}")
     unit = new["unit"]
     files = {"known_hosts": new["known_hosts"], "unit.fin": unit,
@@ -3505,7 +3588,8 @@ def direct_request(new, jump=None, rotate=False):
     ident = os.urandom(6).hex()
     files["change.json"] = json.dumps({
         "id": ident, "phase": "try", "side": "old", "new": "wait" if rotate else "next", "keys": keys,
-        "from": here, "to": to, "jump": jump, "apart": {k: links[k][2] for k in direct_apart(links, direct_texts())},
+        "from": here, "to": to, "jump": jump, "apart": {k: links[k][2] for k in direct_apart(links, now)},
+        "check": check,
         "hints": DIRECT_HINTS, "refused": [p for pats, _ in DIRECT_HINTS[:2] for p in pats],
     }, ensure_ascii=False, indent=1)
     _, gid = direct_account()
@@ -3590,7 +3674,7 @@ def direct_rotate(st):
         raise Fail("直連正在輪流試新的和原來的設定，等連上了再換金鑰")
     for kind, _ in DIRECT_LINKS:
         direct_new_key(kind, ".new")
-    if direct_request(direct_texts(), rotate=True) != "wait":
+    if direct_request(direct_texts(), rotate=True, trust=direct_jump(st)) != "wait":
         direct_news(st, shown=True)
         raise Fail("沒有換金鑰，照用原來的。處理好上面的原因以後再選一次")
     say("新的金鑰先放在旁邊，現在的連線照用原來的金鑰。跳板機的管理員貼上下面的直連金鑰碼以後，原來的金鑰會被拒絕，"
@@ -3599,10 +3683,12 @@ def direct_rotate(st):
 
 def direct_replace(st, j):
     """已經設定過直連，換成直連碼 j。"""
-    new, now = direct_texts(j), direct_texts()
-    apart = {} if direct_pending() else direct_apart(direct_links(), now)
-    # 檔案相同，但是連著的是別台的話（檔案被改過），也要照平常的方式換：先試，再重新啟動
-    if not direct_pending() and not apart and all(no_notes(new[k]) == no_notes(now[k]) for k in new):
+    new, now, links = direct_texts(j), direct_texts(), direct_links()
+    apart = {} if direct_pending() else direct_apart(links, now)
+    moved = links["admin"][2] and links["admin"][2] == (st.get("direct") or {}).get("moved")
+    # 檔案相同，但是連著的是別台的（檔案被改過），或管理用的連線還轉到這台 SSH 以前的埠（direct_mend 只補檔案），也要照平常的
+    # 方式換：先試，再重新啟動
+    if not direct_pending() and not apart and not moved and all(no_notes(new[k]) == no_notes(now[k]) for k in new):
         say("和這台現在的設定相同，不用換。")
         if direct_jump(st) != j:        # 第一次設定停在寫好檔案以後，或這台沒有記下來：剩下的做完，連著的不受影響
             direct_write(j)
@@ -3643,7 +3729,7 @@ def direct_replace(st, j):
              f"換不成的話可能會改連 {here}，不會回到現在連著的這一台：先確認 {here} 也連得上")
     if not yes(question, not other and (not apart or to == here)):
         return
-    result = direct_request(new, j)
+    result = direct_request(new, j, trust=old)
     direct_news(st, shown=True)
     if result == "new":
         say("請跳板機的管理員在那台選「檢查」，確認同事都通。" + ("新的跳板機：接著在那台開通同事。" if other else ""))
@@ -3654,14 +3740,14 @@ def direct_replace(st, j):
 
 
 def direct_need_keys(how, lost):
-    """沒有私鑰就不能換設定；連著、但是私鑰不見了的那一條，一斷線就連不回來，也不能換。"""
+    """沒有私鑰就不能換設定；連著、但是私鑰不能用了的那一條，一斷線就連不回來，也不能換。"""
     if lost and not direct_staged():
-        raise Fail(f"{direct_names(lost)}的私鑰不見了或讀不出來，補不回來：先選「產生直連金鑰碼」，準備一組新的交給跳板機的管理員"
+        raise Fail(f"{direct_names(lost)}的私鑰不見了或讀不出來，或者是另一條連線的，補不回來：先選「產生直連金鑰碼」，準備一組新的交給跳板機的管理員"
                    if how == "broken" else "直連的金鑰還沒有產生，或讀不出來：先選「產生直連金鑰碼」交給跳板機的管理員，"
                    "對方才能產生直連碼")
     stuck = [k for k in direct_online() if k in lost] if lost else []
     if stuck:
-        raise Fail(f"沒有換。{direct_names(stuck)}的連線還連著，但是原來的私鑰不見了，斷線就連不回來，換不成的時候也換不回來。"
+        raise Fail(f"沒有換。{direct_names(stuck)}的連線還連著，但是原來的私鑰不能用了，斷線就連不回來，換不成的時候也換不回來。"
                    "先請現在這台跳板機的管理員貼上新的直連金鑰碼（選「產生直連金鑰碼」會再印一次）；這台換成新的金鑰以後，"
                    "再貼這個直連碼")
 
@@ -3687,11 +3773,11 @@ def direct_connect(st):
     verify_hostkey(j["jump"], j["port"], j["hostkey"], "跳板機",
                    "可能跳板機的雲端防火牆還沒開放這台的出口 IP，或這台不能連到外面的 SSH 埠。")
     again = False
-    if how == "broken" and bad and direct_mend(st, bad, j):
-        how, bad, lost = direct_check(st)
+    if how == "broken" and bad and direct_mend(st, bad, j):     # j 就是現在這台的；這台記下的可能是以前的，改用 j 來比
+        how, bad, lost = direct_check(dict(st, direct=dict(st.get("direct") or {}, jump=j)))
     if how == "broken" and bad:
         if direct_pending() or direct_online():
-            raise Fail("沒有換。原來的設定檔不完整，換了以後連不上的話會換不回來；連著的連線都沒有動過。"
+            raise Fail("沒有換。原來的設定檔不完整，或指到別的地方，換了以後連不上的話會換不回來；連著的連線都沒有動過。"
                        + ("先貼上現在這台跳板機的直連碼，把設定檔補回來，再貼新的" if set(bad.values()) != {DIRECT_SHUT} else
                           "再選一次，問「現在補回來？」時選 y，再貼新的"))
         direct_need_keys(how, lost)
@@ -3881,7 +3967,7 @@ def direct_kit_unit(st):
     direct_local_ssh()
     now = direct_texts()
     unit = kit_text(f"host/systemd/{DIRECT_UNIT}", [("@TP_JUMP_ADDR@", direct_where(now)[0])])
-    result = direct_request(dict(now, unit=unit))
+    result = direct_request(dict(now, unit=unit), trust=direct_jump(st))
     direct_news(st, shown=True)
     if result != "new":
         raise Fail("其他檔案都換成這一版了，只有直連的服務還是原來的。處理好上面的原因再選一次這一項")
