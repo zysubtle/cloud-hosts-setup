@@ -101,8 +101,35 @@ class Audit(unittest.TestCase):
             self.assertEqual(mod.CODE_VER, "TPGPU1")
             meta = json.loads((kit/"release.json").read_text())
             self.assertEqual(set(meta), {"role", "protocol", "release", "files"})
-            self.assertEqual(meta["release"], {"gpu": "R2.2.7", "claude": "R2.2.6", "jump": "R2.2.4",
+            self.assertEqual(meta["release"], {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.6",
                                                "build": "R2.2.4"}.get(role, "R2.2.2"))
+            # R2.3.0：直連只放進跳板包和 GPU 包；Switch、build、Claude 包和以前的相同，不認得兩個新代碼
+            script = "claude-side.py" if role in ("jump", "claude") else "gpu-side.py"
+            direct = role in ("jump", "gpu")
+            for name in ("DIRECT_USER", "direct_account", "journal_tail"):
+                self.assertEqual(hasattr(mod, name), direct, (role, name))
+            self.assertEqual({"DKEY", "DIRECT"} <= set(mod.CODE_NAMES), direct, role)
+            for word in ("直連", "tp-direct", "tp-entry@", "DKEY"):
+                self.assertEqual(word in (kit/script).read_text(encoding="utf-8"),
+                                 direct and not (role == "gpu" and word == "tp-entry@"), (role, word))
+            # R2.3.5：移除同事時核對實際的結果，只在跳板包
+            for name in ("jp_direct", "direct_sshd", "entry_start", "jp_move", "jp_route", "user_off", "end_logins", "leftovers",
+                         "unit_off", "entry_closed"):
+                self.assertEqual(hasattr(mod, name), role == "jump", (role, name))
+            # R2.3.2：換直連的設定、連不上就換回來，只在 GPU 包；R2.3.3：檔案不完整時先補回來、看實際連著哪一台，也是；
+            # R2.3.4：檔案彼此、和記下的直連碼對不對得上，也是
+            for name in ("gpu_direct", "direct_connect", "direct_drop_switch", "vm_admin_keys", "no_switch", "direct_guard",
+                         "direct_replace", "direct_request", "direct_follow", "direct_kit_unit", "DIRECT_CHANGE",
+                         "direct_mend", "direct_damage", "direct_apart", "direct_kit_check", "direct_kit_program",
+                         "direct_right", "direct_wrong", "direct_other_key"):
+                self.assertEqual(hasattr(mod, name), role == "gpu", (role, name))
+            for f in ("host/tp-direct-change.py", "host/systemd/tp-direct-change.service"):
+                self.assertEqual((kit/f).is_file(), role == "gpu", (role, f))
+                if role == "gpu":
+                    self.assertEqual((kit/f).read_bytes(), (ROOT/f).read_bytes())
+            self.assertEqual({str(f.relative_to(kit)) for f in kit.rglob("tp-*@*") if "entry" in f.name or "direct" in f.name},
+                             {"jump": {"claude-side/systemd/tp-entry@.socket", "claude-side/systemd/tp-entry@.service"},
+                              "gpu": {"host/systemd/tp-direct@.service"}}.get(role, set()))
             if role in ("switch", "gpu", "build"):
                 # 補齊 Docker、建置前檢查只放進 build 包；Switch 包和 R2.2.2 相同
                 for name in ("build_ready", "build_base_ready", "build_site_ok", "BUILD_SITES"):
@@ -424,8 +451,10 @@ class Audit(unittest.TestCase):
             self.assertIsNotNone(g.server_error(bad))
         addr = "172.22.0.6"
         g.ROLE = g.STATE_NAME = "gpu"
-        with patch.object(g,"ask",return_value=addr),patch.object(g,"local_ipv4s",return_value=[addr]),patch.object(g,"yes",return_value=True):
+        with patch.object(g,"ask",return_value=addr),patch.object(g,"local_ipv4s",return_value=[addr]),patch.object(g,"yes",return_value=True), \
+             patch.object(g,"choose",return_value="2") as route:         # a new host is asked for its path first
             g.configure_server({})
+        self.assertEqual(route.call_count,1)
         self.assertEqual(g.load_state()["vpn_server"],addr)
         self.assertEqual(os.stat(g.state_file("gpu")).st_mode & 0o777,0o600)
         text = g.kit_text("host/systemd/tp-vm-proxy@.socket",[("@TP_VPN_ADDR@",g.SERVER)])

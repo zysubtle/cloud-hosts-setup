@@ -1,0 +1,34 @@
+# 跳板機：把入口 127.0.0.1:%i 收到的連線轉到直連在這台等連線的埠，由 tp-entry@%i.socket 啟動。
+#   /etc/tp-entry/%i.env    TP_TARGET=127.0.0.1:<直連的埠>（這位同事的容器；GPU 伺服器連到這台時開的）
+# systemd-socket-proxyd 只搬運位元組、不解讀內容；SSH 是端到端加密的，這台看不到內容。
+# 以臨時的無權限帳號（DynamicUser）執行，只能連這台自己（127.0.0.1）。
+[Unit]
+Description=tp GPU: entry 127.0.0.1:%i -> direct connection from the GPU host
+Requires=tp-entry@%i.socket
+After=tp-entry@%i.socket
+
+[Service]
+EnvironmentFile=/etc/tp-entry/%i.env
+ExecStart=/lib/systemd/systemd-socket-proxyd ${TP_TARGET}
+DynamicUser=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

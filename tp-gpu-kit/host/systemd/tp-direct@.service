@@ -1,0 +1,49 @@
+# GPU 伺服器：直連。這台主動用 SSH 連到跳板機，同事和管理員的連線從跳板機沿著它進來，不經 Switch 和 VPN。
+# 由 gpu-side.py 的「直連」安裝、啟用；狀態：sudo systemctl status tp-direct@users tp-direct@admin
+#   tp-direct@users   同事用：跳板機本機的 78 個埠 → VM 的 2222–2299（每位同事一個容器）
+#   tp-direct@admin   管理用：跳板機本機的一個埠 → 這台自己的 sshd
+# 兩條是各自獨立的連線：一條斷了或塞滿時，另一條照常。
+#   /etc/tp-direct/%i.conf       跳板機的位址、連線選項（StrictHostKeyChecking yes）和要轉送的埠
+#   /etc/tp-direct/%i.key        這條連線專用的私鑰，只在這台；跳板機只讓它開分配給它的埠
+#   /etc/tp-direct/known_hosts   跳板機的主機金鑰（來自直連碼）：不符合就不連線
+# ssh -f 在每個埠都開好以後才轉到背景，所以服務「active」就是真的連上了；還沒連上時是「activating」。
+# 斷線或連不上時 ssh 結束，10 秒後重試；原因（-y：寫進系統記錄）用 journalctl -u tp-direct@%i 看。
+# 以帳號 tp-direct 執行，只能連跳板機、VM 和這台自己。
+# 範本，須由 gpu-side.py 填入跳板機的位址。
+[Unit]
+Description=tp GPU: direct SSH connection to the jump host (%i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=tp-direct
+Group=tp-direct
+Type=forking
+TimeoutStartSec=60
+ExecStart=/usr/bin/ssh -F /etc/tp-direct/%i.conf -f -N -y tp-jump
+Restart=always
+RestartSec=10
+IPAddressDeny=any
+IPAddressAllow=@TP_JUMP_ADDR@ 172.31.251.2 127.0.0.1
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

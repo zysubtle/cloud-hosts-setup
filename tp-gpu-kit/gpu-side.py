@@ -1405,6 +1405,8 @@ def configure_server(st):
     if TEST and os.environ.get("TP_TEST_SERVER"):
         SERVER = os.environ["TP_TEST_SERVER"]
         return
+    if no_switch(st):                   # 只在 GPU 角色包：從頭就不使用 Switch 時，沒有 VPN 位址要填
+        return
     if not value or SET_SERVER:
         first = ask("GPU 伺服器在 VPN 上的私網 IPv4（各後端角色必須相同）", check=server_error)
         if ROLE == "gpu" and first not in local_ipv4s():
@@ -1652,6 +1654,7 @@ def gpu_role():
         ("vm", f"建立並啟動 VM {VM_NAME}", gpu_vm),
         ("handoff", "等 VM 開機，印出進 VM 繼續設定的指令", gpu_handoff),
     ])
+    direct_next(st)                     # 只在 GPU 角色包：從頭就不使用 Switch、還沒設定直連時提醒
     mismatch = gpu_server_mismatch()
     if mismatch:
         warn(mismatch + "。")
@@ -1664,6 +1667,7 @@ def gpu_role():
         ("4", "這台的位址改了（先用 --set-server 更新本機設定）", lambda: gpu_server(st)),
         ("5", "VM 的 CPU 和記憶體（保留給 VM、其他程式不能用的部分）", lambda: gpu_reserve(st, again=True)),
         ("6", "套用新版的設定包（換了這個資料夾的檔案以後）", lambda: gpu_kit(st)),
+        ("7", "直連（這台主動連到跳板機，不經 Switch）", lambda: gpu_direct(st)),
     ])
 
 
@@ -1921,6 +1925,8 @@ def check_switch_ip(v):
 
 
 def gpu_switch_ip(st, again=False):
+    if direct_switch_off(st, again):    # 只在 GPU 角色包：不使用 Switch 時，第一次設定跳過，之後停在這裡
+        return
     mismatch = gpu_server_mismatch()
     if mismatch:
         raise Fail(mismatch)
@@ -1959,6 +1965,7 @@ def gpu_switch_ip(st, again=False):
 
 
 def gpu_firewall(st):
+    st = direct_firewall(st)            # 只在 GPU 角色包：Switch 的入口已經停用時 SWITCH_IP 是 none
     # 設定檔寫入後，每分鐘的 tp-vm-guard 也會套用它，所以這裡直接套用，不再另外詢問
     write_file("/etc/default/tp-vm-firewall", f"SWITCH_IP={st['switch_ip']}\nPORTS={PORT_FIRST}-{PORT_LAST}\n")
     run(["sh", P("/srv/tp-vm/vm-firewall.sh"), "apply"])
@@ -2008,6 +2015,8 @@ def set_shell_vars(path, values):
 
 
 def gpu_guard(st):
+    if direct_guard(st):                # 只在 GPU 角色包：不使用 Switch 時不裝轉送埠
+        return
     busy = ports_in_use()
     if busy:
         raise Fail(f"{PORT_FIRST}–{PORT_LAST} 埠要留給同事的容器（轉送埠；防火牆也會讓這些埠只接受 Switch 連進來），"
@@ -2621,6 +2630,7 @@ def gpu_vm_hint(st, again=False):
     say("  - -R 1080 是 VM 的維護連線：VM 只能經由這條連線連到安裝套件的四個網站，連線一關就又連不出去了。")
     say(f"  - 你的私鑰不在這台時，可以在自己的電腦執行同樣的指令，加上 -J <你在這台的帳號>@{SERVER}。")
     say("    這時 VM 是經由你的電腦連到那四個網站。")
+    direct_vm_hint(st)                  # 只在 GPU 角色包：設定了直連時的寫法
     if st.get("vm_hostkey"):
         say(f"  - VM 的主機金鑰指紋：{fingerprint(st['vm_hostkey'])}")
 
@@ -2637,6 +2647,8 @@ def gpu_status():
     else:
         warn(f"還沒有保留給 {VM_NAME} 的 CPU 和記憶體：選「VM 的 CPU 和記憶體」設定")
     run([*VIRSH, "list", "--all"], check=False)
+    if direct_status():                 # 只在 GPU 角色包：直連的狀態；Switch 的入口已經停用時不用看轉送埠
+        return
     r = run(["systemctl", "list-units", "--type=socket", "--state=listening", "--no-legend", "tp-vm-proxy@*"],
             check=False, capture=True, show=False)
     n = len([x for x in (r.stdout or "").splitlines() if x.strip()])
@@ -2655,6 +2667,7 @@ def gpu_kit_files():
     files = [(f"host/{f}", f"/srv/tp-vm/{f}", 0o644, ()) for f in ("vm-firewall.sh", "tp-vm-check.py")]
     files.append(("host/tp-gpu-vm", "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755, ()))
     files += [(f"host/systemd/{u}", f"/etc/systemd/system/{u}", 0o644, [("@TP_VPN_ADDR@", SERVER)]) for u in GPU_UNITS]
+    files += direct_kit_files()         # 只在 GPU 角色包：直連的服務
     return files
 
 
@@ -2705,6 +2718,7 @@ def gpu_kit(st):
     mismatch = gpu_server_mismatch()
     if mismatch:
         raise Fail(mismatch)
+    direct_kit_check(st)                # 只在 GPU 角色包：直連的設定檔不完整時先補回來
     stale, notes = gpu_kit_plan(st)
     if not stale and not notes:
         ok("這台裝的檔案和這份設定包相同，不用做什麼")
@@ -2720,13 +2734,17 @@ def gpu_kit(st):
         say("  - 防火牆的規則改了：重新套用")
     if proxy:
         say(f"  - 轉送埠的設定改了：重新啟動 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}.socket（正在用的連線會斷一次）")
+    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：直連的服務改了
+        say("  - 直連的服務改了：先試，再重新連線（同事和管理員的直連會斷一次）；連不上就自動換回原來的")
     if not yes("執行？"):
         return
+    stale = direct_kit_apart(stale, code)           # 只在 GPU 角色包：直連的服務改了的話最後才換
     changed = [dst for rel, dst, mode, replace in stale if install_file(os.path.join(KIT, rel), dst, mode, replace)]
     for path, text in notes:
         write_file(path, text)
     if any(d.startswith("/etc/systemd/system/") for d in changed):
         run(["systemctl", "daemon-reload"])
+    direct_kit_program(changed)         # 只在 GPU 角色包：還有變更在等的話，由換好的新程式接著做
     if any(x[1] == "/srv/tp-vm/vm-firewall.sh" for x in code):
         gpu_firewall(st)
     if any(x[1].endswith("tp-vm-guard.timer") for x in code):
@@ -2734,12 +2752,15 @@ def gpu_kit(st):
     if proxy:
         run(["systemctl", "restart", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]], show=False)
         say(f"  $ systemctl restart tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：和換直連的設定一樣，連不上會換回來
+        direct_kit_unit(st)
     ok("這台換成這一版的設定包了")
     gpu_status()
 
 
 def gpu_server(st):
     """這台的位址改了：轉送埠改在 SERVER 等連線，ufw 的放行規則也改到 SERVER。防火牆和 VM 都不用動。"""
+    direct_switch_off(st)       # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡
     gpu_check(st)       # SERVER 要是這台的位址
     unit = "/etc/systemd/system/tp-vm-proxy@.socket"
     old = proxy_listen()
@@ -2756,6 +2777,1310 @@ def gpu_server(st):
     say(f"  $ systemctl restart tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
     ufw_allow(st, old_to=old)
     gpu_status()
+
+
+# ==== 直連的代碼和帳號：gpu-side.py、claude-side.py 共用這一段（兩個檔案的這一段要完全相同；只在 GPU、跳板角色包）====
+# 直連（R2.3.0 起）：GPU 伺服器主動用 SSH 連到跳板機，同事和管理員的連線沿著它進來，不經 Switch 和 VPN。
+# 兩台各給對方一個代碼，GPU 伺服器先產生：
+#   直連金鑰碼  GPU 伺服器 → 跳板機：兩把公開金鑰（同事用、管理用）、出口 IP、GPU 伺服器自己的 SSH 主機金鑰、容器埠的範圍
+#   直連碼      跳板機 → GPU 伺服器：跳板機的 IP、SSH 埠、主機金鑰、直連帳號、直連在跳板機本機等連線的埠
+# 不放進上面三個檔案共用的那一段：Claude、Switch、build 角色包用不到，它們的內容也就不變。
+DIRECT_USER = os.environ.get("TP_DIRECT_USER", "tp-direct") if TEST else "tp-direct"
+DIRECT_SHELL = "/usr/sbin/nologin"
+CODE_NAMES.update(DKEY="直連金鑰碼", DIRECT="直連碼")
+CODE_FROM.update(DKEY="GPU 伺服器的管理員用 gpu-side.py 產生", DIRECT="跳板機的管理員用 claude-side.py 產生")
+CODE_FIELDS.update(
+    DKEY={"from": valid_from, "users": _ED25519, "admin": _ED25519, "hostkey": _key_field(HOSTKEY_TYPES),
+          "first": valid_port, "last": valid_port},
+    DIRECT={"jump": valid_ipv4, "port": valid_port, "hostkey": _key_field(HOSTKEY_TYPES), "user": valid_name,
+            "listen": valid_port, "admin": valid_port})
+_code_summary = code_summary
+
+
+def code_summary(kind, d):
+    if kind == "DKEY":
+        return [f"GPU 伺服器的出口 IP（跳板機看到的來源）：{d['from']}",
+                f"直連的公開金鑰指紋：同事用 {fingerprint(d['users'])}，管理用 {fingerprint(d['admin'])}",
+                f"GPU 伺服器的主機金鑰指紋：{fingerprint(d['hostkey'])}",
+                f"容器埠：{d['first']}–{d['last']}"]
+    if kind == "DIRECT":
+        return [f"跳板機：{d['jump']}，SSH 埠 {d['port']}，主機金鑰指紋 {fingerprint(d['hostkey'])}",
+                f"直連帳號：{d['user']}",
+                f"在跳板機本機等連線的埠：同事用從 {d['listen']} 起，管理用 {d['admin']}"]
+    # 上面那一段三個檔案共用、不改它：走直連時通道金鑰用不到，只在這裡換說明
+    return [x.replace("（跳板機上的通道服務用它登入 Switch）", "（經 Switch 時用它登入 Switch，走直連時用不到）")
+            for x in _code_summary(kind, d)]
+
+
+def direct_account():
+    """直連用的帳號 tp-direct（兩台各有一個）：系統帳號，不能登入、沒有家目錄、沒有可用的密碼。回傳 (uid, gid)。"""
+    try:
+        pw = pwd.getpwnam(DIRECT_USER)
+    except KeyError:
+        run(["useradd", "--system", "--user-group", "--home-dir", "/nonexistent", "--no-create-home",
+             "--shell", DIRECT_SHELL, "--comment", "tp GPU direct connection (ssh forwarding only)", DIRECT_USER])
+        run(["usermod", "-p", "*", DIRECT_USER])
+        pw = pwd.getpwnam(DIRECT_USER)
+        ok(f"建立帳號 {DIRECT_USER}（shell 是 {DIRECT_SHELL}，沒有可用的密碼）")
+    else:
+        if not TEST and pw.pw_shell != DIRECT_SHELL:
+            raise Fail(f"已經有帳號 {DIRECT_USER}，它的 shell 是 {pw.pw_shell}，不是這個腳本建立的。請先確認這個帳號的用途")
+    return pw.pw_uid, pw.pw_gid
+
+
+def journal_tail(unit, n=8):
+    """unit 在 journal 裡最後幾行（去掉空行）。"""
+    r = run(["journalctl", "-u", unit, "-n", str(n), "--no-pager", "-o", "cat"], check=False, capture=True, show=False)
+    return [x for x in (r.stdout or "").splitlines() if x.strip()]
+# ==== 直連的代碼和帳號（結束）====
+
+
+# ---- GPU 伺服器：直連（選單 7）----
+#
+# 這台用兩條 SSH 連線主動連到跳板機的帳號 tp-direct，在跳板機的 127.0.0.1 開埠等連線（ssh 的 RemoteForward）：
+#   tp-direct@users   同事用：每個容器埠一個 → VM 的同一個容器
+#   tp-direct@admin   管理用：一個埠 → 這台自己的 sshd，管理員從跳板機登入這台用
+# ssh 在每個埠都開好以後才轉到背景，所以服務「active」就是真的連上了；斷線或連不上時每 10 秒重試。
+# 跳板機的管理員把同事都換成直連以後，Switch 的入口（tp-vm-proxy@、防火牆的 SWITCH_IP）可以停用：
+# st["switch_off"]。之後這台不需要 VPN 位址，可以和公司內網隔離。
+# 全新的 GPU 伺服器和 VM 第一次設定時就選直連的話，也是 st["switch_off"]，只是沒有 st["vpn_server"]、st["switch_ip"]。
+#
+# 第一次設定（還沒有設定檔）由這裡直接寫入、啟動。之後的變更（貼上另一個直連碼、換金鑰、換新版的服務）這裡只準備，
+# 放進 /etc/tp-direct/request，由服務 tp-direct-change 先試、再換，連不上就自動換回原來的（host/tp-direct-change.py）。
+# 管理員多半是沿著直連登入這台的：換到一半他的連線就斷了，這個腳本也跟著結束，所以那些步驟不能靠它做完。
+# 換得回來的前提是原來的設定完整、對得上：設定過以後缺了檔案，或檔案指到別的私鑰、主機金鑰、跳板機的話，不當成第一次設定，
+# 先補回來才換（direct_check、direct_mend）。
+DIRECT_DIR = "/etc/tp-direct"
+DIRECT_UNIT = "tp-direct@.service"
+DIRECT_CHANGE = "tp-direct-change.service"
+DIRECT_CHANGE_FILES = (("host/tp-direct-change.py", "/srv/tp-vm/tp-direct-change.py"),
+                       (f"host/systemd/{DIRECT_CHANGE}", f"/etc/systemd/system/{DIRECT_CHANGE}"))
+DIRECT_LINKS = (("users", "同事用"), ("admin", "管理用"))
+DIRECT_SHUT = "擁有者或權限不對：帳號 tp-direct 要讀得到，私鑰還不能讓別人讀到。內容沒有壞"
+# 兩條連線的設定檔：{direct_texts 裡的名稱: 檔案}，照這個順序寫。都能照直連碼重做；私鑰（/etc/tp-direct/*.key）不行
+DIRECT_FILES = {"known_hosts": f"{DIRECT_DIR}/known_hosts", "users": f"{DIRECT_DIR}/users.conf",
+                "admin": f"{DIRECT_DIR}/admin.conf", "unit": f"/etc/systemd/system/{DIRECT_UNIT}"}
+# ssh 在記錄裡的訊息 → 原因（由新到舊找第一個對得上的）。前兩組是跳板機明確拒絕：再試也一樣（direct_request 用到這個順序）
+DIRECT_HINTS = [
+    (("Permission denied (", "Too many authentication failures"),
+     "跳板機不接受這台的金鑰：跳板機的管理員還沒貼上這台的直連金鑰碼，或登記的出口 IP 和實際的不同。"
+     "請對方在跳板機選「直連」，會列出它看到的 IP"),
+    (("Host key verification failed", "REMOTE HOST IDENTIFICATION", "HOST KEY"),
+     "跳板機的主機金鑰和直連碼裡的不同，拒絕連線：請和跳板機的管理員核對。對方換過主機金鑰的話，請他再印一次直連碼，"
+     "在這裡貼上。不要自己改 known_hosts"),
+    (("remote port forwarding failed",),
+     "跳板機上的埠還被佔用：多半是上一次斷掉的連線還沒清掉，跳板機約 30 秒後會放掉。一直這樣的話，"
+     "請跳板機的管理員看 sudo ss -ltnp 是什麼程式"),
+    (("timed out", "No route to host", "Network is unreachable"),
+     "連不到跳板機：跳板機的雲端防火牆沒有開放這台的出口 IP、這台不能連到外面的 SSH 埠，或跳板機的位址改了"),
+    (("Connection refused",), "跳板機拒絕連線：SSH 埠不對，或跳板機的 SSH 沒開"),
+    (("Connection closed", "Connection reset"),
+     "跳板機中斷了連線：可能擋下了這台的出口 IP（例如 fail2ban），或跳板機的 SSH 有問題"),
+    (("Permission denied", "Bad configuration option", "bad configuration options"),
+     "這台的 ssh 用不了直連的設定檔：擁有者、權限或內容不對。在 GPU 伺服器選 7「直連」會列出是哪些檔案"),
+]
+
+
+def no_switch(st):
+    """從頭就不使用 Switch 時回傳 True。全新的 GPU 伺服器或 VM（一步都還沒做）先問走哪條路線；設定過的不問，照原來的。
+    這時 SERVER 只用在兩個地方：印登入 GPU 伺服器的指令，和填開通碼的格式（走直連的同事，跳板機不看它）。"""
+    global SERVER
+    if ROLE not in ("gpu", "vm") or SET_SERVER and not st.get("switch_off"):
+        return False
+    if not st.get("done") and not st.get("vpn_server"):
+        c = choose("跳板機和這台 GPU 伺服器之間走哪條路線？（GPU 伺服器和 VM 要選一樣的）", [
+            ("1", "直連：GPU 伺服器主動用 SSH 連到跳板機，不需要 Switch 和 VPN"),
+            ("2", "經 Switch：Switch 經 VPN 連到 GPU 伺服器")])
+        if c == "q":
+            raise Stop("還沒選路線")
+        if c == "1":
+            st["switch_off"] = 1
+        else:
+            st.pop("switch_off", None)
+        save_state(st)
+    if st.get("vpn_server") or not st.get("switch_off"):
+        return False
+    if SET_SERVER:
+        raise Fail("這台從頭就不使用 Switch，沒有 VPN 位址要設定")
+    SERVER = VM_IP if ROLE == "vm" else next((a for a in local_ipv4s() if a != HOST_VM_IP), VM_IP)
+    return True
+
+
+def direct_next(st):
+    how, _, _ = direct_check(st)
+    if how != "first":
+        direct_news(st)
+        direct_waiting()
+        if how == "broken":
+            warn("直連的設定檔或私鑰有問題，連線斷了以後會連不回來。請現在就選 7 處理")
+    elif st.get("switch_off"):
+        say("這台不使用 Switch，要設定直連，同事和管理員才連得進來：選 7，先產生直連金鑰碼交給跳板機的管理員。")
+
+
+def direct_guard(st):
+    """gpu_guard 在不使用 Switch 時的做法：不裝轉送埠 tp-vm-proxy@、不加 ufw 的規則，防火牆不接受任何連到
+    PORT_FIRST–PORT_LAST 的連線；其他的都相同。有使用 Switch 時什麼都不做，回傳 False。"""
+    if not st.get("switch_off"):
+        return False
+    say("接下來會：")
+    say("  - 把 vm-firewall.sh、tp-vm-check.py 放到 /srv/tp-vm（只有 root 能修改）")
+    say(f"  - 寫入 /etc/default/tp-vm-firewall（SWITCH_IP=none：這台的 {PORT_FIRST}–{PORT_LAST} 埠不接受任何連線），"
+        "套用 GPU 伺服器的防火牆")
+    say("  - 安裝 libvirt hook：VM 每次啟動前先套用防火牆、檢查設定")
+    say("  - 啟用 tp-vm-guard.timer：每分鐘檢查一次，有問題就關掉 VM")
+    say("  - 關機時先正常關閉 VM（/etc/default/libvirt-guests 的 ON_SHUTDOWN=shutdown；直通 GPU 的 VM 不能暫停保存）")
+    others = [x for x in domains() if x != VM_NAME]
+    if others:
+        warn(f"libvirt-guests 的設定是整台共用的：這台其他的 VM（{'、'.join(others)}）關機時也會改成正常關閉，"
+             "不再是暫停保存")
+    if not yes("執行？"):
+        raise Stop("選擇先不執行")
+    mkdir("/srv/tp-vm")
+    for f in ("vm-firewall.sh", "tp-vm-check.py"):
+        install_file(os.path.join(KIT, "host", f), f"/srv/tp-vm/{f}")
+    gpu_firewall(st)
+    mkdir("/etc/libvirt/hooks")
+    mkdir("/etc/libvirt/hooks/qemu.d")
+    if install_file(os.path.join(KIT, "host", "tp-gpu-vm"), "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755):
+        run(["systemctl", "restart", "libvirtd"])       # 第一次放 hook 後要重新啟動，libvirt 才會用它
+    for u in ("tp-vm-guard.service", "tp-vm-guard.timer"):
+        install_file(os.path.join(KIT, "host", "systemd", u), f"/etc/systemd/system/{u}")
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "tp-vm-guard.timer"])
+    set_shell_vars("/etc/default/libvirt-guests", {"ON_SHUTDOWN": "shutdown", "SHUTDOWN_TIMEOUT": "120"})
+    return True
+
+
+def direct_unit(kind):
+    return f"tp-direct@{kind}.service"
+
+
+def direct_pub(kind, new=None):
+    """這條連線的公開金鑰（從私鑰算出來）；還沒產生時是 None。有新的金鑰在等跳板機接受時是新的那一把；
+    new 是空字串時一定是正在用的那一把。讀不出來，或是另一條連線的金鑰時丟出 Fail。"""
+    path = P(f"{DIRECT_DIR}/{kind}.key") + ((".new" if direct_staged() else "") if new is None else new)
+    if not os.path.exists(path):
+        return None
+    # 從標準輸入給：權限不對的檔案 ssh-keygen 不讀，那是另一回事（direct_shut）。-P：不會停下來問密碼
+    r = run(["ssh-keygen", "-y", "-P", "", "-f", "/dev/stdin"], check=False, capture=True, show=False, input=read_text(path))
+    try:
+        pub = ssh_key((r.stdout or "").strip())
+    except ValueError:
+        raise Fail(f"讀不出 {DIRECT_DIR}/{kind}.key 的公開金鑰：{(r.stderr or '').strip()}") from None
+    # 註解寫著是哪一條的（direct_new_key）。放錯的話登入得了，試登入看不出來；但是跳板機不准它開這一條的埠，斷線就連不回來
+    if any(r.stdout.split()[2:] == [f"tp-direct:{k}"] for k, _ in DIRECT_LINKS if k != kind):
+        raise Fail(f"{DIRECT_DIR}/{kind}.key 裡是另一條連線的金鑰")
+    return pub
+
+
+def direct_has_key(kind, new=None):
+    """這把私鑰在，讀得出來，也是這一條的。new 同 direct_pub。"""
+    try:
+        return bool(direct_pub(kind, new))
+    except Fail:
+        return False
+
+
+def direct_new_key(kind, new=""):
+    """產生這條連線的金鑰。私鑰只在這台，只有帳號 tp-direct 和 root 能讀。new 是 .new 時放在旁邊，不動正在用的。"""
+    uid, gid = direct_account()
+    mkdir(DIRECT_DIR, 0o750, 0, gid)
+    path = P(f"{DIRECT_DIR}/{kind}.key{new}")
+    tmp = path + ".tp-new"
+    for f in (tmp, tmp + ".pub"):
+        if os.path.exists(f):
+            os.remove(f)
+    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"tp-direct:{kind}", "-f", tmp], capture=True, show=False)
+    os.remove(tmp + ".pub")
+    os.chmod(tmp, 0o600)
+    if not TEST:
+        os.chown(tmp, uid, gid)
+    for x in (tmp, os.path.dirname(path)):      # 寫進磁碟才改名、才印出代碼：這時停電的話，不會留下空的私鑰
+        if x != tmp:
+            os.replace(tmp, path)
+        fd = os.open(x, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+    say(f"  產生 {DIRECT_DIR}/{kind}.key{new}（私鑰只在這台）")
+    log(f"產生直連的金鑰 {DIRECT_DIR}/{kind}.key{new}")
+
+
+def direct_forwards(kind, j):
+    """這條連線要在跳板機的 127.0.0.1 開的埠：[(埠, 轉到哪裡)]。j 是直連碼的內容。"""
+    if kind == "admin":
+        return [(j["admin"], f"127.0.0.1:{local_ssh_port()}")]
+    return [(j["listen"] + p - PORT_FIRST, f"{VM_IP}:{p}") for p in range(PORT_FIRST, PORT_LAST + 1)]
+
+
+def direct_conf_text(kind, j):
+    d = P(DIRECT_DIR)       # 測試時在 TP_SETUP_TEST 底下
+    return "\n".join([
+        "# 由 gpu-side.py 產生，不要手動修改（貼上新的直連碼時會覆寫）。",
+        f"# 服務 {direct_unit(kind)} 用這個設定連到跳板機；主機金鑰來自直連碼，不符合就不連線，也不會自動接受新的。",
+        "# 用 -F 指定這個檔案時，ssh 不讀 /etc/ssh/ssh_config 和 ~/.ssh/config。",
+        "Host tp-jump",
+        f"  HostName {j['jump']}",
+        f"  Port {j['port']}",
+        f"  User {j['user']}",
+        "  HostKeyAlias tp-jump",
+        f"  UserKnownHostsFile {d}/known_hosts",
+        "  GlobalKnownHostsFile /dev/null",
+        "  StrictHostKeyChecking yes",
+        "  UpdateHostKeys no",
+        "  CheckHostIP no",
+        f"  IdentityFile {d}/{kind}.key",
+        "  IdentitiesOnly yes",
+        "  IdentityAgent none",
+        "  AddKeysToAgent no",
+        "  PubkeyAuthentication yes",
+        "  PasswordAuthentication no",
+        "  KbdInteractiveAuthentication no",
+        "  HostbasedAuthentication no",
+        "  PreferredAuthentications publickey",
+        "  BatchMode yes",
+        "  ForwardAgent no",
+        "  ForwardX11 no",
+        "  PermitLocalCommand no",
+        "  RequestTTY no",
+        "  ControlMaster no",
+        "  ControlPath none",
+        "  GatewayPorts no",
+        "  ExitOnForwardFailure yes",
+        "  ServerAliveInterval 15",
+        "  ServerAliveCountMax 3",
+        "  ConnectTimeout 15",
+        "  LogLevel INFO",
+        *(f"  RemoteForward 127.0.0.1:{port} {to}" for port, to in direct_forwards(kind, j)),
+        "",
+    ])
+
+
+def direct_jump(st):
+    """這台現在用的直連碼的內容：這台記下的，或背景剛換好、還沒有記下的（見 direct_news）。還沒貼上時是 None。"""
+    last, d = direct_json("last.json") or {}, st.get("direct") or {}
+    return last.get("result") == "new" and last["id"] != d.get("seen") and last["jump"] or d.get("jump")
+
+
+def direct_links():
+    """兩條連線現在的樣子：{kind: (服務的狀態, 連著哪一台的「位址:埠」, 這是哪一次執行)}。
+    ssh 只在啟動時讀設定檔：設定檔換了、服務是 active，都不表示連著的就是設定檔裡的那一台，要看它的 TCP 連線。
+    看不出來時是空的。"""
+    rows = (run(["ss", "-Htnp", "state", "established"], check=False, capture=True, show=False).stdout or "").splitlines()
+    rows.sort(key=lambda x: int((re.findall(r"fd=(\d+)", x) or ["0"])[0]))      # ssh 最先開的是到跳板機的那一條
+    out = {}
+    for kind, _ in DIRECT_LINKS:
+        unit = direct_unit(kind)
+        r = run(["systemctl", "show", "-p", "ActiveState,MainPID,InvocationID", unit], check=False, capture=True, show=False)
+        v = dict(x.split("=", 1) for x in (r.stdout or "").splitlines() if "=" in x)
+        there = [x.split()[3] for x in rows if f"pid={v.get('MainPID')}," in x]
+        if there:       # 同一個 ssh 也連著 VM 和這台自己的 sshd（轉送的目的地），那些不算
+            try:
+                own = [f"127.0.0.1:{local_ssh_port()}"]
+            except Fail:                # sshd 的設定寫錯了：照樣看得到直連的狀態
+                own = [x for x in there if x.startswith("127.0.0.1:")]
+            there = [x for x in there if x not in own and not x.startswith(f"{VM_IP}:")]
+        out[kind] = (v.get("ActiveState") or ("active" if service_active(unit) else ""), there[0] if there else "",
+                     v.get("InvocationID", ""))
+    return out
+
+
+def direct_apart(links, now):
+    """連著的不是設定檔裡那一台的：{kind: 連著的「位址:埠」}。設定檔換過、還沒有重新啟動的時候會這樣。now 是 direct_texts()。"""
+    out = {}
+    for kind, (state, there, _) in links.items():
+        core = direct_core(kind, now[kind])
+        if state == "active" and there and core and there != f"{core[0]}:{core[1]}":
+            out[kind] = there
+    return out
+
+
+def direct_online():
+    """現在連著的連線：[kind]。"""
+    return [kind for kind, (state, _, _) in direct_links().items() if state == "active"]
+
+
+def direct_state(st):
+    """印出兩條連線有沒有連上，沒連上時說明原因。兩條都用現在的設定連上、檔案也都齊全時回傳 True。"""
+    up, changing = True, direct_waiting()
+    rec, links, now, (how, bad, lost) = direct_pending() or {}, direct_links(), direct_texts(), direct_check(st)
+    apart = direct_apart(links, now)
+    for kind, name in DIRECT_LINKS:
+        unit, state, core, other = direct_unit(kind), links[kind][0], direct_core(kind, now[kind]), apart.get(kind)
+        where = f"{core[0]}:{core[1]}" if core else ""
+        if state == "active" and not other and kind not in rec.get("todo", ()):
+            ok(f"{name}的連線：連上跳板機了")
+            continue
+        up = False
+        if state == "active":           # 設定檔換了，但是它還沒有重新啟動過
+            warn(f"{name}的連線：還沒有換成現在的設定（{where}），連著的是" + (f" {other}" if other else "換以前的那一組"))
+            if kind in rec.get("todo", ()):
+                say(f"  {DIRECT_CHANGE} 會一直要求 systemd 重新啟動它，不用操作")
+            elif rec and any(read_text(P(dst)) != kit_text(rel) for rel, dst in DIRECT_CHANGE_FILES):
+                say("  這台換設定的程式不是這一版的，不會再試。先選 6「套用新版的設定包」")
+            elif kind in bad:
+                say("  是這個設定檔的內容不對，見下面。不要直接重新啟動服務，會連不回來")
+            else:
+                say(f"  要換的話，再貼一次 {where} 的直連碼：會先試過才換。不要直接重新啟動服務，連不上的話沒有人會換回來")
+            continue
+        if changing:                    # 原因在 direct_waiting 說過了
+            say(f"  {name}的連線：還沒有連上")
+            continue
+        if state in ("inactive", "failed"):
+            warn(f"{name}的連線：服務沒有在執行，不會自己重試"
+                 + ("" if how == "broken" else f"。要連的話：sudo systemctl start {unit}"))
+        else:
+            warn(f"{name}的連線：沒有連上，每 10 秒會自己重試")
+        lines = [x for x in journal_tail(unit, 40)      # 只看 ssh 自己的訊息（可能以「tp-direct@跳板機:」開頭），不看 systemd 的
+                 if not re.match(r"(Starting|Started|Stopping|Stopped|Failed to start|tp-direct@\w+\.service)", x)]
+        hint = next((h for x in reversed(lines) for pats, h in DIRECT_HINTS if any(p in x for p in pats)), None)
+        if how == "broken" and (kind in lost or {kind, f"{kind}.key", "known_hosts", "unit", ""} & set(bad)):
+            hint = "它要用的檔案不能用了，見下面"
+        if hint:
+            say(f"  → {hint}")
+        for x in lines[-3:]:
+            say("    " + x)
+        say(f"  看更多：sudo journalctl -u {unit} -n 50")
+    if how == "broken":
+        direct_damage(bad, lost)
+        return False
+    return up
+
+
+# ---- 直連的設定檔和私鑰齊不齊全、對不對得上 ----
+
+def direct_core(kind, text):
+    """設定檔裡決定連到哪裡的部分：(位址, 埠, 帳號, 在跳板機開的第一個埠)。不完整時是 None。寫的對不對見 direct_wrong。"""
+    one = [re.findall(rf"^\s*{x}\s+(\S+)\s*$", text, re.M)
+           for x in ("HostName", "Port", "User", "HostKeyAlias", "UserKnownHostsFile", "IdentityFile")]
+    ports = re.findall(r"^\s*RemoteForward\s+127\.0\.0\.1:(\d+)\s+\S+\s*$", text, re.M)
+    if any(len(x) != 1 for x in one) or len(ports) != (1 if kind == "admin" else PORT_LAST - PORT_FIRST + 1):
+        return None
+    return *(x[0] for x in one[:3]), ports[0]
+
+
+def direct_want(kind, j):
+    """照直連碼 j 寫的設定檔，direct_core 是什麼。"""
+    return j["jump"], str(j["port"]), j["user"], str(j["admin" if kind == "admin" else "listen"])
+
+
+def direct_hostkeys(text):
+    """known_hosts 裡跳板機的主機金鑰，應該只有一把（ssh 每一行都接受）。有別的內容，或不完整時是空的。"""
+    lines = [x for x in text.splitlines() if x.strip() and not x.startswith("#")]
+    try:
+        return list(dict.fromkeys(ssh_key(x[8:] if x.startswith("tp-jump ") else "", HOSTKEY_TYPES) for x in lines))
+    except ValueError:
+        return []
+
+
+def direct_allowed(text):
+    """服務可以連到哪些位址（IPAddressAllow）；沒有這一行、不是完整的服務，或用的不是這兩個設定檔時是空的。"""
+    m = re.search(r"^IPAddressAllow=(.*)$", text, re.M)
+    whole = re.search(r"^ExecStart=/usr/bin/ssh -F /etc/tp-direct/%i\.conf .*tp-jump\n(.*\n)*\[Install\]$", text, re.M)
+    return m.group(1).split() if m and whole else []
+
+
+def direct_dest(text):
+    """設定檔裡每個埠轉到哪裡：[「位址:埠」]。"""
+    return [re.sub(r"[][]", "", x) for x in re.findall(r"^\s*RemoteForward\s+\S+\s+(\S+)\s*$", text, re.M)]
+
+
+def direct_right(kind, want, text, new=False):
+    """這條連線的設定檔（現在的內容是 text）應該寫什麼：{選項: [值]}。連到 want 那一台（見 direct_core），用這一條自己的私鑰，照
+    known_hosts 嚴格核對主機金鑰，每個埠轉到該去的地方。new：等跳板機接受的那一組金鑰。tp-direct-change 也照這一份核對原來的設定。"""
+    d, to = P(DIRECT_DIR), [f"{VM_IP}:{p}" for p in range(PORT_FIRST, PORT_LAST + 1)]
+    if kind == "admin":         # 這台的 sshd 可能不只一個埠，寫哪一個都對；它的設定寫錯了、看不出來時不比
+        to = direct_dest(text)
+        try:
+            mine = [f"127.0.0.1:{p}" for p in sshd_settings().get("port", ["22"])]
+        except Fail:
+            mine = to
+        to = to if set(to) & set(mine) else mine[:1]
+    return {"HostName": [want[0]], "Port": [want[1]], "User": [want[2]], "HostKeyAlias": ["tp-jump"],
+            "UserKnownHostsFile": [f"{d}/wait/known_hosts" if new else f"{d}/known_hosts"], "GlobalKnownHostsFile": ["/dev/null"],
+            "StrictHostKeyChecking": ["yes"], "IdentityFile": [f"{d}/{kind}.key" + (".new" if new else "")],
+            "ExitOnForwardFailure": ["yes"], "RemoteForward": [f"127.0.0.1:{int(want[3]) + i} {x}" for i, x in enumerate(to)]}
+
+
+def direct_wrong(kind, want, text, waiting):
+    """這條連線的設定檔（內容是 text）有沒有指到別的地方；沒有的話是空的，有的話說明是哪一項、應該是什麼（direct_right）。照 ssh
+    自己讀到的比（-G：只讀設定，不連線）：連著的那一個早就讀過了，不會發現。waiting：有新的金鑰在等，現在試的可能是那一組，也對。"""
+    path, got, out = P(DIRECT_FILES[kind]), {}, []
+    r = run(["ssh", "-G", "-F", path, "tp-jump"], check=False, capture=True, show=False)
+    if r.returncode:
+        error = (r.stderr.strip() or f"結束碼 {r.returncode}").splitlines()[0].replace(path, "").strip(": ")
+        return f"ssh 讀不懂（{error}）"
+    for x in r.stdout.replace("stricthostkeychecking true", "stricthostkeychecking yes").splitlines():  # yes 它印成 true
+        name, _, value = x.partition(" ")
+        got.setdefault(name, []).append(re.sub(r"[][]", "", value) if name == "remoteforward" else value)
+    new = waiting and got.get("userknownhostsfile") == [f"{P(DIRECT_DIR)}/wait/known_hosts"]
+    for name, right in direct_right(kind, want, text, new).items():
+        now, n = got.get(name.lower(), []), len(right)
+        if now != right:                # 只說第一個不同的地方
+            a, b = next((a, b) for a, b in zip(now + [""] * n, right + [""] * (len(now) + 1)) if a != b)
+            out.append(f"{name} 是 {a or '空的'}，應該是 {b}" if b else f"多了 {name} {a}")
+    return "內容不對，" + "；".join(out) if out else ""
+
+
+def direct_owner(path):
+    """檔案的 (uid, gid, 權限)。"""
+    s = os.stat(P(path))
+    return s.st_uid, s.st_gid, s.st_mode & 0o777
+
+
+def direct_ids():
+    """帳號 tp-direct 的 (uid, gid)；沒有這個帳號時是 None。"""
+    try:
+        pw = pwd.getpwnam(DIRECT_USER)
+    except KeyError:
+        return None
+    return pw.pw_uid, pw.pw_gid
+
+
+def direct_shut(name=""):
+    """服務用帳號 tp-direct 執行 ssh：它讀不到 /etc/tp-direct 的這個檔案時（例如用 root 放回來的備份）回傳 True；
+    name 是空的：進不了這個資料夾。別人也讀得到的私鑰，ssh 不接受，也算。"""
+    ids = direct_ids()
+    if not ids:
+        return True
+    uid, gid, mode = direct_owner(f"{DIRECT_DIR}/{name}")
+    may = mode >> (6 if uid == ids[0] else 3 if gid == ids[1] else 0)
+    return not may & (4 if name else 1) or name.endswith(".key") and bool(mode & 0o077)
+
+
+def direct_check(st):
+    """直連設定到哪裡了：(狀態, 不能用的檔案 {名稱: 怎麼了}, 補不回來的私鑰 [kind])。名稱見 direct_paths。狀態是：
+      first   第一次設定：沒有設定過，檔案也不齊全（什麼都沒有、只產生了金鑰、停在寫檔案的時候）
+      ready   檔案都齊全、對得上，服務重新啟動的話用得了
+      broken  設定過，但是有檔案不見了、不完整、ssh 讀不懂、指到別的地方（私鑰、known_hosts、跳板機、埠），主機金鑰不是記下的
+              那一把，或帳號 tp-direct 讀不到（DIRECT_SHUT：內容沒有壞）
+
+    broken 不能當成第一次設定：兩條連線可能還連著（ssh 只在啟動時讀這些檔案），直接覆寫、重新啟動的話，連不上也換不回來。
+    記下了連到哪一台、有換過設定的記錄、設成開機時啟動，或正在連著，有一樣就是設定過。
+    正在換成另一個直連碼時，設定檔由 tp-direct-change 管（它有兩組的備份），這裡只看私鑰。"""
+    rec, now, j, bad = direct_pending(), direct_texts(), direct_jump(st), {}
+    if not (rec and rec["new"] == "next"):
+        cores = {kind: direct_core(kind, now[kind]) for kind, _ in DIRECT_LINKS}
+        keys, allowed, whole = direct_hostkeys(now["known_hosts"]), direct_allowed(now["unit"]), [x for x in cores.values() if x]
+        # 記下的直連碼是這一台的（有一個設定檔寫的，或連著的就是它），每個檔案都要和它一樣；不是的話，只看檔案彼此對不對得上
+        if j and (j["jump"], str(j["port"])) not in [x[:2] for x in whole] and \
+                {there for _, there, _ in direct_links().values() if there} != {f"{j['jump']}:{j['port']}"}:
+            j = None
+        half = "不完整，或和其他設定檔對不上"
+        if not keys:
+            bad["known_hosts"] = half
+        elif j and keys != [j["hostkey"]]:
+            bad["known_hosts"] = (f"主機金鑰和這台記下的直連碼不同，檔案裡的指紋是 {'、'.join(map(fingerprint, keys))}，"
+                                  f"直連碼的是 {fingerprint(j['hostkey'])}")
+        elif len(keys) > 1:
+            bad["known_hosts"] = f"有 {len(keys)} 把主機金鑰，只能有一把"
+        for kind, core in cores.items():
+            why = direct_wrong(kind, direct_want(kind, j) if j else core, now[kind], bool(rec)) if core else half
+            if not why and any(x[:3] != core[:3] for x in whole) and not j:
+                why = f"和另一條連線的不同，這裡連到 {core[0]}:{core[1]}（帳號 {core[2]}）"
+            if why:
+                bad[kind] = why
+        places = {j["jump"]} if j else {x[0] for x in whole}
+        if not allowed or len(places) == 1 and not places <= set(allowed):
+            bad["unit"] = half
+        bad = {name: why if os.path.exists(P(DIRECT_FILES[name])) else "不見了" for name, why in bad.items()}
+        for name in ("known_hosts", *cores):
+            if name not in bad and direct_shut(os.path.basename(DIRECT_FILES[name])):
+                bad[name] = DIRECT_SHUT
+    lost = [kind for kind, _ in DIRECT_LINKS if not direct_has_key(kind, "")]
+    if os.path.isdir(P(DIRECT_DIR)):
+        keys = [f"{kind}.key" for kind, _ in DIRECT_LINKS if kind not in lost]
+        bad.update({x: DIRECT_SHUT for x in ("", *keys) if direct_shut(x)})
+    used = bool(rec or direct_jump(st) or direct_json("last.json") or unit_wants(["tp-direct@"])
+                or any(service_active(direct_unit(k)) for k, _ in DIRECT_LINKS))
+    return "ready" if not bad and not lost else "broken" if used else "first", bad, lost
+
+
+def direct_names(kinds):
+    return "、".join(name for kind, name in DIRECT_LINKS if kind in kinds)
+
+
+def direct_paths(names):
+    """direct_check 列出的名稱是哪些檔案：DIRECT_FILES 裡的，/etc/tp-direct 底下的私鑰，或空的（那個資料夾）。"""
+    return "、".join(DIRECT_FILES.get(x, f"{DIRECT_DIR}/{x}") for x in names)
+
+
+def direct_damage(bad, lost):
+    """說明直連缺了哪些檔案、會怎樣、怎麼辦。"""
+    warn("這台設定過直連，但是有檔案不能用了：")
+    for name, why in bad.items():
+        say(f"    {direct_paths([name])}：{why}")
+    for kind in lost:
+        say(f"    {DIRECT_DIR}/{kind}.key：{direct_names([kind])}的私鑰，不見了或讀不出來，或者裡面是另一條連線的金鑰")
+    say("  已經連著的連線不受影響，這裡也不會動它們；但是斷線或重新開機以後，會連不回來。")
+    if any(why != DIRECT_SHUT for why in bad.values()):
+        say("  設定檔可以補回來：照這台記下的直連碼；沒有記下，或跳板機後來改過的話，選「貼上直連碼」貼現在這台跳板機的"
+            "（請對方再印一次）。")
+    if DIRECT_SHUT in bad.values():
+        say("  擁有者和權限可以改回來，檔案的內容不動。")
+    if lost:
+        say("  私鑰補不回來：選「產生直連金鑰碼」會準備一組新的，請現在這台跳板機的管理員貼上，兩邊就會換成新的。")
+
+
+def direct_fits(j, links, gone, pasted):
+    """直連碼 j 是不是這台現在用的那一個：設定檔（gone 裡的是不能用的，對不上也沒關係）和連著的位址都要對得上。
+    沒有東西可以比時回傳 None。是這台記下的（不是 pasted），設定檔也是它的話，連著別台沒關係：補的是設定檔（見 direct_apart）。"""
+    now = direct_texts()
+    same = {kind: direct_core(kind, now[kind]) == direct_want(kind, j) for kind, _ in DIRECT_LINKS}
+    there = [] if any(same.values()) and not pasted else [x == f"{j['jump']}:{j['port']}" for _, x, _ in links.values() if x]
+    same.update(known_hosts=direct_hostkeys(now["known_hosts"]) == [j["hostkey"]], unit=j["jump"] in direct_allowed(now["unit"]))
+    same = [x for name, x in same.items() if x or name not in gone] + there
+    return all(same) if same else None
+
+
+def direct_other_key(j, text):
+    """要照這台記下的直連碼 j 補 known_hosts（現在的內容是 text）以前，先看跳板機現在用的是不是記下的那一把：它換過主機金鑰、這台記下的
+    卻是以前的話，照著補反而會連不回去。不是的話說明以後回傳 True，不接受任何別的金鑰。連不到它時，檔案不見了或只剩前面一段才照 j 補；
+    寫的是別的，就不知道是哪一邊舊了。"""
+    where, got = f"{j['jump']}:{j['port']}", keyscan(j["jump"], j["port"], j["hostkey"].split()[0])
+    if j["hostkey"] in got or not got and f"tp-jump {j['hostkey']}".startswith(text.strip()):
+        return False
+    warn((f"跳板機 {where} 現在用的主機金鑰（指紋 {'、'.join(map(fingerprint, got))}）不是這台記下的那一把" if got else
+          f"現在連不到跳板機 {where}，沒辦法確定哪一把主機金鑰才對") + "，先不補。請和那台的管理員核對指紋："
+         "對方換過主機金鑰的話，請他再印一次直連碼，選「貼上直連碼」貼上；沒有換過就先停下來查")
+    return True
+
+
+def direct_mend(st, bad, pasted=None):
+    """把不能用的檔案（bad）補回來：設定檔照直連碼，這台記下的，或剛貼上的（pasted），要是現在用的那一個；只是 tp-direct
+    讀不到的，改擁有者和權限。只動那幾個檔案，連著的連線不重新啟動。補好了回傳 True；直連碼對不上，或選擇先不補時回傳 False。"""
+    j, rec, texts, links = pasted or direct_jump(st), direct_pending(), direct_texts(), direct_links()
+    shut = [x for x in bad if bad[x] == DIRECT_SHUT]
+    gone = [x for x in bad if x not in shut]
+    if rec and rec["phase"] != "wait" or gone and not j or pasted and not gone:
+        return False
+    moved = False
+    if gone:
+        fits = direct_fits(j, links, gone, pasted)
+        if fits is False or fits is None and pasted or "known_hosts" in gone and not pasted and direct_other_key(j, texts["known_hosts"]):
+            return False
+        say(f"可以照{'剛貼上的' if pasted else '這台記下的'}直連碼（{j['jump']}:{j['port']}）補回來。只寫入 "
+            + direct_paths(gone) + "，連著的連線不會斷。")
+        new = direct_texts(j)
+        old, to = direct_dest(texts["admin"]), direct_dest(new["admin"])
+        moved = "admin" in gone and links["admin"][0] == "active" and len(old) == 1 and old != to
+        texts.update((x, new[x]) for x in gone)
+    if shut:
+        say(f"可以改回 {direct_paths(shut)} 的擁有者和權限。內容不動，連著的連線不會斷。")
+    if not yes("現在補回來？"):
+        return False
+    direct_put(texts, [x for x in DIRECT_FILES if x in bad], backup=True)
+    if "unit" in bad:       # 沒有單元檔的時候斷線的話，systemd 不會再啟動它。start 不影響連著的
+        units = [direct_unit(k) for k, _ in DIRECT_LINKS]
+        run(["systemctl", "enable", *units])
+        run(["systemctl", "start", "--no-block", *units])
+    ok("補回來了")
+    if moved:               # 記下這一次執行：再貼一次同樣的直連碼時，照樣要重新連線（見 direct_replace）
+        st["direct"] = dict(st.get("direct") or {}, moved=links["admin"][2])
+        save_state(st)
+        say(f"  管理用的連線原來寫的是轉到 {old[0]}，現在是這台的 SSH（{to[0]}）。這台的 SSH 換過埠的話，再貼一次現在這台跳板機的直連碼："
+            "管理用的連線要重新連過，才會轉到新的埠。沒有換過就不用。")
+    return True
+
+
+def direct_password_warning():
+    """管理用的連線從這台自己的 127.0.0.1 登入 sshd：接受密碼的話要提醒。"""
+    sshd = "/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else "sshd"
+    r = run([sshd, "-T", "-f", relay_paths()[0], "-C", "user=tp-check-nobody,host=localhost,addr=127.0.0.1"],
+            check=False, capture=True, show=False)
+    if re.search(r"^(passwordauthentication|kbdinteractiveauthentication) yes$", r.stdout or "", re.M):
+        warn("這台的 SSH 接受密碼登入。有了直連，登得進跳板機的人也連得到這台的 SSH：請改成只用金鑰"
+             "（sshd_config 的 PasswordAuthentication no、KbdInteractiveAuthentication no）")
+
+
+def direct_local_ssh():
+    """管理用的連線最後通到這台自己的 sshd：先確認它在 127.0.0.1 等連線。回傳它的主機金鑰。"""
+    port, hostkey = local_ssh_port(), local_hostkey()
+    if hostkey not in keyscan("127.0.0.1", port, hostkey.split()[0]):
+        raise Fail(f"這台的 sshd 沒有在 127.0.0.1:{port} 等連線（管理用的連線要轉到那裡）："
+                   "請確認 sshd 在執行，而且 sshd_config 的 ListenAddress 沒有排除 127.0.0.1")
+    return hostkey
+
+
+def direct_begin(st):
+    """產生直連金鑰碼，交給跳板機的管理員。"""
+    direct_busy("產生直連金鑰碼")
+    how, bad, lost = direct_check(st)
+    if how == "broken":
+        direct_damage(bad, lost)
+        if bad and direct_mend(st, bad):
+            how, bad, lost = direct_check(st)
+    hostkey = direct_local_ssh()
+    d = dict(st.get("direct") or {})
+    say("跳板機只接受從登記的 IP 連來的直連。要填的是這台連到網際網路時的出口 IP（跳板機看到的來源）：")
+    say("不知道的話問網路管理員；也可以在這台執行 curl -4 https://ifconfig.me 查（會連到外部網站，請依公司規定）。")
+    say("之後要把這台和公司內網隔離的話，先問清楚隔離以後的出口 IP；和現在不同時兩個都填，用逗號分開。")
+    while True:
+        v = ask("這台的出口 IP（多個用逗號分開，也可以寫網段）", d.get("from"), check=check_from)
+        if not is_private(v) or yes(f"{v} 是私有位址，跳板機在雲端時看到的是公開 IP。仍用這個位址？", False):
+            break
+    d["from"] = v
+    kinds = [k for k, _ in DIRECT_LINKS]
+    if direct_staged():
+        for k in kinds:
+            if not direct_has_key(k):   # 新的那一把不見了：再產生一把，不動正在用的
+                direct_new_key(k, ".new")
+        say("上次產生的新金鑰還在等跳板機接受：下面的直連金鑰碼裡是它。在那之前，現在的連線照用原來的金鑰。")
+    elif lost or yes("兩條連線的金鑰都已經有了。換成新的？懷疑私鑰外流時才需要", False):
+        if how == "first" or lost and (direct_pending() or bad and not direct_online()):
+            # 還沒有設定過；或兩組設定正在輪流試、設定補不回來只能從頭設定（見 direct_connect）：沒有別的金鑰可以用，直接補
+            for k in lost or kinds:                     # 都有的話是要換新的；不然只補缺的
+                path = P(f"{DIRECT_DIR}/{k}.key")
+                if k in lost and os.path.exists(path):  # 讀不出來，或不是這一條的那一把留著
+                    os.replace(path, path + ".tp-bak")
+                direct_new_key(k)
+        elif bad:
+            raise Fail("直連的檔案還沒有補回來，不能換金鑰。這台沒有記下直連碼、補不回來的話，先選「貼上直連碼」，"
+                       "貼現在這台跳板機的直連碼")
+        else:                           # 設定過：不動正在用的金鑰，新的放在旁邊
+            direct_rotate(st)
+            if lost:
+                warn(f"{direct_names(lost)}的私鑰已經不能用了：那條連線斷線以後，要等對方貼上才連得回來。請對方儘快貼上")
+    st["direct"] = d
+    save_state(st)
+    code_show("DKEY", {"from": v, "users": direct_pub("users"), "admin": direct_pub("admin"), "hostkey": hostkey,
+                       "first": PORT_FIRST, "last": PORT_LAST}, "跳板機的管理員")
+    say("請跳板機的管理員在跳板機上執行 claude-side.py 貼上：第一次設定的跳板機，路線選「直連」就會問；"
+        "已經設定好的，選「直連」的「設定或更新直連」。")
+    if direct_jump(st):
+        say(f"這台已經設定連到 {direct_jump(st)['jump']}：那台貼上以後會自己連上，不用再做什麼。"
+            "要換成另一台跳板機，或對方說位址改了時，再貼他新的直連碼。")
+    else:
+        say("對方會回傳一個直連碼：拿到後在這裡選「貼上直連碼」。")
+
+
+def direct_put(texts, names, backup=False):
+    """寫入直連的設定檔 texts 裡的這幾個（names），私鑰只改擁有者和權限。backup：原來有內容的留一份 .tp-bak。"""
+    uid, gid = direct_account()
+    mkdir(DIRECT_DIR, 0o750, 0, gid)
+    for path in [x for x in (P(f"{DIRECT_DIR}/{kind}.key") for kind, _ in DIRECT_LINKS) if os.path.exists(x)]:
+        os.chmod(path, 0o600)
+        if not TEST:
+            os.chown(path, uid, gid)
+    for name in names:
+        path = DIRECT_FILES[name]
+        _put(path, texts[name].encode(), *((0o644, 0, 0) if name == "unit" else (0o640, 0, gid)),
+             backup=backup and bool((read_text(P(path)) or "").strip()))
+    if "unit" in names:
+        run(["systemctl", "daemon-reload"])
+
+
+def direct_write(j, backup=False):
+    """第一次設定：寫入兩條連線的設定、跳板機的主機金鑰和服務的 unit 檔，設成開機時啟動。已經設定過的不走這裡。"""
+    direct_put(direct_texts(j), DIRECT_FILES, backup)
+    run(["systemctl", "enable", *[direct_unit(k) for k, _ in DIRECT_LINKS]])
+
+
+def direct_restart():
+    """第一次設定：連到跳板機。連上，或第一次沒連上時返回；原因由 direct_state 說明。"""
+    for kind, _ in DIRECT_LINKS:
+        run(["systemctl", "restart", direct_unit(kind)], check=False, capture=True)
+
+
+def direct_texts(j=None):
+    """直連的設定檔（兩條連線的設定、跳板機的主機金鑰、服務）：直連碼 j 的，沒有給 j 時是這台正在用的。"""
+    if j:
+        return {**{k: direct_conf_text(k, j) for k, _ in DIRECT_LINKS}, "known_hosts": f"tp-jump {j['hostkey']}\n",
+                "unit": kit_text(f"host/systemd/{DIRECT_UNIT}", [("@TP_JUMP_ADDR@", j["jump"])])}
+    return {name: read_text(P(path)) or "" for name, path in DIRECT_FILES.items()}
+
+
+def direct_where(texts):
+    """設定裡的跳板機：(位址, 「位址:埠」)。"""
+    core = direct_core("users", texts["users"])
+    return (core[0], f"{core[0]}:{core[1]}") if core else ("", "")
+
+
+def direct_json(name):
+    """tp-direct-change 的記錄；沒有時是 None。"""
+    try:
+        return json.loads(read_text(P(f"{DIRECT_DIR}/{name}")) or "null")
+    except ValueError:
+        return None
+
+
+def direct_pending():
+    """還沒有結果的變更：正在換，或還在等（phase 是 wait：還沒有一組是兩條都連上的，正在輪流試，或新的金鑰在等跳板機接受）。"""
+    return direct_json("request/change.json") or direct_json("change.json")
+
+
+def direct_staged():
+    """有一組新的金鑰在等跳板機接受；正在用的還是原來的。"""
+    rec = direct_pending()
+    return bool(rec and (rec["keys"] or os.path.isdir(P(f"{DIRECT_DIR}/wait"))))
+
+
+def direct_busy(what):
+    """正在換設定時停在這裡（在等的不算）。跳板機接受了新的金鑰、兩條都用它連上了，還在確認的時候也算：
+    這時開始別的變更的話，會先換回原來的金鑰，那一把跳板機已經不收了。"""
+    rec = direct_pending()
+    if rec and (rec["phase"] != "wait"
+                or rec["new"] == "wait" and rec["side"] == "new" and len(direct_online()) == len(DIRECT_LINKS)):
+        raise Fail(f"正在換直連的{'設定' if rec['new'] == 'next' else '金鑰'}，幾分鐘內會有結果。等它做完再{what}")
+
+
+def direct_waiting():
+    """有還沒有結果的變更時說明。兩條連線因為正在換設定才沒連上時回傳 True。"""
+    rec = direct_pending()
+    if not rec:
+        return False
+    if not service_active(DIRECT_CHANGE):       # 上次啟動它的時候停在一半
+        run(["systemctl", "start", DIRECT_CHANGE], check=False, capture=True)
+    if rec["new"] == "wait" and rec["phase"] == "try":
+        say(f"正在準備換直連的金鑰（服務 {DIRECT_CHANGE}），現在的連線照用原來的。好了以後選「產生直連金鑰碼」，才會印出新的。")
+        return False
+    if rec["new"] == "wait":
+        say("直連有一組新的金鑰在等：跳板機的管理員貼上新的直連金鑰碼以後，這台會自己換成新的，在那之前照用原來的。")
+        return False
+    if rec["phase"] != "wait":
+        say(f"正在把直連從 {rec['from']} 換成 {rec['to']}（服務 tp-direct-change），幾分鐘內會有結果。")
+        return True
+    on = [k for k in direct_online() if k not in rec.get("todo", ())]
+    if len(on) == 1:                    # 見 tp-direct-change.py 的 do_wait
+        warn(f"直連換設定還沒有結果：只連上了{direct_names(on)}的這一條。不會為了試另一組設定而中斷它，"
+             "所以現在一直用這一組，另一條每 10 秒重試：")
+    else:
+        warn("直連新的和原來的設定，都還沒有兩條都連上。這台正在輪流試，哪一組先連上就留下哪一組，不用操作：")
+    for side, name in (("new", f"新的 {rec['to']}"), ("old", f"原來的 {rec['from']}")):
+        now = side == rec["side"]
+        say(f"  {name}" + ("（現在用的是這一組）" if now and len(on) == 1 else "（現在試的是這一組）" if now else ""))
+        for x in rec.get("why", {}).get(side, ["  → " + ("剛開始試" if now else "還沒有試到")]):
+            say("  " + x)
+    if len(on) == 1:
+        say("  把現在這一組列出的原因處理好，另一條就會自己連上。" + (
+            f"處理不了的話：先確認 {rec['from']} 已經恢復，再貼一次它的直連碼，就會換回去。" if rec["side"] == "new" else ""))
+    return True
+
+
+def direct_request(new, jump=None, rotate=False, trust=None):
+    """把直連換成 new（direct_texts 的內容）：準備好，交給 tp-direct-change 換，印出它的進度。回傳結果（見 direct_follow）。
+    rotate：只換金鑰，它確定換得了、開始等跳板機接受時就返回（wait）。jump 是直連碼的內容；trust 是這台記下的（direct_jump），原來的
+    設定要和它一樣，那個程式開始換以前會再核對一次（check）。正在用的設定、金鑰和連線，這裡都不動。"""
+    changed = [install_file(os.path.join(KIT, rel), dst) for rel, dst in DIRECT_CHANGE_FILES]
+    if any(changed):
+        run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", DIRECT_CHANGE], capture=True)
+    rec, keys, links, now = direct_pending(), rotate or direct_staged(), direct_links(), direct_texts()
+    there, to = direct_where(new)
+    here = rec["from"] if rec else direct_where(now)[1]
+    trust = trust if trust and here == f"{trust['jump']}:{trust['port']}" else None     # 沒有記下，或原來的是另一台的：照檔案寫的
+    cores = {k: direct_want(k, trust) if trust else direct_core(k, now[k]) for k, _ in DIRECT_LINKS}
+    check = {k: direct_right(k, core, now[k]) for k, core in cores.items() if core}
+    check.update(known_hosts=[trust["hostkey"]] if trust else direct_hostkeys(now["known_hosts"]), unit=here.rsplit(":", 1)[0])
+    base, folder = P(DIRECT_DIR), P(f"{DIRECT_DIR}/{'wait' if rotate else 'next'}")
+    unit = new["unit"]
+    files = {"known_hosts": new["known_hosts"], "unit.fin": unit,
+             # 換的時候兩條連線一前一後，新舊兩個位址都要能連
+             "unit": unit.replace(f"IPAddressAllow={there} ", "IPAddressAllow="
+                                  + "".join(a + " " for a in dict.fromkeys((here.rsplit(":", 1)[0], there)))),
+             "unit.try": unit.replace("ssh -F /etc/tp-direct/%i.conf", "ssh -F /etc/tp-direct/next/%i.try")
+                             .replace("\nRestart=always\n", "\nRestart=no\n")}
+    for kind, _ in DIRECT_LINKS:
+        conf = new[kind].replace(f"{base}/known_hosts", f"{folder}/known_hosts")
+        if keys:
+            conf = conf.replace(f"{base}/{kind}.key", f"{base}/{kind}.key.new")
+        files.update({f"{kind}.fin": new[kind], f"{kind}.conf": conf, f"{kind}.try": "".join(
+            x for x in conf.splitlines(True) if not x.startswith("  RemoteForward "))})
+    ident = os.urandom(6).hex()
+    files["change.json"] = json.dumps({
+        "id": ident, "phase": "try", "side": "old", "new": "wait" if rotate else "next", "keys": keys,
+        "from": here, "to": to, "jump": jump, "apart": {k: links[k][2] for k in direct_apart(links, now)},
+        "check": check,
+        "hints": DIRECT_HINTS, "refused": [p for pats, _ in DIRECT_HINTS[:2] for p in pats],
+    }, ensure_ascii=False, indent=1)
+    _, gid = direct_account()
+    request = P(f"{DIRECT_DIR}/request")
+    for d in (request, request + ".tp-new"):
+        shutil.rmtree(d, ignore_errors=True)
+    os.mkdir(request + ".tp-new")
+    for name, text in files.items():
+        with open(f"{request}.tp-new/{name}", "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+            os.fchmod(f.fileno(), 0o644 if name.startswith("unit") else 0o640)
+            if not TEST:
+                os.fchown(f.fileno(), 0, 0 if name.startswith("unit") else gid)
+    os.chmod(request + ".tp-new", 0o750)
+    if not TEST:
+        os.chown(request + ".tp-new", 0, gid)
+    os.rename(request + ".tp-new", request)     # 到這裡才算交出去：之前停掉的話，什麼都不會發生
+    log(f"直連：{here} → {to}，交給 {DIRECT_CHANGE}")
+    r = run(["systemctl", "restart", DIRECT_CHANGE], check=False, capture=True)
+    if r.returncode:
+        direct_withdraw(f"啟動不了（{(r.stderr or '').strip()}）")
+    return direct_follow(ident)
+
+
+def direct_withdraw(why):
+    """tp-direct-change 沒有接手：收回準備好的設定，不讓它之後突然開始換。"""
+    run(["systemctl", "stop", DIRECT_CHANGE], check=False, capture=True)
+    shutil.rmtree(P(f"{DIRECT_DIR}/request"), ignore_errors=True)
+    if not direct_staged():                     # 要換的就是金鑰：新的沒有人用過
+        for kind, _ in DIRECT_LINKS:
+            rm_path(f"{DIRECT_DIR}/{kind}.key.new")
+    run(["systemctl", "start", DIRECT_CHANGE], check=False, capture=True)       # 有新的金鑰在等時接著等；沒有的話不會啟動
+    raise Fail(f"服務 {DIRECT_CHANGE} {why}，直連的設定和連線都沒有動過。原因看 sudo journalctl -u {DIRECT_CHANGE} -n 20")
+
+
+def direct_follow(ident):
+    """印出 tp-direct-change 的進度，直到有結果：new（換好了）、same（沒有動過）、back（恢復原來的設定了）、
+    wait（還沒有一組是兩條都連上的，正在輪流試）。"""
+    shown, begin, gone = 0, time.monotonic(), 0
+    while time.monotonic() < begin + 900:
+        gone = 0 if os.path.isdir(P(f"{DIRECT_DIR}/request")) else gone + 1
+        rec = next((r for r in (direct_json("last.json"), direct_json("change.json")) if r and r["id"] == ident), {})
+        if rec:
+            gone = 0
+        elif gone > 2:      # 沒有在等，也沒有在做，又沒有結果
+            raise Fail("換直連設定的服務已經停了，但是沒有留下結果，多半是這台的磁碟滿了。先騰出空間，"
+                       f"看 sudo journalctl -u {DIRECT_CHANGE} -n 30 最後做到哪裡，再選一次「直連」看兩條連線現在連到哪一台")
+        if not rec and time.monotonic() > begin + 60 and os.path.isdir(P(f"{DIRECT_DIR}/request")):
+            direct_withdraw("一分鐘還沒有開始")
+        for x in rec.get("log", [])[shown:]:
+            say("  " + x)
+        shown = max(shown, len(rec.get("log", [])))
+        if "result" in rec or rec.get("phase") == "wait":
+            return rec.get("result", "wait")
+        time.sleep(0.5)
+    raise Fail(f"等了 15 分鐘還沒有結果。它還在背景做，看 sudo journalctl -u {DIRECT_CHANGE}，或再選一次「直連」")
+
+
+def direct_news(st, shown=False):
+    """記下上一次變更的結果：換好了的話，現在連的是哪一台。還沒看過的印出來（沿著直連登入的人，換的時候會斷線）。"""
+    last, d = direct_json("last.json"), dict(st.get("direct") or {})
+    if not last or last["id"] == d.get("seen"):
+        return
+    if last["result"] == "new" and last["jump"]:
+        d["jump"] = last["jump"]
+    d["seen"] = last["id"]
+    st["direct"] = d
+    save_state(st)
+    log(f"直連：{last['from']} → {last['to']}，結果 {last['result']}")
+    if not shown:
+        say(f"上次換直連設定的結果（{last['end']}）：")
+        for x in last["log"]:
+            say("  " + x)
+
+
+def direct_rotate(st):
+    """換金鑰：新的放在旁邊。跳板機的管理員貼上新的直連金鑰碼以後，原來的金鑰就連不上了，這時 tp-direct-change 才換成新的。
+    全靠它換，所以它說換得了以後，才會印出新的直連金鑰碼：對方貼上了、它卻換不了的話，兩條連線都會連不回來。"""
+    if direct_pending():
+        raise Fail("直連正在輪流試新的和原來的設定，等連上了再換金鑰")
+    for kind, _ in DIRECT_LINKS:
+        direct_new_key(kind, ".new")
+    if direct_request(direct_texts(), rotate=True, trust=direct_jump(st)) != "wait":
+        direct_news(st, shown=True)
+        raise Fail("沒有換金鑰，照用原來的。處理好上面的原因以後再選一次")
+    say("新的金鑰先放在旁邊，現在的連線照用原來的金鑰。跳板機的管理員貼上下面的直連金鑰碼以後，原來的金鑰會被拒絕，"
+        "這台約半分鐘內自己換成新的；對方一直沒有貼的話，就一直用原來的。")
+
+
+def direct_replace(st, j):
+    """已經設定過直連，換成直連碼 j。"""
+    new, now, links = direct_texts(j), direct_texts(), direct_links()
+    apart = {} if direct_pending() else direct_apart(links, now)
+    moved = links["admin"][2] and links["admin"][2] == (st.get("direct") or {}).get("moved")
+    # 檔案相同，但是連著的是別台的（檔案被改過），或管理用的連線還轉到這台 SSH 以前的埠（direct_mend 只補檔案），也要照平常的
+    # 方式換：先試，再重新啟動
+    if not direct_pending() and not apart and not moved and all(no_notes(new[k]) == no_notes(now[k]) for k in new):
+        say("和這台現在的設定相同，不用換。")
+        if direct_jump(st) != j:        # 第一次設定停在寫好檔案以後，或這台沒有記下來：剩下的做完，連著的不受影響
+            direct_write(j)
+            st["direct"] = dict(st.get("direct") or {}, jump=j)
+            save_state(st)
+        for kind, _ in DIRECT_LINKS:
+            if not service_active(direct_unit(kind)):
+                run(["systemctl", "restart", direct_unit(kind)], check=False, capture=True)     # 沒連上的，現在就再試一次
+        direct_state(st)
+        return
+    direct_local_ssh()
+    rec, old, to = direct_pending(), direct_jump(st), direct_where(new)[1]
+    here = rec["from"] if rec else direct_where(now)[1]
+    other = bool(old and old["hostkey"] != j["hostkey"] and old["jump"] != j["jump"])
+    say(f"這台已經設定過直連（{here}）。接下來由服務 {DIRECT_CHANGE} 在背景換成"
+        + (f" {to}" if to != here else "新的設定，跳板機的位址不變") + ("，用新的金鑰" if direct_staged() else "") + "：")
+    if rec and rec["new"] == "next":
+        say(f"  0. 上一次換成 {rec['to']} 還沒有結果：先都換回原來的設定（{here}），再從下面開始。"
+            + ("現在用新的設定連著的會先中斷。" if rec["side"] == "new" else ""))
+    say("  1. 原來的連線先不動，用新的設定另外登入一次（同事用、管理用各一次）。登入不了就到此為止，什麼都不變。")
+    say("  2. 登入得了才換：先換同事用的，連上以後再換管理用的。兩條都把埠開好、維持 20 秒，才算換好。")
+    say(f"  3. 有一條沒連上，就自動換回原來的設定，重新連到 {here}。")
+    say("通常一兩分鐘，最多約 6 分鐘。你的連線斷了、這個腳本停了，或這台重新開機，它都會自己做完。"
+        "不動 VM、容器、防火牆、WireGuard 和路由。")
+    direct_password_warning()
+    if other and direct_staged():
+        warn(f"新的金鑰還在等 {here} 接受。換的這幾分鐘，請那台的管理員先不要貼新的直連金鑰碼：這時換不成的話，"
+             "它已經不收原來的金鑰，就連不回去了")
+    if other:
+        warn(f"這台現在連的是另一台跳板機 {old['jump']}。一次只連一台：換過去以後，經原來那台走直連的同事和管理員都會連不上。"
+             "先確認你在新的那台有帳號：換好以後要從那裡登入這台（沒有換成的話，還是從原來那台）。")
+        question = f"改連到 {j['jump']}？"
+    else:
+        say("換的時候同事的連線會斷一次。沿著管理用的連線登入這台的話，你的也會斷：等一兩分鐘再登入，選「直連」看結果。")
+        question = "執行？"
+    if apart and to != here:
+        warn(f"{direct_names(apart)}的連線現在連著的是 {'、'.join(dict.fromkeys(apart.values()))}，不是設定檔裡的 {here}。"
+             f"換不成的話可能會改連 {here}，不會回到現在連著的這一台：先確認 {here} 也連得上")
+    if not yes(question, not other and (not apart or to == here)):
+        return
+    result = direct_request(new, j, trust=old)
+    direct_news(st, shown=True)
+    if result == "new":
+        say("請跳板機的管理員在那台選「檢查」，確認同事都通。" + ("新的跳板機：接著在那台開通同事。" if other else ""))
+    elif result == "wait":
+        warn("現在沒有一組設定是兩條都連上的。處理好上面的原因以後會自己連上，不用再貼一次；目前的狀態再選一次「直連」看。")
+    else:
+        say("處理好上面的原因以後，再貼一次直連碼。")
+
+
+def direct_need_keys(how, lost):
+    """沒有私鑰就不能換設定；連著、但是私鑰不能用了的那一條，一斷線就連不回來，也不能換。"""
+    if lost and not direct_staged():
+        raise Fail(f"{direct_names(lost)}的私鑰不見了或讀不出來，或者是另一條連線的，補不回來：先選「產生直連金鑰碼」，準備一組新的交給跳板機的管理員"
+                   if how == "broken" else "直連的金鑰還沒有產生，或讀不出來：先選「產生直連金鑰碼」交給跳板機的管理員，"
+                   "對方才能產生直連碼")
+    stuck = [k for k in direct_online() if k in lost] if lost else []
+    if stuck:
+        raise Fail(f"沒有換。{direct_names(stuck)}的連線還連著，但是原來的私鑰不能用了，斷線就連不回來，換不成的時候也換不回來。"
+                   "先請現在這台跳板機的管理員貼上新的直連金鑰碼（選「產生直連金鑰碼」會再印一次）；這台換成新的金鑰以後，"
+                   "再貼這個直連碼")
+
+
+def direct_connect(st):
+    """貼上直連碼，連到跳板機。"""
+    direct_busy("貼新的直連碼")
+    how, bad, lost = direct_check(st)
+    if how == "broken" and bad:
+        direct_damage(bad, lost)
+        if direct_mend(st, bad):
+            how, bad, lost = direct_check(st)
+    if how != "broken" or not bad:      # 設定檔要靠貼上的直連碼才補得回來時，補好了再看金鑰
+        direct_need_keys(how, lost)
+    j = code_read("DIRECT", "貼上直連碼（跳板機的管理員產生的；還沒拿到就直接按 Enter）：")
+    if not j:
+        return
+    last = j["listen"] + PORT_LAST - PORT_FIRST
+    if last > 65535 or j["listen"] <= j["admin"] <= last:
+        raise Fail("直連碼裡的埠不能用：請跳板機的管理員用發佈的設定包重新產生")
+    if j["hostkey"] == local_hostkey() or j["jump"] in (*local_ipv4s(), VM_IP, HOST_VM_IP):
+        raise Fail("直連碼裡的跳板機是這台自己，或 VM 網路的位址：請跳板機的管理員確認填的是 GPU 伺服器連到跳板機用的 IP")
+    verify_hostkey(j["jump"], j["port"], j["hostkey"], "跳板機",
+                   "可能跳板機的雲端防火牆還沒開放這台的出口 IP，或這台不能連到外面的 SSH 埠。")
+    again = False
+    if how == "broken" and bad and direct_mend(st, bad, j):     # j 就是現在這台的；這台記下的可能是以前的，改用 j 來比
+        how, bad, lost = direct_check(dict(st, direct=dict(st.get("direct") or {}, jump=j)))
+    if how == "broken" and bad:
+        if direct_pending() or direct_online():
+            raise Fail("沒有換。原來的設定檔不完整，或指到別的地方，換了以後連不上的話會換不回來；連著的連線都沒有動過。"
+                       + ("先貼上現在這台跳板機的直連碼，把設定檔補回來，再貼新的" if set(bad.values()) != {DIRECT_SHUT} else
+                          "再選一次，問「現在補回來？」時選 y，再貼新的"))
+        direct_need_keys(how, lost)
+        warn("兩條連線現在都沒有連著，原來的設定檔也沒有補回來。原來那台只是暫時連不上的話先不要放棄："
+             "請那台的管理員再印一次直連碼，貼上就補得回來")
+        if not yes("放棄原來的設定，用剛貼上的直連碼從頭設定？原來的檔案會留一份 .tp-bak", False):
+            return
+        again = True
+    direct_need_keys(how, lost)
+    if how != "first" and not again:
+        return direct_replace(st, j)
+    say("接下來在這台設定：")
+    say(f"  1. 服務 {direct_unit('users')}：以帳號 {DIRECT_USER}（不能登入）主動連到跳板機，在跳板機的 127.0.0.1 開 "
+        f"{j['listen']}–{last}，轉到 VM 的 {PORT_FIRST}–{PORT_LAST}（同事的容器）。")
+    say(f"  2. 服務 {direct_unit('admin')}：另一條連線，在跳板機的 127.0.0.1 開 {j['admin']}，轉到這台自己的 SSH，給管理員登入。")
+    say("  3. 兩條都開機時自動連上，斷線會自己重連；嚴格核對跳板機的主機金鑰，不符合就不連線。")
+    say("不動 VM、容器和防火牆；經 Switch 的同事不受影響。")
+    direct_password_warning()
+    if not yes("執行？"):
+        return
+    direct_write(j, backup=again)
+    st["direct"] = dict(st.get("direct") or {}, jump=j)
+    save_state(st)
+    say("連到跳板機…")
+    direct_restart()
+    if direct_state(st):
+        say("告訴跳板機的管理員連上了。全新的跳板機：接著開通同事；原本經 Switch 的：在「直連」選「換某位同事的路線」，先換一位測試的同事。")
+    else:
+        say("這是第一次設定直連，沒有原來的設定要恢復。處理好上面的原因以後會自己連上，不用再貼一次。")
+
+
+def direct_firewall(st):
+    """寫防火牆設定時用的紀錄：停用 Switch 的入口時 SWITCH_IP 是 none（轉送埠不接受任何連線）。"""
+    return dict(st, switch_ip="none") if st.get("switch_off") else st
+
+
+def direct_switch_off(st, again=True):
+    """不使用 Switch 時停在這裡；第一次設定時（again 是 False）回傳 True，跳過這一步。"""
+    if not st.get("switch_off"):
+        return False
+    if again:
+        raise Fail("這台不使用 Switch，不用設定這一項。以前用過、要再用的話，先到「直連」選「恢復 Switch 的入口」")
+    ok("這台不使用 Switch，不用找")
+    return True
+
+
+def switch_sessions():
+    """現在經 Switch 進來、還連著的連線數。"""
+    r = run(["ss", "-Htn", "state", "established"], check=False, capture=True, show=False)
+    local = [f[2].rsplit(":", 1) for f in (x.split() for x in (r.stdout or "").splitlines()) if len(f) > 3]
+    return sum(1 for a in local if a[0] == SERVER and a[-1].isdigit() and PORT_FIRST <= int(a[-1]) <= PORT_LAST)
+
+
+def direct_drop_switch(st):
+    """停用 Switch 的入口：轉送埠、防火牆和 ufw 裡允許 Switch 的規則。之後這台可以和公司內網隔離。"""
+    if st.get("switch_off"):
+        say("這台已經不使用 Switch。")
+        return
+    if not direct_jump(st) or not direct_state(st) or (direct_pending() or {}).get("new") == "next":
+        raise Fail("直連要兩條都連上、檔案都齊全、沒有還在換的設定，才能停用 Switch 的入口")
+    if read_text(P("/srv/tp-vm/vm-firewall.sh")) != kit_text("host/vm-firewall.sh"):
+        raise Fail("這台裝的防火牆程式還不是這一版的：先選「套用新版的設定包」")
+    n = switch_sessions()
+    if n:
+        warn(f"現在還有 {n} 條經 Switch 進來的連線：停用後會中斷。請先和跳板機的管理員確認同事都換成直連了")
+    say(f"接下來會停掉轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST} 並刪除它的單元檔；防火牆改成這些埠不接受任何連線；"
+        "ufw 有允許 Switch 的規則時也刪掉。VM、容器和直連都不動。")
+    if not yes("沒有同事經 Switch 進來了（跳板機已經停用 Switch，或從頭就沒有）。現在停用這台的入口？", False):
+        return
+    stop_vm_proxies()
+    for f in ["/etc/systemd/system/tp-vm-proxy@.service", "/etc/systemd/system/tp-vm-proxy@.socket",
+              *unit_wants(["tp-vm-proxy@"])]:
+        rm_path(f)
+    run(["systemctl", "daemon-reload"])
+    off = dict(st, switch_off=1)
+    gpu_firewall(off)
+    for fr, to in ufw_rules():
+        run(["ufw", "delete", "allow", "proto", "tcp", "from", fr, "to", to, "port", f"{PORT_FIRST}:{PORT_LAST}"],
+            check=False)
+    st.update(off)
+    save_state(st)
+    ok("Switch 的入口停用了：同事和管理員都經直連進來，這台不再需要 VPN 位址")
+    say("和公司內網隔離以前，請照手冊「和公司內網隔離」逐項確認：新的管理員登入得了這台和 VM、原來的帳號和金鑰已經移除、"
+        "隔離以後的出口 IP 已經在跳板機登記。")
+
+
+def direct_restore_switch(st):
+    """恢復 Switch 的入口（VPN 位址還在的時候）。"""
+    if not st.get("switch_off"):
+        say("Switch 的入口沒有停用。")
+        return
+    if not st.get("vpn_server") or not st.get("switch_ip"):
+        raise Fail("這台從頭就不使用 Switch，沒有可以恢復的入口")
+    if SERVER not in local_ipv4s():
+        raise Fail(f"這台已經沒有 {SERVER} 這個 VPN 位址，不能恢復 Switch 的入口")
+    if not yes(f"恢復轉送埠 tp-vm-proxy@{PORT_FIRST}–{PORT_LAST}，防火牆只接受 {st['switch_ip']}？"):
+        return
+    on = {k: v for k, v in st.items() if k != "switch_off"}
+    gpu_firewall(on)
+    for u in ("tp-vm-proxy@.service", "tp-vm-proxy@.socket"):
+        install_file(os.path.join(KIT, "host", "systemd", u), f"/etc/systemd/system/{u}",
+                     replace=[("@TP_VPN_ADDR@", SERVER)])
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]],
+        show=False)
+    say(f"  $ systemctl enable --now tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    ufw_allow(on)
+    st.pop("switch_off")
+    save_state(st)
+    ok("Switch 的入口恢復了。跳板機那邊要重新貼上 Switch 碼（選「再加上 Switch」），才會有同事經 Switch 進來")
+
+
+def direct_remove():
+    if os.path.exists(P(DIRECT_CHANGE_FILES[1][1])):        # 先停掉換設定的程式，不然它又會把連線啟動起來
+        run(["systemctl", "disable", "--now", DIRECT_CHANGE], check=False)
+        run(["systemctl", "stop", "tp-direct-try@*.service"], check=False)
+    run(["systemctl", "disable", "--now", *[direct_unit(k) for k, _ in DIRECT_LINKS]], check=False)
+    for f in [f"/etc/systemd/system/{DIRECT_UNIT}", f"/etc/systemd/system/{DIRECT_UNIT}.tp-bak",
+              "/etc/systemd/system/tp-direct-try@.service",
+              *[dst for _, dst in DIRECT_CHANGE_FILES], *unit_wants(["tp-direct"]), DIRECT_DIR]:
+        rm_path(f)
+    run(["systemctl", "daemon-reload"])
+    if user_exists(DIRECT_USER) and (TEST or pwd.getpwnam(DIRECT_USER).pw_shell == DIRECT_SHELL):
+        drop_user(DIRECT_USER)
+
+
+def direct_drop(st):
+    if st.get("switch_off"):
+        raise Fail("這台不使用 Switch，直連是唯一的路線。以前用過 Switch 的話，先選「恢復 Switch 的入口」")
+    say("會停掉兩條連線，刪除它們的金鑰、設定和帳號 tp-direct。走直連的同事會連不上；你是沿著直連登入這台的話，"
+        "移除後會斷線，而且要用別的路線才登得進來。")
+    if not yes("跳板機的管理員已經把同事都換回 Switch 了。移除直連？", False):
+        return
+    direct_remove()
+    st.pop("direct", None)
+    save_state(st)
+    ok("已移除直連")
+
+
+def direct_remove_items():
+    """remove gpu 的直連部分。"""
+    if not (os.path.isdir(P(DIRECT_DIR)) or os.path.exists(P(f"/etc/systemd/system/{DIRECT_UNIT}"))
+            or os.path.exists(P(DIRECT_CHANGE_FILES[1][1])) or unit_wants(["tp-direct"])):
+        return []
+    return [("直連 tp-direct@users、tp-direct@admin：連線、金鑰、設定和帳號 tp-direct（沿著它登入這台的話會斷線，"
+             "要用別的路線登入再執行一次，才會做完後面的項目）", direct_remove, None)]
+
+
+def direct_kit_files():
+    """換新版設定包時一起比對的：換設定的程式；直連的服務，跳板機的位址照這台現在的設定。
+    還有變更沒有結果時不比對服務：它可能是換到一半的樣子。檔案不齊全時也不：重新連線以後會連不回來。"""
+    here = "" if direct_pending() or direct_check(load_state())[0] != "ready" else direct_where(direct_texts())[0]
+    return ([(rel, dst, 0o644, ()) for rel, dst in DIRECT_CHANGE_FILES]
+            + ([(f"host/systemd/{DIRECT_UNIT}", f"/etc/systemd/system/{DIRECT_UNIT}", 0o644, [("@TP_JUMP_ADDR@", here)])]
+               if here else []))
+
+
+def direct_kit_check(st):
+    """選單 6 開始以前：直連的設定檔不完整時先補回來。服務的單元檔不見了又補不回來、還有連線連著的話停在這裡：換其他檔案時
+    systemd 會重新讀取單元檔，連著的斷線以後就不會再自己重新連線了。"""
+    how, bad, lost = direct_check(st)
+    if how != "broken":
+        return
+    direct_damage(bad, lost)
+    if bad and direct_mend(st, bad):
+        bad = {}
+    if "unit" in bad and direct_online():
+        raise Fail("直連的服務檔案不能用了，補回來以前先不換其他檔案，免得連著的直連斷線以後不再重新連線。先選 7 補回來，再選這一項")
+    if bad or lost:
+        say("其他檔案照樣可以換；直連的服務這次不換，處理好上面的項目再選一次這一項。")
+
+
+def direct_kit_program(changed):
+    """選單 6 換好檔案以後：換設定的程式換成這一版的了。有還沒有結果的變更時，讓新的程式接著做（正在執行的還是舊版的）。
+    做到哪一步都可以：和停掉再啟動一樣，換到一半的會先換回原來的設定。"""
+    if direct_pending() and any(dst in changed for _, dst in DIRECT_CHANGE_FILES):
+        run(["systemctl", "restart", DIRECT_CHANGE], check=False)
+
+
+def direct_kit_apart(stale, code):
+    """選單 6：直連的服務改了的話不和其他檔案一起換，最後由 direct_kit_unit 換。"""
+    return [x for x in stale if "tp-direct@" not in x[1] or x not in code]
+
+
+def direct_kit_unit(st):
+    """選單 6：直連的服務換成這一版的。和換設定一樣交給 tp-direct-change：新的連不上就換回原來的服務。"""
+    direct_local_ssh()
+    now = direct_texts()
+    unit = kit_text(f"host/systemd/{DIRECT_UNIT}", [("@TP_JUMP_ADDR@", direct_where(now)[0])])
+    result = direct_request(dict(now, unit=unit), trust=direct_jump(st))
+    direct_news(st, shown=True)
+    if result != "new":
+        raise Fail("其他檔案都換成這一版了，只有直連的服務還是原來的。處理好上面的原因再選一次這一項")
+
+
+def direct_status():
+    """「檢查」的直連部分。Switch 的入口已經停用時回傳 True：不用再看轉送埠。"""
+    st = load_state()
+    if direct_check(st)[0] != "first":
+        direct_state(st)
+        direct_password_warning()
+    if st.get("switch_off"):
+        say("這台不使用 Switch：沒有轉送埠，防火牆也不接受連到這些埠的連線")
+    return bool(st.get("switch_off"))
+
+
+def direct_vm_hint(st):
+    if direct_jump(st):
+        say("  - 這台已經設定直連：從自己的電腦執行時，-J 後面寫 tp-gpu-host（跳板機的管理員在「直連」選"
+            "「管理員從自己的電腦登入…」會印出要放進 ~/.ssh/config 的設定）。")
+
+
+def gpu_direct(st):
+    """GPU 伺服器的選單 7。"""
+    direct_news(st)
+    how, bad, _ = direct_check(st)
+    if how != "first":
+        direct_state(st)
+        if bad:
+            direct_mend(st, bad)
+    elif st.get("direct"):
+        say("已經產生直連金鑰碼，等跳板機的管理員回傳直連碼。")
+    menu_loop("直連（這台主動連到跳板機，不經 Switch）", [
+        ("1", "產生直連金鑰碼，交給跳板機的管理員（第一次設定、出口 IP 改了、換金鑰）", lambda: direct_begin(st)),
+        ("2", "貼上直連碼，連到跳板機", lambda: direct_connect(st)),
+        ("3", "停用 Switch 的入口（沒有同事經 Switch 以後）", lambda: direct_drop_switch(st)),
+        ("4", "恢復 Switch 的入口", lambda: direct_restore_switch(st)),
+        ("5", "移除直連", lambda: direct_drop(st)),
+    ])
+
+
+# ---- VM：登入 VM 的管理員（tpadmin）的公開金鑰（VM 選單 14）----
+
+def admin_key_lines(text):
+    """authorized_keys 裡的金鑰：[(第幾行, 「類型 金鑰」, 註解)]。看不懂的行不列，也不會被改到。"""
+    out = []
+    for i, line in enumerate(text.splitlines()):
+        f = line.split()
+        at = next((n for n, x in enumerate(f) if x in ADMIN_KEY_TYPES), None)
+        if at is None or line.lstrip().startswith("#"):
+            continue
+        try:
+            out.append((i, ssh_key(" ".join(f[at:at + 2]), ADMIN_KEY_TYPES), " ".join(f[at + 2:])))
+        except ValueError:
+            continue
+    return out
+
+
+def admin_key_logins():
+    """記錄裡用公開金鑰登入過 tpadmin 的指紋。"""
+    r = run(["journalctl", "-u", "ssh.service", "-u", "sshd.service", "-n", "5000", "--no-pager", "-o", "cat"],
+            check=False, capture=True, show=False)
+    return set(re.findall(rf"Accepted publickey for {EXPORT_OWNER} from \S+ port \d+ ssh2: \S+ (SHA256:\S+)",
+                          r.stdout or ""))
+
+
+def vm_admin_keys():
+    path = f"{put_home()}/.ssh/authorized_keys"
+    try:
+        pw = pwd.getpwnam(EXPORT_OWNER)
+        owner = (pw.pw_uid, pw.pw_gid)
+    except KeyError:
+        if not TEST:
+            raise Fail(f"這台沒有帳號 {EXPORT_OWNER}") from None
+        owner = (0, 0)
+    text = read_text(P(path)) or ""
+    keys = admin_key_lines(text)
+    used = admin_key_logins()
+    say(f"可以登入這台 VM（帳號 {EXPORT_OWNER}）的公開金鑰，在 {path}：")
+    for n, (_, key, note) in enumerate(keys, 1):
+        fp = fingerprint(key)
+        say(f"  {n}. {fp}  {note or '（沒有註解）'}" + ("  ← 登入過" if fp in used else ""))
+    c = choose("要做什麼？（直接按 Enter 取消）", [("1", "加入一把公開金鑰"), ("2", "移除一把公開金鑰")])
+    if c == "1":
+        line = ask("新的公開金鑰（整行貼上，例如 ssh-ed25519 AAAA... name@pc）", check=check_admin_key)
+        key = ssh_key(line, ADMIN_KEY_TYPES)
+        if key in [k for _, k, _ in keys]:
+            say("這把已經在清單裡，沒有變更。")
+            return
+        note = re.sub(r"[^A-Za-z0-9@._+-]", "", "-".join(line.split()[2:]))[:64]
+        if not yes(f"加入 {fingerprint(key)}{'（' + note + '）' if note else ''}？請先和本人核對指紋", False):
+            return
+        lines = text.splitlines() + [f"{key} {note}".rstrip()]
+        _put(path, ("\n".join(lines) + "\n").encode(), 0o600, *owner)
+        ok("加入了，馬上可以登入")
+        say("請對方現在登入一次。確認登入得了以後，再回來移除原來的金鑰；這個視窗先不要關。")
+    elif c == "2":
+        if len(keys) < 2:
+            raise Fail(f"只剩一把，不能移除：{EXPORT_OWNER} 沒有密碼，移除後誰都登不進這台 VM（主控台也不行）。先加入新的")
+        n = int(ask("移除第幾把", check=lambda v: None if v.isdigit() and 1 <= int(v) <= len(keys)
+                    else f"要是 1–{len(keys)} 的數字"))
+        at, key, note = keys[n - 1]
+        rest = [fingerprint(k) for _, k, _ in keys if k != key]
+        if not rest:
+            raise Fail("清單裡只有這一把（重複寫了幾行），不能移除。先加入新的")
+        if not used & set(rest):
+            warn("記錄裡沒有看到剩下的金鑰登入過這台。先請新的管理員登入一次，確認可以用，再移除這一把")
+        if not yes(f"移除 {fingerprint(key)}{'（' + note + '）' if note else ''}？", False):
+            return
+        drop = {i for i, k, _ in keys if k == key}
+        lines = [x for i, x in enumerate(text.splitlines()) if i not in drop]
+        _put(path, ("\n".join(lines) + "\n").encode(), 0o600, *owner)
+        ok("移除了：這把金鑰不能再登入。已經登入的連線不會中斷")
 
 
 # ======================================================================
@@ -2814,6 +4139,7 @@ def vm_role():
         ("11", "重新啟動容器（先列出誰有程式在跑）", vm_restart),
         ("12", "套用新版的設定包（換了這個資料夾的檔案以後）", vm_kit),
         ("13", "指定資料夾（GPU 管理員不用 sudo 讀寫同事的檔案）、放入資料", vm_export),
+        ("14", "登入這台 VM 的管理員公開金鑰（加入、移除：換管理員時用）", vm_admin_keys),
     ])
 
 
@@ -3247,11 +4573,12 @@ def show_grant(u, reg):
         u["hostkey"] = hk
         reg_save(reg)
     code_show("GRANT", {"name": u["name"], "key": u["key"], "tunnel": u["tunnel"], "server": SERVER,
-                        "port": u["port"], "hostkey": hk, "user": CONTAINER_USER}, "Switch 的管理員，再轉給跳板機的管理員")
-    say("接下來：")
-    say("  1. 交給 Switch 的管理員：在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）。")
-    say("  2. Switch 的管理員登記好後，把開通碼轉給跳板機的管理員：對方在跳板機上選「開通同事」貼上，會產生連線碼給"
+                        "port": u["port"], "hostkey": hk, "user": CONTAINER_USER}, "跳板機的管理員；經 Switch 的同事，先給 Switch 的管理員登記")
+    say("接下來看這位同事走哪條路線（跳板機的管理員給申請碼時會說）：")
+    say("  - 直連：直接交給跳板機的管理員，在跳板機上選「開通同事」貼上，會產生連線碼給"
         f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")
+    say("  - 經 Switch：先交給 Switch 的管理員，在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）；"
+        "登記好後再轉給跳板機的管理員。")
 
 
 def vm_add():
@@ -3304,7 +4631,7 @@ def vm_add():
                 why = "跳板機換了通道金鑰" if u.get("tunnel") else "記下跳板機的通道金鑰（上一版登記的同事沒有）"
                 u["tunnel"] = tunnel
                 reg_save(reg)
-                ok(f"{name} 已經有容器了（{u['port']} 埠），不用重建；{why}。Switch 要用下面的開通碼登記：")
+                ok(f"{name} 已經有容器了（{u['port']} 埠），不用重建；{why}。下面是新的開通碼：")
             else:
                 ok(f"{name} 已經有容器了（{u['port']} 埠）。再印一次開通碼：")
             show_grant(u, reg)
@@ -3385,6 +4712,7 @@ def vm_remove():
         ok("已刪除")
     say(f"也請 Switch 的管理員移除 {u['name']}（Switch 上的 gpu-side.py 選「移除同事」：刪掉他的通道金鑰）；"
         "跳板機的管理員還沒移除的話，也請對方在跳板機上移除（停掉他的通道）。")
+    say("（只走直連的同事沒有在 Switch 登記過，不用請 Switch 的管理員移除）")
 
 
 def vm_list():
@@ -6066,6 +7394,7 @@ def gpu_remove():
                 rm_path(f)
             run(["systemctl", "daemon-reload"])
         items.append(("systemd 的單元檔（tp-vm-guard、tp-vm-proxy@）和 /srv/tp-vm（防火牆和檢查程式）", rm_units, None))
+    items += direct_remove_items()      # 只在 GPU 角色包：直連的服務、金鑰和帳號
     old, notes = dbg_found()
     items += old + removed_state("gpu")
     pkgs = st.get("pkgs") or [p for p in HOST_PKGS if pkg_installed(p)]

@@ -1,0 +1,11 @@
+# 跳板機：走直連的同事的入口，在 127.0.0.1:%i 等連線（%i 是入口埠，例如 24222）。由 claude-side.py 安裝、啟用；
+# 收到的連線交給 tp-entry@%i.service。經 Switch 的同事不用這個：入口由他的通道 tp-tunnel@<名稱> 開。
+[Unit]
+Description=tp GPU: entry 127.0.0.1:%i (direct path)
+
+[Socket]
+ListenStream=127.0.0.1:%i
+NoDelay=yes
+
+[Install]
+WantedBy=sockets.target

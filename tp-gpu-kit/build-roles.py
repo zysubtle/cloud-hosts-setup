@@ -13,7 +13,8 @@ HOST = ["host/" + s for s in (
     "tp-gpu-vm", "vm-firewall.sh", "tp-vm-check.py", "tp-vm-network.xml",
     "cloud-init/meta-data.yaml", "cloud-init/network-config.yaml", "cloud-init/user-data.yaml",
     "systemd/tp-vm-guard.service", "systemd/tp-vm-guard.timer", "systemd/tp-vm-proxy@.service",
-    "systemd/tp-vm-proxy@.socket")]
+    "systemd/tp-vm-proxy@.socket", "systemd/tp-direct@.service",
+    "tp-direct-change.py", "systemd/tp-direct-change.service")]
 BASE = ["container/" + s for s in ("Dockerfile.base", "entrypoint.sh", "sshd_config",
                                     "requirements.txt", "requirements-extra.txt")]
 VM = BASE + ["container/" + s for s in (
@@ -23,15 +24,17 @@ VM = BASE + ["container/" + s for s in (
 ROLES = {
     "claude": ["claude-side.py", "claude-side/install-tp.py", "claude-side/tp", "claude-side/tp-mode.py",
                "claude-side/tp-env.py"],
-    "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service"] + RELAY,
+    "jump": ["claude-side.py", "claude-side/systemd/tp-tunnel@.service", "claude-side/systemd/tp-entry@.service",
+             "claude-side/systemd/tp-entry@.socket"] + RELAY,
     "switch": ["gpu-side.py"] + RELAY,
     "gpu": ["gpu-side.py"] + HOST + VM,  # the host delivers the same release to its VM
     "build": ["gpu-side.py"] + BASE,
 }
 # R2.2.3 changes only the Claude role; R2.2.4 changes the Claude, jump and build roles; R2.2.5 and R2.2.6 change the
-# GPU and Claude roles; R2.2.7 changes only the GPU role. The Switch archive stays byte-for-byte identical to R2.2.2,
-# the jump and build archives to R2.2.4, the Claude archive to R2.2.6.
-RELEASE = {role: {"gpu": "R2.2.7", "claude": "R2.2.6", "jump": "R2.2.4", "build": "R2.2.4"}.get(role, "R2.2.2")
+# GPU and Claude roles; R2.2.7 changes only the GPU role; R2.3.0 and R2.3.1 change the GPU and jump roles; R2.3.2 to
+# R2.3.4 change only the GPU role; R2.3.5 and R2.3.6 change only the jump role. The Switch archive stays byte-for-byte
+# identical to R2.2.2, the build archive to R2.2.4, the Claude archive to R2.2.6, the GPU archive to R2.3.4.
+RELEASE = {role: {"gpu": "R2.3.4", "claude": "R2.2.6", "jump": "R2.3.6", "build": "R2.2.4"}.get(role, "R2.2.2")
            for role in ROLES}
 # Build-only code in gpu-side.py (Docker setup and pre-build checks). render() removes it from the Switch and GPU
 # archives.
@@ -56,6 +59,53 @@ EXPORT_ONLY_LINES = (
     '                                              不要加 sudo；不寫資料夾時用選單選。見「手冊-GPU伺服器.md」的「放入資料」）\n',
     '    if args[:1] in (["put"], ["put-vm"]):     # 只在 GPU 角色包：放入資料（GPU 伺服器上的一步指令、它在 VM 上呼叫的部分）\n'
     '        return put_main(args)\n')
+# The direct path (R2.3.0) in gpu-side.py: the GPU host dials out to the jump host. The block also holds the VM's admin
+# key menu. render() removes both from the Switch and build archives. claude-side.py needs no list: everything it adds
+# for the direct path lies in the regions that render() already removes from the Claude archive.
+DIRECT_ONLY_BLOCK = ("# ==== 直連的代碼和帳號", "# " + "=" * 70 + "\n# VM（tp-gpu-vm）\n")
+DIRECT_ONLY_LINES = (
+    '        ("7", "直連（這台主動連到跳板機，不經 Switch）", lambda: gpu_direct(st)),\n',
+    # R2.3.1: a first installation that never had a Switch
+    "    if no_switch(st):                   # 只在 GPU 角色包：從頭就不使用 Switch 時，沒有 VPN 位址要填\n"
+    "        return\n",
+    "    direct_next(st)                     # 只在 GPU 角色包：從頭就不使用 Switch、還沒設定直連時提醒\n",
+    "    if direct_switch_off(st, again):    # 只在 GPU 角色包：不使用 Switch 時，第一次設定跳過，之後停在這裡\n"
+    "        return\n",
+    "    if direct_guard(st):                # 只在 GPU 角色包：不使用 Switch 時不裝轉送埠\n"
+    "        return\n",
+    "    st = direct_firewall(st)            # 只在 GPU 角色包：Switch 的入口已經停用時 SWITCH_IP 是 none\n",
+    "    direct_vm_hint(st)                  # 只在 GPU 角色包：設定了直連時的寫法\n",
+    "    if direct_status():                 # 只在 GPU 角色包：直連的狀態；Switch 的入口已經停用時不用看轉送埠\n"
+    "        return\n",
+    "    files += direct_kit_files()         # 只在 GPU 角色包：直連的服務\n",
+    # R2.3.2: a changed service goes through tp-direct-change, like any other change of the direct connection
+    '    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：直連的服務改了\n'
+    '        say("  - 直連的服務改了：先試，再重新連線（同事和管理員的直連會斷一次）；連不上就自動換回原來的")\n',
+    "    stale = direct_kit_apart(stale, code)           # 只在 GPU 角色包：直連的服務改了的話最後才換\n",
+    '    if any("tp-direct@" in x[1] for x in code):     # 只在 GPU 角色包：和換直連的設定一樣，連不上會換回來\n'
+    "        direct_kit_unit(st)\n",
+    # R2.3.3: damaged settings are put back first; a pending change goes on with the new program
+    "    direct_kit_check(st)                # 只在 GPU 角色包：直連的設定檔不完整時先補回來\n",
+    "    direct_kit_program(changed)         # 只在 GPU 角色包：還有變更在等的話，由換好的新程式接著做\n",
+    "    direct_switch_off(st)       # 只在 GPU 角色包：Switch 的入口已經停用時停在這裡\n",
+    '        ("14", "登入這台 VM 的管理員公開金鑰（加入、移除：換管理員時用）", vm_admin_keys),\n',
+    '    say("（只走直連的同事沒有在 Switch 登記過，不用請 Switch 的管理員移除）")\n',
+    "    items += direct_remove_items()      # 只在 GPU 角色包：直連的服務、金鑰和帳號\n")
+# Wording in shared functions that names both paths since R2.3.1: (new, old). render() puts the old one back in the
+# Switch and build archives.
+DIRECT_ONLY_TEXT = (
+    ('"跳板機的管理員；經 Switch 的同事，先給 Switch 的管理員登記")\n'
+     '    say("接下來看這位同事走哪條路線（跳板機的管理員給申請碼時會說）：")\n'
+     '    say("  - 直連：直接交給跳板機的管理員，在跳板機上選「開通同事」貼上，會產生連線碼給"\n'
+     """        f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")\n"""
+     '    say("  - 經 Switch：先交給 Switch 的管理員，在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）；"\n'
+     '        "登記好後再轉給跳板機的管理員。")\n',
+     '"Switch 的管理員，再轉給跳板機的管理員")\n'
+     '    say("接下來：")\n'
+     '    say("  1. 交給 Switch 的管理員：在 Switch 上執行 gpu-side.py，選「登記同事」貼上（登記跳板機的通道金鑰）。")\n'
+     '    say("  2. Switch 的管理員登記好後，把開通碼轉給跳板機的管理員：對方在跳板機上選「開通同事」貼上，會產生連線碼給"\n'
+     """        f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")\n"""),
+    ("不用重建；{why}。下面是新的開通碼：", "不用重建；{why}。Switch 要用下面的開通碼登記："))
 COMMANDS = {
     "claude": "sudo python3 -I claude-side.py claude",
     "jump": "sudo python3 -I claude-side.py jump",
@@ -68,11 +118,63 @@ COMMANDS = {
 CARDS = {
     "jump": """## 第一次交接
 
+上方指令先問這台到 GPU 伺服器走哪條路線。路線設定好以前，再執行一次可以改選。
+
+**1　直連（不需要 Switch）**
+
+1. 請 GPU 伺服器的管理員先產生 `DKEY`（那台要先換上 R2.3.1 的包）。還沒拿到時按 Enter 離開，重跑同一指令會從這裡繼續。
+2. 填這台跳板看到的 Claude 伺服器來源（向網管核對），貼上 `DKEY`，再填 GPU 伺服器連到這台用的公開 IP 和 SSH 埠。印出 `DIRECT`：先在雲端防火牆開放 GPU 伺服器的出口 IP，再交給 GPU 管理員。
+3. 填 Claude 伺服器連到本跳板要用的位址和 SSH 埠。確認無誤後只把 `SITE` 交給 Claude 管理員。進入選單後，8 重印 `SITE`；13 看兩條連線有沒有連上，也可以重印 `DIRECT`。
+4. 兩條都連上以後，選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員，對方把 `GRANT` 直接交回來。選 2 核實後只把 `ACCESS` 交給本人。GPU 伺服器上原本就有容器的同事，要用原來的名稱登記，才會接回自己的容器。
+
+**2　經 Switch**
+
 1. 先填這台跳板看到的 Claude 伺服器來源，再填 Switch 看到的跳板出口。兩項都要向網管核對。把 `JUMP` 單獨交給 Switch 管理員。等候期間可按 Enter 離開，重跑同一指令會再顯示原碼。
 2. 收到 `SWITCH` 後，向對方核對主機指紋。接著填 Claude 伺服器連到本跳板要用的位址和 SSH 埠。確認無誤後只把 `SITE` 交給 Claude 管理員。進入選單後，7 重印 `JUMP`，8 重印 `SITE`。
 3. 選 1 登記本人的 `USER`，把 `APPLY` 交給 VM 管理員。等 Switch 管理員登記好再收其轉交的 `GRANT`。選 2 核實後只把 `ACCESS` 交給本人。
 
 選 6 輸入同事名稱，開通前重印 `APPLY`，開通後重驗並重印 `ACCESS`。開通中斷可再選 2 貼入原 `GRANT`。若設定、埠或主機金鑰不符，選 5 檢查並向對方核對。請勿自行清空進度或停止不明服務。
+
+## R2.3.6 的變動
+
+修正 R2.3.5 核對入口有沒有停掉時的一個漏洞：`systemctl show` 說成功、回答卻少了幾項（例如沒有 `TasksCurrent` 和 `ControlGroup`）時，以前把少的當成沒有，可能說「已完全移除」，程式其實還在。
+
+- 現在少了一項就是不能確認：標成「移除未完成」，授權照樣先撤銷，記錄、入口的設定和入口埠都留著，再選一次 3 會接著做。
+- 正常停掉的入口、沒有裝的單元（例如只走直連時的通道）照樣移除得完。移除的步驟和其他核對都沒有改。
+
+已部署的跳板機，包括已經是 R2.3.5 的：獨立解壓這個包，執行上方指令一次，再選一次 5「檢查設定」：用 R2.3.5 移除同事時誤報、其實還留著的入口，它找得到，問過才關。現有的同事、通道、直連和代碼都不變，連線不會中斷。
+
+## R2.3.5 的變動
+
+移除同事時核對實際的結果，不再只看指令有沒有執行。以前停不下來也會說「已移除」，他的連線其實還在。
+
+- 撤銷授權、關掉入口、中斷已有的連線、清理設定分開做、分開說結果；四項都確認了才說「已完全移除」。只結束他自己的登入，其他同事、直連和管理員的連線不受影響。
+- 有一項沒有做到或查不到時，標成「移除未完成」：記錄和入口埠留著，授權照樣先撤銷。處理後再選一次 3 選他，會接著做；中途關掉、重新開機以後也一樣，撤銷過的授權不會恢復。
+- 換金鑰、換路線、修復入口和移除直連時也一樣核對：原來的沒有確認停掉，就不說已經停掉，也不繼續。
+- 只改了這台的程式。GPU 伺服器上的容器、檔案和背景任務都不會動。
+
+已部署的跳板機：獨立解壓這個包，執行上方指令一次，**再選一次 5「檢查設定」**：它會找出以前移除同事時留下、其實沒有關掉的入口和還連著的登入，問過才關。現有的同事、通道、直連和代碼都不變，連線不會中斷。
+
+步驟見 `手冊-跳板機.md` 的「移除同事」。
+
+## R2.3.1 的變動
+
+全新的跳板機第一次設定時可以直接選直連，全程不需要 Switch、`JUMP` 和 `SWITCH`；做完的設定和停用 Switch 以後的跳板機相同，之後也可以再加上 Switch（選 9）。只有直連時，選單不列出只和 Switch 有關的項目。
+
+已經設定好的跳板機：獨立解壓這個包，執行上方指令一次。不會問路線，現有的同事、通道和代碼都不變。
+
+## R2.3.0 的變動
+
+新增「直連」（選 13）：GPU 伺服器主動用 SSH 連到這台，同事和管理員的連線沿著它進來，不經 Switch 和 VPN。不設定就和以前一樣；同事一位一位換，隨時可以換回 Switch，兩種路線可以同時用。
+
+已部署的跳板機：獨立解壓這個包，執行上方指令一次，選單多一項 13。現有的同事、通道和代碼都不變，不用重貼任何代碼。
+
+- 和 GPU 管理員交換兩個代碼，順序是 GPU 伺服器先：對方產生 `DKEY`（直連金鑰碼）→ 這台選 13、再選 1 貼上，回傳 `DIRECT`（直連碼）。先在雲端防火牆開放 GPU 伺服器的出口 IP 連到這台的 SSH 埠。
+- 這台新增帳號 `tp-direct`：只接受那兩把金鑰、只能從登記的 IP 登入、只能在這台的 127.0.0.1 開固定的埠；不能開 shell、執行指令，也不能從這台連往任何地方。設定寫在 `/etc/ssh/sshd_config.d/00-tp-direct.conf`，套用前比對其他帳號的有效設定，有不同就還原。
+- 換某位同事的路線時，他正在執行的 `tp run` 會中斷，`tp bg` 不受影響；入口埠、連線碼和 Claude 伺服器上的設定都不變。
+- 全部同事都換成直連以後，才選「停用 Switch」。停用前先做一份這台的雲端快照：這台壞了時用它還原，同事不用重新開通。
+
+步驟見 `手冊-跳板機.md` 的「直連」。
 
 ## R2.2.4 的變動
 
@@ -101,11 +203,72 @@ R2.2.2 只修正共用 gpu-side.py 裡 GPU 宿主機的維護連線指令，本�
 """,
     "gpu": """## 宿主機、VM 與首位同事
 
-1. 開始前核對可用主控台、GPU 作業停機時段、磁碟、KVM、IOMMU 和 VM 管理公鑰。和 Switch 管理員確認同一個 GPU 宿主機 VPN 私網 IPv4，VM 也填此值。把構建機的 `tp-gpu-base.tar.gz` 放在管理帳號家目錄，和安裝目錄分開，核對 SHA-256。
-2. 若選「現在偵測」，等出現等待訊息，通知 Switch 管理員在 3 分鐘內選 5。核對實際來源才確認。宿主機重啟後回到本目錄重跑原指令。宿主機選單 2 可再看進入 VM 的指令。
+1. 開始前核對可用主控台、GPU 作業停機時段、磁碟、KVM、IOMMU 和 VM 管理公鑰。第一次執行先選路線，宿主機和 VM 選一樣的：選直連時不需要 Switch 和 VPN 位址；經 Switch 時，和 Switch 管理員確認同一個 GPU 宿主機 VPN 私網 IPv4，VM 也填此值。把構建機的 `tp-gpu-base.tar.gz` 放在管理帳號家目錄，和安裝目錄分開，核對 SHA-256。
+2. 經 Switch 時，若選「現在偵測」，等出現等待訊息，通知 Switch 管理員在 3 分鐘內選 5。核對實際來源才確認。選直連時沒有這一步，做完後選 7 接上跳板機（見下面 R2.3.1 的變動）。宿主機重啟後回到本目錄重跑原指令。宿主機選單 2 可再看進入 VM 的指令。
 3. 從能使用相應私鑰的管理端操作，先核實 VM 指紋。分開傳 GPU 角色目錄與映像到 VM。若從另一台電腦中轉登入，請核對本機來源路徑，勿複製私鑰到宿主機。
 4. 在 VM 的 `tp-gpu-kit` 目錄執行 `sudo python3 -I gpu-side.py vm`。依提示使用維護連線安裝軟體。重啟後關閉所有維護連線，以一般管理連線重跑 VM 指令，核對映像摘要、GPU 和 CUDA。維護現有部署時，先以一般連線停妥作業再開維護連線。
-5. 在 VM 選 1 貼上跳板給的 `APPLY`，把 `GRANT` 交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+5. 在 VM 選 1 貼上跳板給的 `APPLY`。`GRANT`：走直連的直接交給跳板管理員，經 Switch 的先交給 Switch 管理員登記。選 4 可按名稱重印。建立中斷時先查明原因，再用原 `APPLY` 重試。保留目錄、金鑰和進度。
+
+## R2.3.4 的變動
+
+補上 R2.3.3 缺的核對：直連的檔案都在、ssh 也讀得懂，但是**指到別的地方**的，也算不能用，要先補回來才能換。**用直連的請儘快換上，換好以前不要貼新的 `DIRECT`，也不要換金鑰。**
+
+- 現在照 ssh 自己讀到的逐項核對兩條連線：用哪一把私鑰（檔案裡也要是這一條的金鑰）、哪一個 `known_hosts`、怎樣核對主機金鑰、跳板機的位址、埠和帳號、每一個埠轉到哪裡。這台記下了直連碼時，每一項和 `known_hosts` 裡的主機金鑰都要和它一樣。R2.3.3 只看檔案完不完整：例如 `admin.conf` 指到不存在的私鑰時，貼上新的 `DIRECT` 照樣換，新的沒有連上就換不回來。
+- 不對的會說出是哪一個檔案、哪一項、應該是什麼。連著的連線不動；補回來以前不能換跳板機，也不能換金鑰。
+- 不會自動接受別的主機金鑰：`known_hosts` 和記下的不同時，先看跳板機現在用的是哪一把，是記下的那一把才補；不是的話先不補，請和跳板機的管理員核對指紋。
+- 第一次設定、原來的跳板機已經連不上時的做法和換金鑰，都和以前一樣。
+
+已部署的，宿主機和 VM 都換上這個包（兩邊要同一版）：
+
+1. 宿主機選 6。用 R2.3.2 或 R2.3.3 改過直連設定的，會列出「/srv/tp-vm/tp-direct-change.py 換成這一版」，回答 y；其他的會說不用做什麼。正在用的直連不會中斷；如果 R2.3.2 剛好停在一條連著新的、一條連著原來的，它會自己把那一條換回來。VM 選 12 會說不用做什麼。
+2. 宿主機再選 7，兩條都應該是「連上跳板機了」。列出不能用的檔案時，問「現在補回來？」按 Enter：只動列出的那幾個，不會斷線。私鑰補不回來：選 1 產生 `DKEY`，交給**現在這台**跳板機的管理員貼上。
+
+還有變更沒有結果時（選 7 會說），不要換回舊版的包。跳板機照用 R2.3.1 的包，同事和 Claude 伺服器都不用更新。步驟見 `手冊-GPU伺服器.md` 的「換設定時，連不上會自動換回來」和「設定檔或私鑰不見了、不能用時」。
+
+## R2.3.3 的變動
+
+修正 R2.3.2 自動換回來的兩個問題。
+
+- 換回來時，systemd 剛好有一次沒有接受重新啟動的要求，會一直停在一條連著新的、一條連著原來的跳板機，還顯示都連上了。現在每一條都要真的用該用的設定重新啟動過才算，沒有的話每 5 秒再要求一次，不會動到已經換好的另一條。選 7 和「檢查」看的是每一條實際連著哪一台。
+- 這台設定過直連，但是 `users.conf`、`admin.conf` 或 `tp-direct@.service` 不見了時，貼上新的 `DIRECT` 會被當成第一次設定：直接覆寫、重新啟動兩條還連著的連線，連不上也換不回來。現在直連的檔案（包括 `known_hosts` 和私鑰）有不見了、壞了，或帳號 `tp-direct` 讀不到的，會列出是哪幾個，連著的不動；先補回來，才能換跳板機或換金鑰。
+- 換金鑰：先確認這台換得了，才印出新的 `DKEY`。沒有印出來就是沒有換，照用原來的。
+
+## R2.3.2 的變動
+
+改直連的設定時，連不上會自動換回原來的。貼上另一個 `DIRECT`、換金鑰，或選 6 時直連的服務有改，都由這台的服務 `tp-direct-change` 在背景做：
+
+1. 先試：原來的兩條連線不動，用新的設定另外登入跳板機。登入不了就到此為止，什麼都沒有變。
+2. 再換：兩條都登入、在跳板機上開好每一個埠、維持 20 秒，才覆寫原來的設定和金鑰。
+3. 沒連上就換回原來的設定、重新連線。原來的也連不回去時會直接說恢復失敗，並輪流試兩組，哪一組先連上就留下哪一組。
+
+你的 SSH 連線斷了、腳本停了，或這台重新開機，它都會自己做完，不用人守著。通常一兩分鐘，最多約 6 分鐘；再登入一次、執行腳本就會印出結果。第一次設定直連和以前一樣。只動 `/etc/tp-direct` 和直連的服務，不動 VPN（例如 WireGuard）、路由、防火牆、VM 和容器。
+
+已部署的：從 R2.3.1 或 R2.3.0 換來時，宿主機選 6、VM 選 12 都會說不用做什麼，正在用的直連不會中斷。跳板機照用 R2.3.1 的包。跳板機要換 IP 或 SSH 埠時，請對方等這台說換好了，再關掉原來的。
+
+步驟見 `手冊-GPU伺服器.md` 的「換設定時，連不上會自動換回來」。
+
+## R2.3.1 的變動
+
+可以和全新的跳板機、全新的 Claude 伺服器搭配，從頭就只用直連，不需要 Switch。
+
+- 已部署的宿主機和 VM：換上這個包就好，不會問路線。VM、容器、檔案、防火牆和這台的 VPN（例如 WireGuard）都不動。宿主機選 7、再選 1 產生 `DKEY` 交給新的跳板機，收到 `DIRECT` 後選 2 貼上，兩條都要連上。
+- 原本就有容器的同事用原來的名稱登記。在 VM 選 1 貼上 `APPLY` 時會問是否換成新的金鑰，核對指紋後選 y：容器和檔案都留著，原來的金鑰馬上失效。名稱不同會變成另一個空的容器。
+- 一次只連一台跳板機：已經連著另一台時，貼上新的 `DIRECT` 會先提醒，預設不換。
+- 還沒換過去的同事，經原來的 Switch 照常使用。沒有人經 Switch 以後，選 7、再選 3 關掉它的入口。
+- 全新的宿主機和 VM：第一次執行時選直連，不問 VPN 位址、不找 Switch 的來源 IP，也不裝轉送埠。
+
+已經是 R2.3.0 的，宿主機選 6、VM 選 12 都會說不用做什麼。步驟見 `手冊-GPU伺服器.md` 的「直連」。
+
+## R2.3.0 的變動
+
+新增「直連」（宿主機選 7）：這台主動用兩條 SSH 連到跳板機，一條給同事用，一條只給管理員登入這台用，不經 Switch 和 VPN。不設定就和以前一樣；設定時不動 VM、容器和防火牆，經 Switch 的同事照常使用。VM 選單新增 14：加入、移除登入 VM 的管理員公開金鑰，換管理員時不用重建 VM。
+
+- 和跳板機的管理員交換兩個代碼，順序是這台先：選 7、再選 1 產生 `DKEY`（直連金鑰碼）→ 對方回傳 `DIRECT`（直連碼）→ 這台選 2 貼上。這台要連得到跳板機的公網 IP 和 SSH 埠。
+- 沒有同事經 Switch 以後，這台才選 3「停用 Switch 的入口」：停掉轉送埠，防火牆改成這些埠不接受任何連線。之後這台不需要 VPN 位址，可以和公司內網隔離。
+
+已部署的：宿主機和 VM 都換上這個包（做法和 R2.2.6 的相同，兩邊要同一版）。宿主機選 6 會列出換上新的 `vm-firewall.sh` 和「防火牆的規則改了：重新套用」：改的只有腳本，算出來的規則和原來一樣，連線不會中斷。VM 選 12 會說不用做什麼。不用重建映像、不用重新啟動 VM 或容器。
+
+步驟見 `手冊-GPU伺服器.md` 的「直連」和「和公司內網隔離」。
 
 ## R2.2.7 的變動
 
@@ -257,6 +420,11 @@ def render(rel, role):
         text = cut(text, *EXPORT_ONLY_BLOCK)
         for line in EXPORT_ONLY_LINES:
             text = once(text, line, "")
+        text = cut(text, *DIRECT_ONLY_BLOCK)
+        for line in DIRECT_ONLY_LINES:
+            text = once(text, line, "")
+        for new, old in DIRECT_ONLY_TEXT:
+            text = once(text, new, old)
     if rel == "claude-side.py":
         # Omit entire functions on the opposite side. Markers are checked by index().
         text = cut(text, "def detect_role(", "def main(argv):")
@@ -321,6 +489,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     build(args.out.resolve())
-    print(f"Created {len(ROLES)} independent archives (R2.2.7 distribution: GPU R2.2.7, Claude R2.2.6, jump and build"
-          " R2.2.4, Switch R2.2.2)."
+    print(f"Created {len(ROLES)} independent archives (R2.3.6 distribution: GPU R2.3.4, jump R2.3.6, Claude R2.2.6,"
+          " build R2.2.4, Switch R2.2.2)."
           " Verify SHA256SUMS via a trusted channel.")
