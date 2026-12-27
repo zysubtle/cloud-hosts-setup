@@ -37,7 +37,7 @@ first = load("first", KIT / "tests/direct_first.py")
 joint, lab, verify = first.joint, first.lab, first.verify
 J, G, E, V, G2, user = joint.J, joint.G, joint.E, joint.V, joint.G2, joint.user
 C, OUT, M, J2 = "127.0.0.8", "127.0.0.1", "127.0.0.9", "127.0.0.10"       # the Claude server, the address it is seen from, the Mac,
-#                                                                           and another address the jump gets later
+H = "127.0.0.11"                    # another address the jump gets later; and where the administrator finds the GPU server
 PASSWORDS = {"jump": "jump-Secret-1", "claude": "claude-Secret-2", "gpu": "gpu-Secret-3"}
 STUB = '''
 import builtins, os
@@ -95,6 +95,9 @@ class Site(first.First):
         self.tool, self.mac = Path(tool), root / "mac"
         self.asked, self.ran, self.programs, self.hook = [], [], [], None
         self.failing = {}               # {part of a command: what happens when it runs}; it then fails
+        self.hidden = set()             # containers that Docker does not know
+        self.docker_fails, self.inspect_fails = "", {}  # part of a command that then fails; {role: (exit code, what the check says)}
+        self.inspected = []             # (role, arguments) of these checks
         self.mac.mkdir()
         lab.key(self.mac / "key")
         self.listener = socket.socket(socket.AF_UNIX)
@@ -103,6 +106,9 @@ class Site(first.First):
         self.up, self.wanted, self.changing, self.lock = {}, {}, None, threading.RLock()
         self.refused = set()            # {(connection or "try", address)}: the jump at this address does not take this one
         self.no_boot = set()            # {connection}: not enabled, it would not start again after a restart of the GPU server
+        self.timer = True               # the GPU server's own check, once a minute, is on
+        self.vm_timer = True            # the VM's too; it is on from the first setup, with or without users
+        self.strays = {}                # {n: sshd processes of a container whose parent is gone}
         self.systemd = socket.socket(socket.AF_UNIX)
         self.systemd.bind(str(root / "systemd.sock"))
         self.systemd.listen(20)
@@ -131,6 +137,8 @@ class Site(first.First):
             return {"answer": joint.result(cmd, f"{cmd[0]}: can't open file '{script}': [Errno 2] No such file or directory\n", 2)}
         if role == "vm" and cmd[0] == "sh" and cmd[-1] == "status":
             return {"answer": joint.result(cmd, GOOD)}
+        if role == "vm" and cmd[:2] == ["systemctl", "is-active"] and cmd[-1] == "tp-gpu-firewall.timer":
+            return {"answer": joint.result(cmd, rc=0 if self.vm_timer else 3)}
         if cmd[:3] == ["docker", "compose", "stop"]:                # the adapters only start containers
             n = int(cmd[3].removeprefix("tp-gpu-user"))
             for p in (*self.ends.pop(n, ()), self.vm_ports.pop(n, None)):
@@ -144,6 +152,41 @@ class Site(first.First):
         finally:
             self.roles = roles
         return task
+
+    def entry(self, action, port):
+        """As systemd does it, "enable --now" leaves an entry that is running alone; in handoff.py it is started anew, and connections break."""
+        if action == "enable" and super().entry("is-active", port) == 0:
+            self.enabled.add(f"tp-entry@{port}.socket")
+            return 0
+        return super().entry(action, port)
+
+    def docker(self, *cmd):
+        """What docker says in the VM: (exit code, output, errors). A container is the sshd that handoff.py started for it."""
+        if self.docker_fails and self.docker_fails in " ".join(cmd):
+            return 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"
+        on = {f"tp-gpu-user{n}": p[0] for n, p in self.ends.items() if n not in self.hidden}
+        if cmd[0] == "ps":
+            assert cmd[-2:] == ("--format", "{{.Names}}"), cmd
+            one = [x.removeprefix("name=") for x in cmd if x.startswith("name=")]
+            return 0, "".join(f"{x}\n" for x, p in on.items() if (p.poll() is None or "-a" in cmd) and all(re.search(y, "/" + x) for y in one)), ""
+        if cmd[0] == "inspect":
+            assert cmd[1:3] == ("--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}"), cmd
+            return 0, "".join(f"/{x} {x[-1] * 64} 2026-01-01T00:00:00.{on[x].pid:09}Z\n" for x in cmd[3:]), ""
+        assert cmd[0] == "top" and cmd[2] == "-eo", cmd
+        r = sp.run(["/usr/bin/ps", "-ww", "-o", cmd[3], "-p", ",".join(map(str, self.inside(int(cmd[1][11:]))))], capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def inside(self, n):
+        """The processes of a container: its sshd, all that this one started, and what goes on there without a connection."""
+        pids = [self.ends[n][0].pid, *(x for x in self.strays.get(n, ()) if Path(f"/proc/{x}").exists())]
+        for pid in pids:
+            pids += map(int, sp.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split())
+        port = re.search(r"(?m)^Port (\d+)", (self.w / f"dev{n}/sshd_config").read_text())[1]
+        for p in Path("/proc").glob("[0-9]*/environ"):
+            with contextlib.suppress(OSError):
+                if re.search(rf"\0SSH_CONNECTION=[^\0]* {re.escape(E)} {port}\0".encode(), b"\0" + p.read_bytes()) and int(p.parent.name) not in pids:
+                    pids.append(int(p.parent.name))
+        return pids
 
     def endpoint(self, n):
         """A container that comes back keeps its host key."""
@@ -202,7 +245,9 @@ class Site(first.First):
         return 0
 
     def service(self, name, *args):
-        """(exit code, output) of one command of tp-direct-change.py."""
+        """(exit code, output) of one command of tp-direct-change.py, or of the tool."""
+        if args == ("is-active", "tp-vm-guard.timer"):
+            return (0, "active\n") if self.timer else (3, "inactive\n")
         units = [x.split(".")[0].split("@") for x in args if x.startswith("tp-direct")]
         if name == "journalctl":
             log = self.w / f"{'try' if units[0][0].endswith('try') else 'link'}-{units[0][1]}.log"
@@ -264,7 +309,7 @@ class Site(first.First):
         with (d / "admin_keys").open("a") as f:
             f.write((self.mac / "key.pub").read_text())
         with (d / "sshd_config").open("a") as f:
-            f.write(f"ForceCommand {d}/enter\n")
+            f.write(f"ListenAddress {H}\nForceCommand {d}/enter\n")
         self.admin_port["gpu"] = int(re.search(r"(?m)^Port (\d+)", (d / "sshd_config").read_text())[1])
         self.station("gpu")
 
@@ -277,7 +322,8 @@ class Site(first.First):
         (d / "admin_keys").write_text((self.mac / "key.pub").read_text())
         (d / "sshd_admin").write_text(
             f"ListenAddress {addr}\nPort {port}\nHostKey {d}/hostkey\nPidFile none\nUsePAM no\nUseDNS no\nPasswordAuthentication no\n"
-            f"KbdInteractiveAuthentication no\nAuthorizedKeysFile {d}/admin_keys\nPrintMotd no\nPrintLastLog no\nForceCommand {d}/enter\n")
+            f"KbdInteractiveAuthentication no\nAuthorizedKeysFile {d}/admin_keys\nPrintMotd no\nPrintLastLog no\nForceCommand {d}/enter\n"
+            "AcceptEnv LANG LC_*\n")                               # as on every Ubuntu
         self.stations["admin-" + role] = lab.launch("admin-" + role, ["/usr/sbin/sshd", "-D", "-e", "-f", d / "sshd_admin"])
 
     def machine(self, role, source=""):
@@ -292,8 +338,9 @@ class Site(first.First):
                                  + 'exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"\n')
         (d / "admin-bin").mkdir()
         tools = {"python3": f'#!/bin/sh\nexec /usr/bin/python3 -B {HERE}/station.py "$@"\n', "sudo": SUDO}
-        for name in ("wg", "virsh", "docker") + (("ip",) if role == "gpu" else ()):
-            tools[name] = f"#!/bin/sh\ncat {d}/kept-{name} 2>/dev/null\n"
+        tools["docker"] = tools["python3"].replace("station.py", "station.py docker")
+        for name in ("wg", "virsh") + (("ip",) if role == "gpu" else ()):       # fail-…: what it does instead
+            tools[name] = f"#!/bin/sh\n[ ! -e {d}/fail-{name} ] || . {d}/fail-{name}\ncat {d}/kept-{name} 2>/dev/null\n"
         if role == "jump":                          # both ends of a connection are on this machine: show the server's only
             tools["ss"] = f'#!/bin/sh\n/usr/bin/ss "$@" | grep -v -e " {J}:[0-9]* *$" -e " {J2}:[0-9]* *$"\n'
         for name, text in tools.items():
@@ -302,6 +349,8 @@ class Site(first.First):
         (d / "enter").chmod(0o755)
         (d / "etc").mkdir(exist_ok=True)
         (d / "etc/machine-id").write_text(os.urandom(16).hex() + "\n")
+        (d / "proc/sys/kernel/random").mkdir(parents=True)
+        (d / "proc/sys/kernel/random/boot_id").write_text(os.urandom(16).hex() + "\n")
         version = "22.04" if role == "gpu" else "24.04"
         (d / "etc/os-release").write_text(f'ID=ubuntu\nVERSION_ID="{version}"\nPRETTY_NAME="Ubuntu {version} LTS"\n')
         if role in PASSWORDS:
@@ -320,16 +369,16 @@ class Site(first.First):
         for name, text in {"wg": "wg0\tPEER=\t10.0.0.0/24\n", "ip": "default via 192.0.2.1 dev eth0\n10.0.0.0/24 dev wg0\n",
                            "virsh": "tp-gpu-vm\n\n"}.items():
             (gpu / f"kept-{name}").write_text(text)
-        (vm / "kept-docker").write_text("tp-gpu-user2\ntp-gpu-user1\n")
         state = gpu / "var/lib/tp-gpu-setup/gpu.json"
         state.write_text(json.dumps({**json.loads(state.read_text()), "vm_hostkey": self.hostkey("vm")}))
-        where = {"jump": J, "claude": C, "gpu": "127.0.0.1", "vm": V}
+        where = {"jump": J, "claude": C, "gpu": H, "vm": V}
         known, config = [], []
         for role, addr in where.items():
             port = self.admin_port[role]
             known.append(f"[{addr}]:{port} {self.hostkey(role)}")
             config += [f"Host {role}-admin", f"  HostName {addr}", f"  Port {port}", f"  User {user}"]
-        config += ["Host *", f"  BindAddress {M}", f"  IdentityFile {self.mac}/key", "  IdentitiesOnly yes", "  IdentityAgent none",
+            config += ["  ProxyJump jump-admin"] * (role == "claude")           # it keeps a record of where every login comes from
+        config += ["Host *", "  SendEnv LANG LC_*", f"  BindAddress {M}", f"  IdentityFile {self.mac}/key", "  IdentitiesOnly yes", "  IdentityAgent none",
                    f"  UserKnownHostsFile {self.mac}/known_hosts", "  GlobalKnownHostsFile none"]
         (self.mac / "ssh_config").write_text("\n".join(config) + "\n")
         (self.mac / "known_hosts").write_text("\n".join(known) + "\n")
@@ -351,10 +400,25 @@ class Site(first.First):
     def conf(self):
         return self.mac / ".tp-admin"
 
+    @property
+    def sure(self):
+        """The ways of the SSH settings as they are now, as the tool shows them. Every address here is this machine's own: the tool cannot see
+        whether another machine is behind it, and asks the administrator once."""
+        def at(alias):
+            part = "".join(re.findall(rf"(?ms)^Host {alias}\n(.*?)(?=^Host |\Z)", (self.mac / "ssh_config").read_text()))
+            host, port, jump = ((re.search(rf"(?m)^  {k} (\S+)$", part) or ["", ""])[1] for k in ("HostName", "Port", "ProxyJump"))
+            return f"{host}:{port}", jump == "jump-admin"
+        (jump, _), (gpu, behind) = at("jump-admin"), at("gpu-admin")
+        if not behind:
+            return [f"jump-admin：这台 Mac 上的 {jump}", f"gpu-admin：这台 Mac 上的 {gpu}"]
+        direct = gpu == "127.0.0.1:26022"           # on the jump this port is the direct connection: that is clear
+        return [f"jump-admin：这台 Mac 上的 {jump}", f"gpu-admin：这台 Mac 上的 {jump}", *([] if direct else [f"gpu-admin：jump-admin 上的 {gpu}"])]
+
     def set(self, **changes):
-        """Settings as if they had been typed before."""
+        """Settings that are in use, as if the installation had begun with them."""
         self.conf.mkdir(mode=0o700, exist_ok=True)
-        (self.conf / "settings.json").write_text(json.dumps({**self.settings, **changes}))
+        (self.conf / "settings.json").write_text(json.dumps({**self.settings, "sure": self.sure, **changes}))
+        (self.conf / "settings-new.json").unlink(missing_ok=True)
 
     def cut(self, role):
         """The administrator's connections to this machine break. What runs there goes on."""
@@ -390,6 +454,24 @@ class Site(first.First):
         time.sleep(1)
         if role == "jump":
             self.trust("jump", addr)
+
+    def new_claude(self, addr, out):
+        """Another machine is the Claude server now, at this address, and seen from the other one. Nothing of the kit is on it."""
+        d, home, old = self.machines["claude"], self.w / "admin-claude", self.admin_port["claude"]
+        lab.stop(self.stations["admin-claude"])
+        for p in ("var", "opt", "run", "hostkey", "hostkey.pub"):
+            shutil.rmtree(d / p, ignore_errors=True) if (d / p).is_dir() else (d / p).unlink(missing_ok=True)
+        (d / "var/log").mkdir(parents=True)
+        (d / "etc/machine-id").write_text(os.urandom(16).hex() + "\n")
+        (d / "enter").write_text(re.sub("(?m)^export SIM_SOURCE=.*$", f"export SIM_SOURCE='{out}'", (d / "enter").read_text()))
+        shutil.rmtree(home)
+        home.mkdir()
+        self.admin_station("claude", addr)
+        config = self.mac / "ssh_config"
+        text = config.read_text()
+        assert text.count(f"  HostName {C}\n  Port {old}\n") == 1
+        config.write_text(text.replace(f"  HostName {C}\n  Port {old}\n", f"  HostName {addr}\n  Port {self.admin_port['claude']}\n"))
+        self.trust("claude", addr)
 
     def reinstall(self):
         """Another machine is the jump now, or it was installed again: nothing of the kit is on it, and its host key is new."""
@@ -441,6 +523,12 @@ class Site(first.First):
                      {"real": False, "rc": a.returncode, "out": a.stdout or "", "err": a.stderr or ""})
             elif q["kind"] == "question":
                 self.asked.append((q["role"], q["chain"], q["title"]))
+            elif q["kind"] == "docker":
+                r = dict(zip(("rc", "out", "err"), self.docker(*q["cmd"]) if q["role"] == "vm" else (127, "", "docker: not here\n")))
+            elif q["kind"] == "inspect":
+                self.inspected.append((q["role"], q["cmd"]))
+                rc, said = self.inspect_fails.get(q["role"], (0, ""))
+                r = {"rc": rc, "out": "", "err": said}
             else:
                 self.programs.append((q["role"], q["login"]))
             conn.sendall(json.dumps(r).encode() + b"\n")
@@ -484,11 +572,14 @@ class Site(first.First):
             self.systemd.shutdown(socket.SHUT_RDWR)
         self.systemd.close()
         for pid in self.masters():
-            os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):       # it has just ended by itself
+                os.kill(pid, signal.SIGKILL)
         for p in reversed(lab.procs):
             for pid in connections(p.pid) if p.poll() is None else ():
-                os.kill(pid, signal.SIGKILL)
-            lab.stop(p)
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):
+                lab.stop(p)
         self.listener.close()
 
 

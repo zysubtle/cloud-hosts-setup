@@ -36,6 +36,7 @@ import terminal as console                                                      
 lab, joint, first, verify = sim.lab, sim.joint, sim.first, sim.verify
 J, J2, G, G2, V, C, OUT, M = sim.J, sim.J2, sim.G, sim.G2, sim.V, sim.C, sim.OUT, sim.M
 START, CHANGES, put = sim.START, sim.CHANGES, sim.put
+SURE = (r"都查过了，不经过 Claude 服务器（新的、旧的都算）？\[y/N\]：", "y")      # every address here is this machine's own
 TOOL = None
 
 
@@ -135,7 +136,7 @@ ELSEWHERE = {
               put_consent colleagues vm_data vm_limits build_role build_base gpu_remove_vm detect_role""",
 }
 HANDED = {"jump": {"DKEY", "USER", "GRANT"}, "claude": {"SITE"}, "gpu": {"DIRECT", "APPLY"}}      # codes the tool passes on
-TABLES = {"jump": ("jump", "grant", "revoke"), "claude": ("claude",), "gpu": ("dkey", "link", "create", "stop")}
+TABLES = {"jump": ("jump", "grant", "revoke"), "claude": ("claude",), "gpu": ("dkey", "link", "create", "rekey", "stop")}
 
 
 def words(node, source, calls):
@@ -176,6 +177,7 @@ def questions(source):
 def scenario_table():
     """Every place where a script asks is answered by a rule, or left to the administrator on purpose."""
     tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
+    tool.CONF = Path("/nowhere")                        # not the folder of whoever runs this
     packs, places, used = tool.packs(), 0, set()
     other = sim.load("distribute", Path(TOOL) / "distribute.py")
     verify("tp-admin.py and distribute.py deliver the same packs", tool.PACKS == {k: other.PACKAGES[k][1] for k in tool.PACKS}
@@ -282,8 +284,8 @@ def scenario_table():
 
     def planned(done=(), change=(None, None), kept="ssh-ed25519 GPU"):
         """What the plan says for the jump, with this on record there."""
-        four = {k: SimpleNamespace(key=k, keys=[f"ssh-ed25519 {k.upper()}"], facts={"script": "", "state": {}, "link": None, "change": list(change)})
-                for k in ("jump", "claude", "gpu", "vm")}
+        four = {k: SimpleNamespace(key=k, keys=[f"ssh-ed25519 {k.upper()}"], facts={
+            "pack": "", "loose": "", "state": {}, "link": None, "change": list(change)}) for k in ("jump", "claude", "gpu", "vm")}
         four["jump"].facts["state"] = {"jump": {"done": list(done), "direct": {"hostkey": kept}}} if done else {}
         far = Here(four)
         far.s = {"installed": tool.FOLDER, "route": "direct", "claude_from": "198.51.100.7", "gpu_to": "192.0.2.9", "gpu_port": "22"}
@@ -293,6 +295,163 @@ def scenario_table():
            and "改收 GPU 服务器新的直连金钥，到时另外确认" in planned(steps, wait) and "改收 GPU 服务器新的主机金钥，到时另外确认" in planned(steps, kept="ssh-ed25519 X")
            and "改收 GPU 服务器新的直连金钥和主机金钥，" in planned(steps, wait, "ssh-ed25519 X"))
     verify("   not when the jump is new, and gets them without a question", not any("改收" in planned(x, wait) for x in ((), ("claude",))))
+    scope = {}
+    exec(tool.TELL, scope)
+    (run, shell), file = (scope["run"], lambda x: scope["run"]("sh", "-c", x)), __file__
+    for what, got, out_, why in (
+            ("says something", run("echo", "x"), "x\n", ""), ("has nothing to say", run("true"), "", ""),
+            ("fails", shell("echo some; echo first >&2; echo last >&2; exit 3"), "some\n", "（结束码 3，last）"),
+            ("fails, and says so on its output", shell("echo some; exit 3"), "some\n", "（结束码 3，some）"),
+            ("fails without a word", run("false"), "", "false（结束码 1）"),
+            ("is killed", shell("kill -9 $$"), "", "（结束码 -9）"), ("takes too long", run("sleep", "20", most=1), "", "sleep 20（1 秒没有做完）"),
+            ("is not there", run("no-such-command", "x"), "", "no-such-command x（没有这个命令）"), ("may not be executed", run(file), "", "Permission denied")):
+        verify(f"a command that {what}: {why or 'no complaint'}", got[0] == out_ and (why in got[1] if why else got[1] == ""))
+
+    def people(here, there):
+        return tool.people(Here(jump=SimpleNamespace(facts={"state": {"jump": {"users": {"x": here} if here else {}}}}),
+                                vm=SimpleNamespace(facts={"users": [{"name": "x", "n": 1, "active": True, "provisioning": None, **there}] if there else []})))
+    have = {"key": "ssh-ed25519 " + "K" * 68, "port": 2222, "hostkey": "H"}
+    mine = {**have, "entry": 24222}
+    for what, here_, there, said in (
+            ("all is as it should be", mine, have, ""), ("there is no entry yet, and no container", {"key": have["key"]}, None, "登记了，还没有开通。再执行一次 add"),
+            ("there is no entry yet", {"key": have["key"]}, have, "登记了，还没有开通。再执行一次 add"),
+            ("the container is not finished", mine, {**have, "provisioning": True}, "容器还没有建好。再执行一次 add"),
+            ("the removal is not finished, which was begun by hand on the jump", {**mine, "removing": {"rekey": False}}, have,
+             "在跳板机的选单移除到一半。在那里再选一次「移除同事」，会接着做；容器也要移除的，才执行 remove"),
+            ("the change of the key is not finished", {**mine, "removing": {"rekey": True}}, have, "换金钥换到一半。再执行一次 add"),
+            ("there is no container", mine, None, "VM 里没有他的容器"), ("the container was removed", mine, {**have, "active": False}, "VM 里没有他的容器"),
+            *((f"the {k} is another one", mine, {**have, k: "other"}, "不同。执行 add") for k in have)):
+        found_, waiting = people(here_, there)
+        verify(f"a colleague of whom {what.strip()}: {said or 'nothing to say'}",
+               not waiting and ([said in k and v == ["x"] for k, v in found_.items()] == [True] * bool(said)))
+    verify("   and one the jump does not know is not a fault", people(None, have) == ({}, ["x"]) and people(None, {**have, "active": False}) == ({}, []))
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        tool.CONF = Path(d)
+        tool.mark("close", "x", "SHA256:x")
+        verify("   unless his removal was only done on the jump", people(None, have) == ({}, ["x"]) and not tool.mark("remove", "x", "container")
+               and all(list(people({**mine, "removing": {"since": "x"}}, there)[0]) == ["移除到一半。再执行一次 remove"] for there in (have, None))
+               and [k.startswith("移除到一半：跳板机上已经没有他的登记，容器还没有移除") and v == ["x"] for k, v in people(None, have)[0].items()] == [True]
+               and people(None, None) == people(None, {**have, "active": False}) == ({}, []))
+        new, old = lab.key(Path(d) / "new-key"), lab.key(Path(d) / "old-key")
+        tool.mark("close", "x", tool.fingerprint(new))
+        verify("   no entry yet, but his container has the new key: he is told the way back to the old server; who still has the old key is not", [
+            "要退回旧的那台" in what for here, vm in ((new, new), (new, old), (old, old)) for what in people({"key": here}, {**have, "key": vm})[0]]
+            == [True, False, False])
+        tool.mark("close", "x", "SHA256:x")
+        tool.mark("remove", "x")
+        verify("   which is forgotten once it is finished, and nothing else is", people(None, have) == ({}, ["x"])
+               and tool.marked("close") == {"x": "SHA256:x"})
+        tool.mark("close", "x", tool.fingerprint(new))
+        verify("   his container has the new key, and he was taken off the jump by hand: he has no way in at all now, and that is said", [
+            (["新旧两边都进不来。执行 add" in x and "要退回旧的那台" in x for x in found], waiting) for found, waiting in (
+                people(None, {**have, "key": k}) for k in (new, old))] == [([True], []), ([], ["x"])])
+    tool.CONF = Path("/nowhere")
+
+    def login(clear):
+        """What is said when the GPU server does not answer, and this is what the SSH settings say about the way by then."""
+        there = object.__new__(tool.Site)
+        there.had, there.direct, there.old, there.clear = True, False, {}, clear
+        there.servers = {"gpu": SimpleNamespace(target="gpu-admin", open=lambda: raises(tool.Lost("连不到", "ssh: timed out")))}
+        try:
+            there.open("gpu")
+        except tool.Lost as e:
+            return str(e), e.said
+
+    def raises(e):
+        raise e
+    said = [login(x) for x in (lambda server: False, lambda server: True, lambda server: raises(tool.Halt("看不出")))]
+    verify("the GPU server does not answer: the advice for an isolated one stands beside the reason, never instead of it",
+           "先改成经原来那台跳板机登录" in said[0][0] and said[0][0].startswith("连不到\n") and said[1:] == [("连不到", "ssh: timed out")] * 2)
+
+    def vm(users, running=(), text=""):
+        """What is found in the VM with these users on record, and these containers running."""
+        there = SimpleNamespace(key="vm", by_hand="ssh tp-gpu-vm", script="tp-gpu-kit/gpu-side.py", role="gpu", want=None, probe=lambda: None,
+                                facts={"users": users, "kept": {"容器": {x: "" for x in running}}}, call=lambda *a: {"error": ""})
+        talk = SimpleNamespace(text=text, stuck="", menu=[], trusted=True, offers=[], end=0)
+        old, own = tool.findings(Here(vm=there), there, talk)
+        return old, "\n".join(f"{x}\n{getattr(x, 'said', '')}".strip() for x in own)
+    fire, service = tool.SOUND["vm"].values()
+    down = "！tp-gpu.service：沒有在執行"
+    with zipfile.ZipFile(io.BytesIO(packs["gpu"][0])) as z:
+        source = z.read("tp-gpu-kit/gpu-side.py").decode()
+    verify("what the script in the VM says about the service of the containers is what the tool looks for",
+           "(ok if service_active(unit) else warn)(f\"{unit}：{'執行中' if service_active(unit) else '沒有在執行'}\")" in source
+           and service == "✓ tp-gpu.service：執行中")
+    one, off = ({"name": "one", "n": 1, "active": True, "provisioning": None}, {"name": "off", "n": 2, "active": False, "provisioning": None})
+    both = f"{fire}\n{service}\n"
+    for what, got, want in (
+            ("a VM whose users all have their container", vm([one, off], ["tp-gpu-user1"], both), ([], "")),
+            ("a VM without users, whose service is never started", vm([], (), f"{fire}\n{down}\n"), ([], "")),
+            ("   and one that only has users who were removed", vm([off], (), f"{fire}\n{down}\n"), ([], ""))):
+        verify(f"{what.strip()}: nothing to report", got == want)
+    old, own = vm([], (), f"{down}\n")
+    verify("   but the firewall is still missed there", old == [] and "没有确认是好的：防火墙、容器的服务" in own)
+    old, own = vm([one], ["tp-gpu-user1"], f"{fire}\n{down}\n")
+    verify("   and so is the service, when somebody has a container", old == [down] and "没有确认是好的：容器的服务" in own)
+    old, own = vm([one, off], (), both)
+    verify("a container that is not running is reported, with the way to start this one only", old == [] and own.endswith("\none")
+           and "容器停着" in own and "docker compose up -d tp-gpu-user1 && python3 -I check-containers.py --stop" in own and "tp-gpu-user2" not in own)
+    verify("   not while it is still being made", vm([{**one, "provisioning": True}], (), both) == ([], ""))
+    old, own = vm(None, (), both)
+    verify("the VM's register of its users is gone: that is not a VM without users", "不能当成没有用户" in own and "不要执行它的设定脚本" in own)
+
+    long, begun = "9" * 21, time.time()
+    for what, read in (
+            ("a code", lambda: tool.decode(forged("USER", ('{"n": ' + long + "}").encode()), "USER")),
+            ("an answer", lambda: tool.Local("claude", "x", Path("/nowhere")).call(
+                f"import sys\nprint('\x1e' + sys.argv[1] + '{{\"n\": {long}}}')", root=False)),
+            ("a text that is a number", lambda: tool.number(long))):
+        try:
+            said = str(read())
+        except (ValueError, tool.Halt) as e:
+            said = f"!{type(e).__name__}"
+        verify(f"a number without end does not keep the Mac busy: in {what}", said in ("!ValueError", "!Halt"))
+    verify("   an ordinary one is read", tool.number("9" * 20) == int("9" * 20) and time.time() - begun < 5
+           and tool.read_json('{"n": 4022, "x": [1, true]}') == {"n": 4022, "x": [1, True]})
+
+    scope = {}
+    exec(tool.SAME, scope)
+    me, sudo = scope["pwd"].getpwuid(os.getuid()).pw_name, os.environ.pop("SUDO_UID", None)
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        inside, file = Path(d) / "tp-gpu-kit/side", Path(d) / "tp-gpu-kit/side/x.py"
+        inside.mkdir(parents=True)
+        file.write_text("")
+        for p in (inside.parent, inside):
+            p.chmod(0o700)
+        for what, path, mode, group, others, said in (
+                ("only its owner can write", file, 0o600, me, (), ""), ("everybody can write", file, 0o602, me, (), "x.py"),
+                ("the group can write, which is the owner's own", file, 0o664, me, (me,), ""),
+                ("   and somebody else is in it", file, 0o664, me, ("eve",), "x.py"),
+                ("the group can write, and it is another one", file, 0o664, "staff", (), "x.py"), ("everybody can add files", inside, 0o777, me, (), "side"),
+                ("everybody can add files next to it", Path(d), 0o707, me, (), Path(d).name)):
+            scope["grp"] = SimpleNamespace(getgrgid=lambda n: SimpleNamespace(gr_name=group, gr_mem=list(others)))
+            was = path.stat().st_mode & 0o777
+            path.chmod(mode)
+            verify(f"a pack where {what.strip()}: {'taken' if not said else 'not taken'}", scope["shared"](d) == said)
+            path.chmod(was)
+        os.environ["SUDO_UID"] = "1"
+        verify("a pack that belongs to somebody else than the administrator or root: not taken", scope["shared"](d) == Path(d).name)
+        os.environ.pop("SUDO_UID")
+        if sudo:
+            os.environ["SUDO_UID"] = sudo
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        # what a role script says last, when it crashes or gives up before its menu
+        (Path(d) / "tp-gpu-kit").mkdir(0o700)
+        for what, body, want in (("crashes", "def broken():\n    raise ValueError('the disk is full')\nbroken()\n", "ValueError: the disk is full"),
+                                 ("gives up", "print('✗ 這台不能用')\nraise SystemExit(1)\n", "✗ 這台不能用"),
+                                 ("just ends", "print('no word')\n", "no word")):
+            (Path(d) / "tp-gpu-kit").joinpath("claude-side.py").write_text(body)
+            server = tool.Local("jump", "x", Path(d) / "sock")
+            server.home, server.uid, server.script = d, 0, "tp-gpu-kit/claude-side.py"
+            server.want = {"tp-gpu-kit/claude-side.py": hashlib.sha256(body.encode()).hexdigest()}
+            known, tool.KNOWN["jump"] = tool.KNOWN["jump"], server.want["tp-gpu-kit/claude-side.py"]
+            talk = tool.Talk(server, menu=["檢查設定"], strict=False, ask=False)
+            tool.KNOWN["jump"] = known
+            server.probe = lambda: None
+            server.facts = {"state": {}}
+            old, own = tool.findings(Here(jump=server), server, talk)
+            verify(f"a role script that {what} before its menu: its last words are shown", any(want in x for x in old)
+                   and "脚本还没有到选单就结束了，所以没有检查" in own)
     crash = 'Traceback (most recent call last):\n  File "/srv/tp-vm/tp-vm-check.py", line 3, in <module>\nValueError: no\n'
     verify("a check program that crashes is reported", [x.split(":")[0] for x in found(crash)[0]] == ["Traceback (most recent call last)", "ValueError"])
     verify("a script that prints all that is wanted and then does not end properly is reported", found("", end=1) == ([], ["脚本没有正常结束，原因看完整的记录"]))
@@ -301,7 +460,7 @@ def scenario_table():
     verify("a server cannot keep the tool busy with a lot of lines, or with a very long one", len(found(many)[0]) == 300000
            and tool.warnings(long) == [long] and time.time() - began < 30)
     tool.SILENT = 5
-    deaf = tool.Remote(SimpleNamespace(uid=None, target="x", ssh=lambda *more: ["sh", "-c", "exec sleep 100"]), "", (), False, 100)
+    deaf = tool.Remote(SimpleNamespace(uid=None, target="x", over=lambda *more: ["sh", "-c", "exec sleep 100"]), "", (), False, 100)
     began = time.time()
     for _ in range(100):
         deaf.write(b"x" * 4096)
@@ -339,23 +498,32 @@ def scenario_first():
     with site(settings=False) as s:
         x = s.settings
         typed = [("跳板机的 SSH 别名：", "no such alias"), ("跳板机的 SSH 别名：", x["jump"]), ("Claude 服务器的 SSH 别名：", x["claude"]),
-                 ("GPU 服务器的 SSH 别名.*：", x["gpu"]), ("GPU 服务器的出口 IP.*：", "300.1.2.3"), ("GPU 服务器的出口 IP.*：", x["gpu_from"]),
-                 ("Claude 服务器的出口 IP.*：", x["claude_from"]), (r"给 GPU 服务器连的 IP \[127.0.0.2\]：", ""),
-                 (r"给 GPU 服务器连的 SSH 端口 .*：", x["gpu_port"]), (r"给 Claude 服务器连的地址.*\[127.0.0.2\]：", ""),
-                 (r"给 Claude 服务器连的 SSH 端口 .*：", x["claude_port"])]
+                 ("GPU 服务器的 SSH 别名.*：", x["gpu"]), ("GPU 服务器的出口 IP.*：", "300.1.2.3")]
+        for there in (x["gpu_from"], ""):           # first the GPU server's own address as the one of the jump
+            typed += [("GPU 服务器的出口 IP.*：", x["gpu_from"]), ("Claude 服务器的出口 IP.*：", x["claude_from"]),
+                      (r"给 GPU 服务器连的 IP \[127.0.0.2\]：", ""), (r"给 GPU 服务器连的 SSH 端口 .*：", x["gpu_port"]),
+                      (r"给 Claude 服务器连的地址.*\[127.0.0.2\]：", there), (r"给 Claude 服务器连的 SSH 端口 .*：", x["claude_port"])]
         s.conf.mkdir(mode=0o700)
-        (s.conf / "settings.json").write_text(json.dumps({"vm": "vm-admin"}))
+        used, new = s.conf / "settings.json", s.conf / "settings-new.json"
+        used.write_text(json.dumps({"vm": "vm-admin"}))
         before = trees(s)
-        out = s.admin("setup", "--check-only", answers=typed)
-        verify("settings: typed once, wrong ones are asked again", json.loads((s.conf / "settings.json").read_text()) == x
-               and "要是 ~/.ssh/config 里的别名" in out and "要是 IPv4 地址或网段" in out)
+        out = s.admin("setup", "--check-only", answers=[*typed, SURE])
+        verify("settings: typed once, wrong ones are asked again", json.loads(new.read_text()) == {**x, "sure": s.sure}
+               and "要是 ~/.ssh/config 里的别名" in out and "要是 IPv4 地址或网段" in out and "跳板机的 IP 和 GPU 服务器的出口 IP 相同。请重填" in out)
+        verify("   the addresses it cannot see through are shown, for the administrator to look into", all(f"\n    │ {y}\n" in out for y in s.sure))
+        verify("   nothing of that is in use before the installation begins", json.loads(used.read_text()) == {"vm": "vm-admin"}
+               and "还没有生效" not in out and "还没有装过" in s.admin("check", rc=1))
         verify("precheck: passes, and says which source addresses the jump sees",
                out.count("  ✓ ") == 7 and f"来源 {G}，和设置相符" in out and f"来源 {OUT}，和设置相符" in out)
         verify("precheck: nothing was changed on any machine, no role script was run",
                difference(before, trees(s)) == {} and not s.asked and not s.ran)
 
-        out = s.admin("setup", answers=[START, CHANGES])
+        out = s.admin("setup", answers=[START, CHANGES], env={"LC_TIME": "xx_YY.UTF-8"})
         verify("setup: all steps, and no warning at the end", all(f"\n{n}/11 " in out for n in range(1, 12)) and "装好了。接着执行 add" in out)
+        have = json.loads(used.read_text())
+        verify("setup: from now on the settings are in use, and the Claude server's host key is on record", not new.exists()
+               and {k: have[k] for k in x} == x and have["claude_keys"] == [s.hostkey("claude")])
+        verify("setup: what was there before is still the same", "和安装前记下的相同" in out and "容器 2 项" in out and not (s.conf / "before.json").exists())
         verify("setup: the plan names every account and service that is new on the jump", all(x in out.split("开始？")[0] for x in (
             "tp-relay", "tp-direct", "tp-tunnel", "tp-entry@")))
         jump, gpu = s.state("jump"), s.state("gpu")
@@ -393,6 +561,16 @@ def scenario_first():
         out = s.admin("check")
         verify("check: one line for each machine", [x for x in ("跳板机", "Claude 服务器", "GPU 服务器", "VM")
                                                      if re.search(f"✓ {x} +没有警告", out)] == ["跳板机", "Claude 服务器", "GPU 服务器", "VM"])
+        sent = (s.w / "claude.sent").read_text()        # sudo writes it into the journal there, word by word
+        addresses = "|".join(map(re.escape, (G, sim.H, V)))
+        verify("what the Claude server was sent in all this says nothing about the GPU server: neither an address nor what runs there",
+               sent.count("import json, os, subprocess, sys") > 8 and not re.search(
+                   rf"(?i)wireguard|\bwg\b|virsh|qemu|libvirt|docker|/srv/|tp-direct|172\.31|(?<![\d.])({addresses})(?![\d.])", sent))
+        verify("   nor about the Mac: its language and region are not sent along", "xx_YY" not in sent
+               and "SendEnv LANG LC_*" in (s.mac / "ssh_config").read_text())
+        came = re.findall(r"Accepted publickey for \S+ from (\S+)", (s.w / "admin-claude.log").read_text())
+        verify("   and every login it has on record comes from the jump, not from the Mac's address", came and M not in came
+               and M in (s.w / "admin-jump.log").read_text())
 
 
 def scenario_people():
@@ -423,8 +601,11 @@ def scenario_people():
         verify("add: a colleague from the old server keeps the container; the old key is out",
                "已经有这位用户的容器，金钥不同" in out and s.works("one", "three") and not s.old_path(1, s.old_keys["one"])
                and s.events == ["created1", "created2", "created3"])
+        verify("add: what is left of him on the old jump is removed there, not with this tool", "原来那台跳板机上还有 one 的登记" in out
+               and "VM 上的容器正在用，不要移除，也不要用这里的 remove" in out)
         out = s.admin("add", answers=[("  > ", usercode(s, "Three")), (r"开始？\[y/N\]：", "n")], rc=3)
-        verify("add: a name that differs only in upper and lower case is pointed out", "只差大小写的名称：three" in out)
+        verify("add: a name that differs only in upper and lower case is pointed out, and those who have not come over yet are named",
+               "只差大小写的名称：three" in out and "install-tp.py --remove" in out and re.search(r"还没有换过来的有：\n    │ two\n", out))
 
         before = trees(s)
         out = s.admin("remove", "nobody", answers=[(r"也移除。\[y/N\]：", "y")])
@@ -466,7 +647,7 @@ def scenario_precheck():
         gpu, vm = json.loads(files[s.machines["gpu"] / "var/lib/tp-gpu-setup/gpu.json"]), json.loads(files[s.machines["vm"] / "var/lib/tp-gpu-setup/vm.json"])
         other = lab.key(s.w / "other")
 
-        def stops(what, *said, change=None, passwords=None, logins=True, **settings):
+        def stops(what, *said, change=None, passwords=None, logins=True, answers=(), **settings):
             for p, text in files.items():
                 p.write_text(text)
             for p in (jump_state, claude_state):
@@ -476,7 +657,7 @@ def scenario_precheck():
             s.set(**settings)
             before = trees(s)
             s.programs.clear()
-            out = s.admin("setup", rc=1, passwords=passwords)
+            out = s.admin("setup", rc=1, passwords=passwords, answers=answers)
             missing = [x for x in said if x not in out]
             if missing or difference(before, trees(s)) or s.asked or s.ran or "开始？" in out or bool(s.programs) != logins:
                 print(joint.safe(out))
@@ -496,9 +677,24 @@ def scenario_precheck():
         stops("two machines that are one", "跳板机和 Claude 服务器是同一台机器",
               change={s.machines["claude"] / "etc/machine-id": (s.machines["jump"] / "etc/machine-id").read_text()})
         stops("another source address than in the settings", f"跳板机看到 GPU 服务器的来源是 {G}，设置里是 {G2}", gpu_from=G2)
-        stops("a closed port", "Claude 服务器连不到跳板机的", "云端防火墙", "│ [Errno 111] Connection refused\n", claude_port=str(lab.free(J)))
+        stops("a closed port", "Claude 服务器连不到跳板机的", "云端防火墙", "curl -4 https://ifconfig.me", "│ [Errno 111] Connection refused\n",
+              claude_port=str(lab.free(J)))
         stops("another machine at the address", "看到的主机金钥，不是跳板机的", gpu_to=C, gpu_port=str(s.admin_port["claude"]))
-        stops("the Mac comes from the Claude server's address", f"这台 Mac 和 Claude 服务器用同一个来源 IP（{M}）", claude_from=f"{OUT},{M}")
+        stops("the Mac comes from the Claude server's address", f"登录跳板机的连接，是从 Claude 服务器的 IP（{M}）过去的，没有用它",
+              f"登录 GPU 服务器的连接，是从 Claude 服务器的 IP（{M}）过去的，没有用它", claude_from=f"{OUT},{M}")
+        before = logins(s, "claude")
+        for what, text, how in (("directly from the Mac", files[config].replace("  ProxyJump jump-admin\n", ""), "加一行"),
+                                ("over the GPU server itself", "Host claude-admin\n  ProxyJump gpu-admin\n" + files[config], "把现在的跳转换成")):
+            stops(f"the Claude server would have the address of the GPU server's network on record: a login {what}",
+                  "登录 Claude 服务器没有经过跳板机，没有登录", how + " ProxyJump jump-admin", "还没有登录任何服务器", change={config: text}, logins=False)
+        verify("   that is known before: there was no login that it could have on record", logins(s, "claude") == before)
+        out = stops("the GPU server cannot be reached", "登录不了 GPU 服务器：连不到",
+                    change={config: f"Host gpu-admin\n  Port {lab.free(G)}\n" + files[config]})
+        verify("   before the first installation nothing is said about a jump there was before", "第 6 节最后" not in out)
+        stops("the jump cannot be reached: neither is the Claude server, and that is said", "登录不了 跳板机：连不到",
+              "登录 Claude 服务器要经过跳板机，跳板机没有登录成：登录不了 跳板机：连不到",
+              change={config: files[config].replace(f"  Port {s.admin_port['jump']}\n", f"  Port {lab.free(J)}\n")})
+        config.write_text(files[config])
         others = [socket.create_connection((J, s.ports["jump"]), source_address=(OUT, 0)) for _ in range(3)]
         s.set()
 
@@ -520,7 +716,17 @@ def scenario_precheck():
         gpu_file, vm_file = s.machines["gpu"] / "var/lib/tp-gpu-setup/gpu.json", s.machines["vm"] / "var/lib/tp-gpu-setup/vm.json"
         stops("a GPU server that is not deployed", "GPU 服务器还没有部署完", change={gpu_file: {**gpu, "done": gpu["done"][:-1]}})
         stops("a VM that is not finished", "VM 还没有设定完", change={vm_file: {**vm, "done": vm["done"][:-1]}})
-        stops("a VM that is not the one in this GPU server", "不是这台 GPU 服务器里的那一个", change={gpu_file: {**gpu, "vm_hostkey": other}})
+        question = r"指纹相同，是 VM 自己换过主机金钥？\[y/N\]："
+        stops("a VM that is not the one in this GPU server", "不是这台 GPU 服务器里的那一个", f"登录到的是 {fingerprint(s.hostkey('vm'))}。\n",
+              "ssh-keyscan -t ed25519 172.31.251.2", change={gpu_file: {**gpu, "vm_hostkey": other}}, answers=[(question, "n")])
+        out = s.admin("setup", "--check-only", answers=[(question, "y")])
+        verify("   the GPU server has the VM's host key on record from the day it was made; the administrator has compared the one of now",
+               "预检通过" in out)
+        out = s.admin("setup", "--check-only")
+        verify("   which is asked once, not every time", "预检通过" in out and "指纹相同" not in out)
+        gpu_file.write_text(json.dumps({**gpu, "vm_hostkey": lab.key(s.w / "third")}))
+        out = s.admin("setup", "--check-only", rc=1, answers=[(question, "n")])
+        verify("   and once more when the GPU server has another one on record", "不是这台 GPU 服务器里的那一个" in out)
         stops("a jump with a Switch", "经 Switch 的路线", change={jump_state: {"profile": "TPGPU1", "done": ["claude"], "claude": OUT, "from": "192.0.2.7"}})
         stops("a jump that was set up with another address", f"│ Claude 服务器的出口 IP：装好的是 192.0.2.7，设置里是 {OUT}\n", "setup --edit",
               change={jump_state: {"profile": "TPGPU1", "done": ["claude"], "claude": "192.0.2.7"}})
@@ -545,7 +751,7 @@ def scenario_refusals():
         r = sp.run([sim.PYTHON, tool, "check"], env=env, stdin=sp.DEVNULL, capture_output=True, text=True)
         verify("not without a terminal", r.returncode == 1 and "请直接在终端执行" in r.stderr)
         code, out = run([sim.PYTHON, tool, "add"])
-        verify("add before setup", code == 1 and "还没有设置：先执行" in out)
+        verify("add before setup", code == 1 and "还没有装过，或设置不完整：先执行" in out)
         verify("its folder is the administrator's only", (home / ".tp-admin").stat().st_mode & 0o777 == 0o700)
         import fcntl
         with open(home / ".tp-admin/lock", "w") as f:
@@ -727,17 +933,20 @@ def scenario_stops():
         config, key, words, ask = s.mac / "ssh_config", s.mac / "key", "words of the key", r"Enter passphrase for key '.*': "
         written = config.read_text()
         behind = written.replace("Host gpu-admin\n", "Host gpu-admin\n  ProxyJump jump-admin\n")
+        plain = s.sure
+        config.write_text(behind)
+        s.set(sure=[*plain, *s.sure])               # both ways are used here in turn
         second, accepted = s.mac / "second", s.machines["jump"] / "admin_keys"
         first_key = accepted.read_text()
         accepted.write_text(first_key + lab.key(second) + "\n")
         config.write_text(behind.replace("Host jump-admin\n", f"Host jump-admin\n  IdentityFile {key}\n  IdentityFile {second}\n"))
         for k in (key, second):
             sp.run(["ssh-keygen", "-q", "-p", "-P", "", "-N", words, "-f", k], check=True, stdout=sp.DEVNULL)
-        out = s.admin("setup", "--check-only", answers=[(ask, words)] * 5)
-        verify("a key with a passphrase, and a server behind another one: ssh asks for it, once for each login",
-               "预检通过，没有改任何东西" in out and words not in out and len(re.findall(ask, out)) == 5)
+        out = s.admin("setup", "--check-only", answers=[(ask, words)] * 6)
+        verify("a key with a passphrase, and servers behind another one: ssh asks for it, once for each login",
+               "预检通过，没有改任何东西" in out and words not in out and len(re.findall(ask, out)) == 6)
         with below_a_shell(s):
-            out = s.admin("setup", "--check-only", rc=130, answers=[(ask, words), (ask, words), (ask, "\x03")])
+            out = s.admin("setup", "--check-only", rc=130, answers=[(ask, words), (ask, "\x03")])
         verify("Ctrl-C while the ssh for the server in between asks for it, and has a second key to ask for: nothing is left behind there",
                "已经停下" in out and "the shell goes on" in out and "left behind" not in out and "no echo" not in out)
         sp.run(["ssh-keygen", "-q", "-p", "-P", words, "-N", "", "-f", key], check=True, stdout=sp.DEVNULL)
@@ -797,7 +1006,8 @@ def scenario_stops():
         out = s.admin("setup", answers=[START])
         verify("after all of this the installation is finished in one go", "装好了" in out and set(s.links) == {"users", "admin"})
 
-        out = s.admin("add", "--step", always=[(r"按 Enter 送出，输入 s 停下：", "")], answers=[("  > ", usercode(s, "three")), START])
+        code = usercode(s, "three")
+        out = s.admin("add", "--step", always=[(r"按 Enter 送出，输入 s 停下：", "")], answers=[("  > ", code), START])
         shown = re.findall(r"    · (\S+)", out)
         verify("--step: every automatic answer is shown with the script's own words before it is sent", len(shown) == out.count("按 Enter 送出") == 8
                and "│ 建立" in out)
@@ -805,8 +1015,8 @@ def scenario_stops():
         out = s.admin("remove", "three", "--step", rc=3, answers=[(r"移除 three？\[y/N\]：", "y"), ("按 Enter 送出", ""), ("按 Enter 送出", "s")])
         s.settle()
         verify("--step: s stops, and nothing was sent", "已经停下" in out and s.works("three"))
-        press(1, "docker ps")
-        out = s.admin("remove", "three", rc=3)
+        press(1, "docker exec")
+        out = s.admin("add", rc=3, answers=[("  > ", code), START])
         s.hook = None
         verify("Ctrl-C while the VM is at work, which is reached through the GPU server: that does not cut the connection to it",
                "等这一步做完就停下" in out and "已经停下" in out and "连接断了" not in out and s.works("three"))
@@ -834,7 +1044,7 @@ def scenario_sleep():
         out = s.admin("setup", answers=[(START[0], lambda: note("y")), (put(r"在這裡停止它（PID \d+）？ \[y/N\]："), lambda: note("y")), CHANGES])
         verify("the administrator is asked soon whether to stop it, not after a quarter of an hour, and sees what it is",
                5 < times[1] - times[0] < 300 and "停在提问" in out
-               and "# tp-gpu setup" in out and "在等人輸入" in out)
+               and "-c # tp-gpu" in out and "在等人輸入" in out)
         verify("the installation is finished, the old connections are closed", "装好了" in out and not s.masters())
 
 
@@ -1006,7 +1216,8 @@ def scenario_hostile():
         many = f"网络不稳，重新输入\n  {fake}"
         for name, when, event, said, times in (
                 ("a repair that the script proposes", "q", {**question, "q": many.replace(" ", "\u00a0")}, "脚本提议修复，这次没有做", 1),
-                ("a missing pack", "sha", {"missing": many}, "上没有角色包（~/tp-r2.3.6/", 0),
+                ("a missing pack", "begin", {"missing": many}, "上没有角色包（~/tp-r2.3.6/", 0),
+                ("a pack that is different", "begin", {"differs": many}, "上的角色包（~/tp-r2.3.6/tp-gpu-kit）和这一版不同", 1),
                 ("the end of the script", "end", {"end": many}, "Claude 服务器", 0),
                 ("a login that is not answered properly", "uid", {"uid": many, "home": many, "seen": many, "keys": [many]}, "Claude 服务器", 0)):
             out, lines = tricked(when, json.dumps(event))
@@ -1017,7 +1228,7 @@ def scenario_hostile():
             verify(f"a login answered with {what}: that machine is reported, the others are checked", "Claude 服务器送来的内容看不懂" in out
                    and out.count("没有警告") == 3 and "hhhh" not in out)
         for text in ("{", "[1]", '{"q": "x"}', '{"end": {}}'):
-            out, _ = tricked("sha", text)
+            out, _ = tricked("begin", text)
             verify(f"an answer that makes no sense ({text}): the other machines are checked all the same", "Claude 服务器" in out and out.count("没有警告") == 3)
         out, _ = tricked("q", json.dumps({**question, "chain": ["ask", "x"], "q": "", "title": ""}))
         verify("a question without any text: the other machines are checked all the same", "脚本停在上面这个提问" in out and "（没有文字的提问）" in out
@@ -1030,9 +1241,9 @@ def scenario_hostile():
         for what, data in (("a line of the tool's own in it", json.dumps({"hop1": f"192.0.2.9\r\x1b[2K\n  {fake}", "hop1_port": 22, "hop1_key": "x"})),
                            ("lists in lists in lists", '{"hop1": ' + "[" * 9000 + "]" * 9000 + "}")):
             record.write_text(json.dumps({**json.loads(good), "site": forged("SITE", data.encode())}))
-            facts = {"root": True, "os": ["ubuntu", "22.04", "Ubuntu"], "systemd": True, "python": [3, 10], "free": 1 << 40, "id": "x", "script": "",
+            facts = {"root": True, "os": ["ubuntu", "22.04", "Ubuntu"], "systemd": True, "python": [3, 10], "free": 1 << 40, "id": "x", "pack": "",
                      "state": {"claude": json.loads(record.read_text())}, "change": [None, None], "undone": [], "link": {}, "files": {},
-                     "users": [], "kept": {}}
+                     "users": [], "kept": {}, "unread": {}}
             record.write_text(good)
             for command in ("setup", "check"):
                 out, _ = tricked("state", json.dumps(facts), what=command)
@@ -1073,12 +1284,18 @@ def scenario_doubts():
                     pack.extractall(home)
                 for p in [home, *home.rglob("*")]:
                     p.chmod(0o775 if p.is_dir() else 0o664)
+        with zipfile.ZipFile(next(Path(TOOL).glob("tp-gpu-kit-*.zip"))) as z:       # and in the VM the one of an earlier version, complete
+            with zipfile.ZipFile(io.BytesIO(z.read("tp-gpu-kit/packages/tp-gpu.zip"))) as pack:
+                pack.extractall(s.w / "admin-vm")
+        with (s.w / "admin-vm/tp-gpu-kit/gpu-side.py").open("a") as f:
+            f.write("# an earlier version\n")
         readme = packs["claude"] / "tp-gpu-kit/claude-side/tp"
         good = readme.read_text()
         readme.write_text(good + "x")
-        out = s.admin("setup", rc=1, answers=[START])
-        verify("a pack that is different: the message names the file, nothing is overwritten", "和这一版的角色包不同：tp-gpu-kit/claude-side/tp（内容不同）" in out
-               and readme.read_text() == good + "x")
+        out = s.admin("setup", rc=1)
+        verify("a pack that is different: the message names the file, nothing is overwritten", re.search(
+            r"✗ Claude 服务器：Claude 服务器上的角色包（~/tp-r2\.3\.6/tp-gpu-kit）和这一版不同。.*\n    │ tp-gpu-kit/claude-side/tp（内容不同）\n", out)
+            and readme.read_text() == good + "x")
         readme.write_text(good)
 
         # the GPU server listens on another address than the one in its settings
@@ -1088,6 +1305,9 @@ def scenario_doubts():
         out = s.admin("setup", rc=1, answers=[START], always=[CHANGES])
         verify("identical packs are taken as they are, and only their owner can write to them", out.count("已经有了，内容相同") == 3
                and not [p for home in packs.values() for p in (home / "tp-gpu-kit").rglob("*") if p.stat().st_mode & 0o022])
+        aside = [p.relative_to(s.w / "admin-vm").as_posix() for p in (s.w / "admin-vm").glob("tp-gpu-kit*/**/gpu-side.py")]
+        verify("the earlier pack in the VM is kept, in a folder of its own: beside the new one, the kit's script would warn of it every time",
+               "旧的设定包移到 ~/tp-gpu-kit.old-" in out and len(aside) == 2 and re.fullmatch(r"tp-gpu-kit\.old-[\d-]+/tp-gpu-kit/gpu-side\.py", max(aside, key=len)))
         verify("a GPU server whose files cannot be compared is not up to date", "轉送埠在 192.0.2.44 等連線" in out and "已经是这一版" not in out and "6/11" not in out)
         unit.write_text(text)
 
@@ -1124,7 +1344,7 @@ def scenario_doubts():
         verify("   check says so too, as long as it is not cleared up", "WireGuard 和安装前不同" in out and out.count("没有警告") == 4)
         peers.write_text(good)
         out = s.admin("check")
-        verify("   until it is as before", "都和安装前相同" in out and "WireGuard 1 项" in out and "和安装前" not in s.admin("check"))
+        verify("   until it is as before", "和安装前记下的相同" in out and "WireGuard 1 项" in out and "和安装前" not in s.admin("check"))
 
         # a check that could not look
         for what, place, said, lacking, name in (
@@ -1142,7 +1362,10 @@ def scenario_doubts():
         program = gpu / "srv/tp-vm/tp-vm-check.py"
         good = program.read_text()
         program.write_text(good + "\n")
+        s.inspected.clear()
         out = s.admin("check", rc=1)
+        verify("a check of the GPU server's own that is not the one in the pack is not executed", {x for x, _ in s.inspected} == {"vm"}
+               and "/srv/tp-vm/tp-vm-check.py（和这一版不同，没有执行）" in out)
         verify("an installed file that is not the one in the pack: reported, with the way to put it back",
                re.search(r"！ *GPU 服务器 +要处理的\n    │ .*要換成這一版的話選 \d", out) and "装着的文件和这一版不同" in out
                and "gpu-side.py gpu，照上面说的选" in out and out.count("没有警告") == 3)
@@ -1186,9 +1409,10 @@ def scenario_trouble():
         good = kit.read_bytes()
         kit.write_bytes(good + b"\n# changed\n")
         out = s.admin("check", rc=1)
-        verify("a script that is not the known one gets no automatic answer", "角色包不是这个工具认得的那一版" in out and out.count("没有警告") == 3)
+        verify("a script that is not the one of this version is not run", re.search(
+            r"✗ Claude 服务器上的角色包.*和这一版不同，没有执行它。.*\n    │ tp-gpu-kit/claude-side\.py（内容不同）\n", out) and out.count("没有警告") == 3)
         out = s.admin("setup", rc=1)
-        verify("   and setup does not write over it", "已经有不同的设定包" in out and "开始？" not in out and kit.read_bytes() != good)
+        verify("   and setup does not write over it", "和这一版不同" in out and "开始？" not in out and kit.read_bytes() != good)
         kit.write_bytes(good)
 
         out = s.admin("add", answers=[("  > ", usercode(s, "three")), START])
@@ -1220,12 +1444,36 @@ def scenario_trouble():
         verify("   setup names it in the plan, and hands it over", "改收 GPU 服务器新的主机金钥" in out and s.state("jump")["direct"]["hostkey"] == real
                and s.works("three") and s.admin("check").count("没有警告") == 4)
 
+        proxy = s.machines["vm"] / "etc/apt/apt.conf.d/99tp-proxy"
+        proxy.parent.mkdir(parents=True, exist_ok=True)
+        proxy.write_text('Acquire::http::Proxy "http://127.0.0.1:3142";\n')
+        out = s.admin("check", rc=1)
+        verify("what the last maintenance has left on the VM is removed by the VM's own script: shown", not proxy.exists() and re.search(
+            r"！ *VM +要处理的\n +│ ！移除上次留下的 /etc/apt/apt\.conf\.d/99tp-proxy\n", out) and out.count("没有警告") == 3)
+        guide = (Path(TOOL) / "README.md").read_text().split("\n## 5. 检查\n")[1].split("\n## 6. ")[0]
+        verify("   and the guide names it where it says what a check changes", "/etc/apt/apt.conf.d/99tp-proxy" in guide)
+
         s.no_boot = {"admin"}
         out = s.admin("check", rc=1)
         verify("a direct connection that would not start again with the GPU server is reported", re.search(
             r"！ *GPU 服务器 +要处理的\n +直连的两个服务没有都设成开机时启动.*sudo systemctl enable tp-direct@users tp-direct@admin\n", out)
             and out.count("没有警告") == 3)
         s.no_boot = set()
+        s.timer = False
+        out = s.admin("check", rc=1)
+        s.timer = True
+        verify("the GPU server does not look after its firewall any more, once a minute: reported, with the way to put it on again", re.search(
+            r"！ *GPU 服务器 +要处理的\n +每分钟一次的检查（tp-vm-guard.timer）停着.*sudo systemctl enable --now tp-vm-guard.timer\n", out)
+            and out.count("没有警告") == 3)
+        lab.stop(s.ends[2][0])
+        out = s.admin("check", rc=1)
+        verify("a container that somebody has stopped: reported, with whose it is and how to start this one", re.search(
+            r"！ *VM +要处理的\n +这几位用户的容器停着，他们现在连不上。[\s\S]*docker compose up -d tp-gpu-user2 && [\s\S]*\n    │ two\n", out)
+            and out.count("没有警告") == 3)
+        for p in (*s.ends.pop(2), s.vm_ports.pop(2)):
+            lab.stop(p)
+        s.endpoint(2)
+        verify("   it runs again: all is well", s.admin("check").count("没有警告") == 4)
         os.kill(s.stations["direct"].pid, signal.SIGSTOP)
         out = s.admin("check", rc=1)
         os.kill(s.stations["direct"].pid, signal.SIGCONT)
@@ -1253,7 +1501,7 @@ def scenario_trouble():
         out = s.admin("check", rc=1)
         verify("without the direct connection for administrators, and with the old host key on record for the old way in: both are named",
                re.search(r"✗ 登录不了 GPU 服务器：(.|\n)*改用原来的登录方式也不行：GPU 服务器的主机金钥和这台 Mac 记录的不同", out))
-        s.trust("gpu", "127.0.0.1")
+        s.trust("gpu", sim.H)
         out = s.admin("check", rc=1)
         verify("without the direct connection for administrators the old way in is used", "改用原来的登录方式" in out
                and re.search(r"！ *这台 Mac +经直连登录不了", out))
@@ -1356,8 +1604,12 @@ def scenario_later():
                "跳板机已经改收 GPU 服务器新的直连金钥。它还没有连回来的话，会一直再试" in out and "AllowUsers 里有没有 tp-direct" in out)
         s.tool = tool
         lets_in(True)
+        end = time.time() + 20
+        while not all(s.listening(x) for x in sim.DIRECT.values()) and time.time() < end:
+            time.sleep(.5)
+        verify("   when that is put right on the jump, it comes back by itself", time.time() < end)
         out = s.admin("setup", answers=[START])
-        verify("   when that is put right on the jump, it comes back by itself, and setup finishes", "装好了" in out and "由你决定" not in out and s.works("three"))
+        verify("   and setup finishes", "装好了" in out and "由你决定" not in out and s.works("three"))
 
         # New keys again, and this time the jump also gets another host key before it takes them. If it took them now, the GPU server
         # could not come back: it only knows the old host key. And this Mac could not get to it
@@ -1431,7 +1683,9 @@ def scenario_moved():
 
         # the VM is off
         lab.stop(s.stations["admin-vm"])
-        (s.conf / "before.json").write_text(json.dumps({"vm": {"容器": ["tp-gpu-user1", "tp-gpu-user2"]}}))
+        marks = dict(x.lstrip("/").split(" ", 1) for x in s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}",
+                                                                   "tp-gpu-user1", "tp-gpu-user2")[1].splitlines())
+        (s.conf / "before.json").write_text(json.dumps({"vm": {"容器": {k: f"/{k} {v}" for k, v in marks.items()}}}))
         out = s.admin("check", rc=1)
         verify("the VM is off: only the VM is reported, with where to look", re.search(
             r"✗ 登录不了 VM：连不到.*\n    改用原来的登录方式也不行：登录不了 VM：连不到.*\n    GPU 服务器登录得了的话.*：sudo virsh list --all\n    │ ", out)
@@ -1439,6 +1693,8 @@ def scenario_moved():
         config = s.mac / "ssh_config"
         text = config.read_text()
         config.write_text(re.sub(r"(Host gpu-admin\n(?:  .*\n)*?  Port )\d+", rf"\g<1>{lab.free(sim.OUT)}", text))
+        file = s.conf / "settings.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "sure": s.sure}))       # setup asked about this address once
         out = s.admin("check", rc=1)
         verify("   the same when the old way in is gone, as after the isolation", "改用原来的登录方式也不行：登录不了 GPU 服务器：连不到" in out
                and out.count("没有警告") == 3 and "这台 Mac" not in out)
@@ -1446,7 +1702,8 @@ def scenario_moved():
         verify("   setup still gets to the GPU server", re.search(r"✓ GPU 服务器 +登录、sudo", out) and "登录不了 VM" in out)
         s.stations["admin-vm"] = lab.launch("admin-vm", ["/usr/sbin/sshd", "-D", "-e", "-f", s.machines["vm"] / "sshd_admin"])
         out = s.admin("check")
-        verify("   it is on again: all is well over the direct connection, which was never given up", out.count("没有警告") == 4 and "都和安装前相同" in out)
+        verify("   it is on again: all is well over the direct connection, which was never given up", out.count("没有警告") == 4
+               and "和安装前记下的相同" in out)
 
 
 def hand_out(s, codec, code, **changes):
@@ -1508,7 +1765,7 @@ def scenario_rekeyed():
         s.trust("jump", J2)
         typed = [(r"\[[a-z]+-admin\]：", "")] * 3 + [(rf"\[{re.escape(x)}\]：", "") for x in (G, OUT)]
         typed += [(rf"\[{re.escape(J)}\]：", J2), (r"\[\d+\]：", "")] * 2
-        out = s.admin("setup", "--edit", "--check-only", answers=typed)
+        out = s.admin("setup", "--edit", "--check-only", answers=[*typed, SURE])
         verify("the jump has another address: both servers are in the plan, with the old one", all(
             re.search(rf"\n  {x}（地址改了）.*\n    │ 原来的跳板机：{re.escape(J)}:\d+\n", out) for x in
             ("GPU 服务器 +直连改接到现在这台跳板机", "Claude 服务器 +换上跳板机的新设定码")) and out.count("已经装好，只核对") == 2)
@@ -1546,7 +1803,7 @@ def scenario_rekeyed():
         text = config.read_text()
         config.write_text(text.replace("  Port 26022\n", f"  Port {lab.free('127.0.0.1')}\n"))
         time.sleep(5)
-        again = s.admin("setup", answers=[START])
+        again = s.admin("setup", answers=[SURE, START])
         verify("   stopped while it waited, it finds its way the next time, although the one it came by is gone", "9/11" not in out
                and "装好了" in again and "改用原来的登录方式" not in again and s.admin("check").count("没有警告") == 4)
         config.write_text(text)
@@ -1558,7 +1815,8 @@ def scenario_rekeyed():
 
 
 def scenario_replaced():
-    """Another machine is the jump now, at another address. The GPU server and the Claude server still have the old one on record."""
+    """Another machine is the jump now, at another address. The GPU server and the Claude server still have the old one on record, and it still
+    runs: the administrator goes over it to the Claude server until all is done (section 8 of the guide)."""
     with site() as s:
         installed(s)
         use(s, "three", s.admin("add", answers=[("  > ", usercode(s, "three")), START]))
@@ -1574,26 +1832,107 @@ def scenario_replaced():
         hand_out(s, joint.load(s.roles["jump"] / "claude-side.py"), s.state("claude")["site"], hop1=old, hop1_key=former)
         for kind in ("users", "admin"):
             s.link("restart", kind)                 # systemd goes on trying the old jump
-        out = s.admin("setup", "--check-only")
+        config, port = s.mac / "ssh_config", lab.free(old)
+        (s.w / "former.keys").write_text((s.mac / "key.pub").read_text())
+        (s.w / "former.conf").write_text(
+            f"ListenAddress {old}\nPort {port}\nHostKey {s.w}/former-jump\nPidFile none\nUsePAM no\nUseDNS no\nPasswordAuthentication no\n"
+            f"KbdInteractiveAuthentication no\nAuthorizedKeysFile {s.w}/former.keys\nForceCommand /bin/false\n")
+        lab.launch("former", ["/usr/sbin/sshd", "-D", "-e", "-f", s.w / "former.conf"])
+        with (s.mac / "known_hosts").open("a") as f:
+            f.write(f"[{old}]:{port} {former}\n")
+        config.write_text(config.read_text().replace("Host jump-admin\n", "Host jump2-admin\n"))
+        first_options(s, "jump-admin", f"HostName {old}", f"Port {port}", f"User {sim.user}")
+        s.set(gpu_to=old, claude_to=old, route="direct", installed="tp-r2.3.6")
+        have = {**s.settings, "gpu_to": old, "claude_to": old}
+        typed = [(rf"\[{re.escape(have[k])}\]：", {"jump": "jump2-admin", "gpu_to": J, "claude_to": J}.get(k, "")) for k in have if k != "vm"]
+        out = s.admin("setup", "--edit", "--check-only", answers=[*typed, SURE])
         verify("another jump: the plan names what both servers have, and that they will change over", all(
             re.search(rf"\n  {x}\n    │ 原来的跳板机：127\.0\.0\.77:\d+\n", out) for x in
-            ("GPU 服务器 +直连改接到现在这台跳板机（换了一台），到时另外确认；.*", "Claude 服务器 +换上跳板机的新设定码（换了一台）")))
+            ("GPU 服务器 +.*直连改接到现在这台跳板机（换了一台），到时另外确认；.*", "Claude 服务器 +换上跳板机的新设定码（换了一台）")))
         question = put(rf"改連到 {re.escape(J)}？ \[y/N\]：")
         out = s.admin("setup", rc=3, answers=[START, (question, "n")])
+        now = json.loads((s.conf / "settings.json").read_text())
         verify("whether the GPU server goes over to it is the administrator's decision", "你选了不改接" in out and "9/11" not in out
-               and s.state("gpu")["direct"]["jump"]["jump"] == old)
+               and s.state("gpu")["direct"]["jump"]["jump"] == old and now["jump"] == "jump2-admin")
+        only = r"只在跳板机上撤销 three？\[y/N\]："
+        out = s.admin("remove", "three", rc=1, answers=[(only, "y")])
+        verify("   remove, while that is not finished: he still comes over the old jump, where nothing was taken from him; his container stays",
+               "GPU 服务器的直连还接在另一台跳板机" in out and f"│ 它接着的：{old}:" in out and "马上到旧的那台跳板机" in out.split("只在跳板机上撤销")[0]
+               and "2/2" not in out and s.ends[3][0].poll() is None)
+        s.admin("remove", "three", rc=3, answers=[(only, "n")])
+        out = s.admin("remove", "tree", rc=3, answers=[(r"也移除。\[y/N\]：", "n")])
+        verify("   a name that is on neither of them is said to be on neither, since both were read", re.search(
+            r"跳板机的记录和 VM 里都没有 tree。现在有：\n    │ .*three", out))
+        good = config.read_text()
+        first_options(s, "gpu-admin", f"Port {lab.free(G)}")        # the address in the office network leads nowhere any more
+        out = s.admin("setup", rc=1, answers=[SURE])
+        config.write_text(good)
+        verify("   the GPU server is isolated by then: setup says how its alias has to be changed first", "登录不了 GPU 服务器：连不到" in out
+               and "~/.ssh/config 里的 gpu-admin 要先改成经原来那台跳板机登录，写法见 README 第 6 节最后" in out)
+        first_options(s, "gpu-admin", "ProxyJump jump-admin")
+        first_options(s, "jump2-admin", f"Port {lab.free(J)}")
+        out = s.admin("setup", rc=1, answers=[SURE])
+        config.write_text(good)
+        verify("   it goes over the old jump already, and only the new one does not answer: no such advice", "登录不了 跳板机：连不到" in out
+               and "登录 GPU 服务器要经过跳板机，跳板机没有登录成" in out and "第 6 节最后" not in out)
+        before = (s.w / "former.log").read_text().count("Accepted publickey")
         out = s.admin("setup", answers=[START, (question, "y")])
-        verify("setup does the rest", "装好了" in out and s.state("gpu")["direct"]["jump"]["hostkey"] == s.hostkey("jump")
+        verify("the same command goes on after that, with every alias as it was: the old jump is still the way to the Claude server",
+               "装好了" in out and "工具分不出" not in out and (s.w / "former.log").read_text().count("Accepted publickey") > before)
+        verify("setup does the rest", s.state("gpu")["direct"]["jump"]["hostkey"] == s.hostkey("jump")
                and s.state("claude")["site"] == joint.emitted(s.manage("jump", ["8", "y", ""]), "SITE"))
+        bad = s.admin("check", rc=1)
+        verify("   from then on it is not: check says which line of the SSH settings to change", bad.count("没有警告") == 3
+               and "登录 Claude 服务器没有经过跳板机，没有登录" in bad and "把现在的跳转换成 ProxyJump jump2-admin" in bad)
+        config.write_text(config.read_text().replace("ProxyJump jump-admin\n", "ProxyJump jump2-admin\n"))
         verify("   and names the colleagues that have to be registered on this jump", "现在这台跳板机没有登记的用户" in out and "\n    │ one、three、two\n" in out)
         code = joint.emitted(s.manage("user", ["3", ""], 3, person="three"), "USER")
         out = s.admin("add", answers=[("  > ", code), START])
         verify("a colleague who had a container before is registered again with the same key", "金钥也相同" in out
                and joint.codes(out, "ACCESS") and "由你决定" not in out)
+        verify("   nothing is left to do for him; what is said about the old jump is for those who have just come over", re.search(
+            r"\n +只是重新登记的（跳板机重装过、换过一台），或全新的用户，到这里就好了。现在才从旧的那台换过来的话：原来那台跳板机上还有 three 的登记，金钥也没有换过", out))
         verify("   and works after the same command on the Claude server, without pasting anything",
                "完成" in s.manage("user", [], person="three") and s.works("three"))
         out = s.admin("check")
         verify("check: all is well; those who are not registered yet are named, not reported", out.count("没有警告") == 4 and "\n    │ one、two\n" in out)
+
+
+def scenario_another_claude():
+    """Another machine is the Claude server now, with another address (section 8 of the guide). The former one stays known to the tool."""
+    with site() as s:
+        installed(s)
+        use(s, "three", s.admin("add", answers=[("  > ", usercode(s, "three")), START]))
+        old_port, old_key = s.admin_port["claude"], s.hostkey("claude")
+        there, out2 = "127.0.0.14", "127.0.0.13"            # where it is, and the address it is seen from
+        s.new_claude(there, out2)
+        out = s.admin("check", rc=1)
+        verify("a machine without anything of the kit: check says so, and the others are checked", "Claude 服务器上没有角色包" in out and out.count("没有警告") == 3)
+        s.manage("jump", ["10", f"{OUT},{out2}", "y", ""])          # by hand: while both are in use, the jump lets both in
+        typed = [(rf"\[{re.escape(s.settings[k])}\]：", "") for k in ("jump", "claude", "gpu", "gpu_from")]
+        rest = [(r"\]：", "")] * 4
+        out = s.admin("setup", "--edit", answers=[*typed, ("Claude 服务器的出口 IP.*：", f"{OUT}，{out2}"), *rest, START])
+        plan = out.split("开始？")[0]
+        verify("only the new machine is set up, and everybody else goes on as before", plan.count("已经装好，只核对") == 3 and re.search(
+            r"\n  Claude 服务器 +传送 .*的角色包；安装 /opt/tp-gpu\n", plan) and f"来源 {out2}，和设置相符" in plan and "装好了" in out and s.works("three")
+            and s.state("claude")["site"] == joint.emitted(s.manage("jump", ["8", "y", ""]), "SITE"))
+        have = json.loads((s.conf / "settings.json").read_text())
+        verify("   both host keys are on record, the former one and the new one", have["claude_keys"] == [old_key, s.hostkey("claude")])
+        code = joint.emitted(s.manage("user", ["three", ""], 3, person="three-there"), "USER")
+        out = s.admin("add", answers=[("  > ", code), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+        s.manage("user", [joint.emitted(out, "ACCESS")], person="three-there")
+        verify("a colleague begins on the new machine, with a new key: the same container, and the former key is out",
+               s.works("three-there") and not s.works("three") and s.events.count("created3") == 1)
+
+        s.manage("jump", ["10", out2, "y", ""])                     # nobody uses the former one any more
+        out = s.admin("setup", "--edit", answers=[*typed, ("Claude 服务器的出口 IP.*：", out2), *rest])
+        verify("the former address is taken off, on the jump and in the settings: nothing else is changed", out.count("已经装好，只核对") == 4
+               and "没有要处理的地方" in out and s.state("jump")["claude"] == out2)
+        first_options(s, "former", f"HostName {C}", f"Port {old_port}")
+        first_options(s, "gpu-admin", "ProxyJump former")
+        s.down("admin")
+        out = s.admin("check", rc=1)
+        verify("a way over the former machine is refused as well: its host key is still known", f"登录 GPU 服务器会经过 Claude 服务器：former（{C}:{old_port}）" in out)
 
 
 def scenario_limits():
@@ -1601,6 +1940,7 @@ def scenario_limits():
     with site() as s:
         installed(s)
         altered(s, ("SILENT, LONGEST = 300, 900 ", "SILENT, LONGEST = 6, 20 "), ("send=None, most=240", "send=None, most=9"),
+                ("*more, most=100, cwd=", "*more, most=3, cwd="),
                 ("if now - max(quiet, remote.began) > 30:", "if now - max(quiet, remote.began) > 2:"))
 
         def late():
@@ -1609,20 +1949,25 @@ def scenario_limits():
         out = s.admin("check", passwords={**sim.PASSWORDS, "claude": late})
         verify("a password that is typed late is not taken for silence", out.count("没有警告") == 4)
         for what, trick, said in (
-                ("says nothing", {"when": "sha", "wait": 15}, r"✗ Claude 服务器超过 \d+ 分钟没有回应，没有检查完"),
-                ("always sends something, but does not get on", {"when": "sha", "drip": 40}, r"✗ Claude 服务器超过 \d+ 分钟还没有做完，已经断开"),
+                ("says nothing", {"when": "begin", "wait": 15}, r"✗ Claude 服务器超过 \d+ 分钟没有回应，没有检查完"),
+                ("always sends something, but does not get on", {"when": "begin", "drip": 40}, r"✗ Claude 服务器超过 \d+ 分钟还没有做完，已经断开"),
                 ("does the same right after the login", {"when": "uid", "drip": 20}, r"✗ Claude 服务器超过 \d+ 分钟还没有做完，已经断开")):
             (s.w / "claude.trick").write_text(json.dumps(trick))
             out = s.admin("check", rc=1)
             verify(f"a server that {what} holds up the check for a while only, and is named", re.search(said, out) and out.count("没有警告") == 3
-                   and ("    …Claude 服务器还在执行\n" in out) == (trick["when"] == "sha"))
+                   and ("    …Claude 服务器还在执行\n" in out) == (trick["when"] == "begin"))
             s.settle(60)
-        script = s.w / "admin-claude/tp-r2.3.6/tp-gpu-kit/claude-side.py"
-        good, began = script.read_bytes(), time.time()
-        script.write_text("import sys\nprint('另一個 tp-gpu 設定腳本正在這台執行')\nsys.exit(3)\n")
+        (s.w / "vm.trick").write_text(json.dumps({"when": "inspect", "wait": 6}))
         out = s.admin("check", rc=1)
-        script.write_bytes(good)
-        verify("so does one that says again and again that another script is running", "角色包不是这个工具认得的那一版" in out
+        verify("the check a machine makes by itself once a minute does not come to an end: that is what is said, not that the machine is silent",
+               re.search(r"！ *VM +要处理的\n +这台每分钟自己也做一次的检查没有通过，或没有执行成：\n +│ python3 .*check-containers.py（3 秒没有做完）\n", out)
+               and out.count("没有警告") == 3)
+        time.sleep(4)
+        began = time.time()
+        with (s.machines["claude"] / "run/tp-gpu-setup.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            out = s.admin("check", rc=1)
+        verify("so does one where another script of the kit is at work all the time", "另一个设定脚本还开着，这次没有检查" in out
                and "另一个设定脚本还在那台执行" in out and out.count("没有警告") == 3 and time.time() - began < 60)
         d = s.machines["claude"]
         with (d / "sshd_admin").open("a") as f:
@@ -1645,6 +1990,1160 @@ def scenario_unknown():
         part = out[out.index("7/11"):]
         verify("every question of this script was put to the administrator", part.count("由你决定") == 3 and "    · " not in part
                and "不是答案表认得的那一版" in part and part.count("答案表不认得这一版脚本") == 3)
+
+
+# ---- what the independent review of R2.4.0 found, each with the way it happened ----
+
+def scenario_paths():
+    """Which machines a login goes over: read from the SSH settings alone, the way OpenSSH itself reads them."""
+    tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        d = Path(d)
+        key = {k: lab.key(d / k) for k in ("claude", "jump", "gpu", "hop", "former")}
+        base = f"""
+Host jump-admin
+  HostName 192.0.2.10
+Host claude-admin
+  HostName claude.example.net
+Host gpu-admin
+  HostName 100.64.9.4
+Host hop
+  HostName 203.0.113.50
+Host *
+  User admin
+  UserKnownHostsFile {d}/known
+  GlobalKnownHostsFile none
+"""
+        noted = [f"192.0.2.10 {key['jump']}", f"claude.example.net {key['claude']}", f"100.64.9.4 {key['gpu']}", f"203.0.113.50 {key['hop']}",
+                 f"[2001:db8::5]:2222 {key['hop']}"]
+        now = {"jump": "jump-admin", "claude": "claude-admin", "gpu": "gpu-admin", "claude_from": "198.51.100.7,198.51.100.16/28"}
+
+        def before(config="", known=(), old=None, **more):
+            """The tool before any login, with these SSH settings and these host keys on record."""
+            (d / "config").write_text(config + base)
+            (d / "known").write_text("\n".join([*noted, *known]) + "\n")
+            site, s = object.__new__(tool.Site), {**now, **more}
+            site.s, site.all, site.config, site.since = s, [s, *([old] if old else [])], ["-F", str(d / "config")], set()
+            return site
+
+        def look(config="", known=(), target="gpu-admin", old=None, **more):
+            """([over the Claude server], [cannot be told])"""
+            return before(config, known, old, **more).path(target)[1:]
+
+        def gpu(line):
+            return f"Host gpu-admin\n  {line}\n"
+        clear = ([], [])
+        verify("a login without a stop on the way, to an address nobody else has", look() == clear and look(target="jump-admin") == clear
+               and look(gpu("ProxyJump none")) == clear)
+        verify("   over the jump: by its alias, its address, and another name whose host key is the jump's", all(look(gpu(x), [
+            f"203.0.113.10 {key['jump']}"]) == clear for x in ("ProxyJump jump-admin", "ProxyJump ops@192.0.2.10", "ProxyJump 203.0.113.10")))
+        verify("   over another machine: the administrator is asked, whatever is on record about it", all(look(gpu("ProxyJump hop"), x) == (
+            [], ["gpu-admin：hop（203.0.113.50:22）"]) for x in ([], [f"203.0.113.50 {key['former']}"]))
+            and look(gpu("ProxyJump jump-admin,ops@[2001:db8::5]:2222")) == ([], ["gpu-admin：2001:db8::5（2001:db8::5:2222）"]))
+        verify("   nor is a stop taken for the jump whose host key ssh does not check", look(
+            gpu("ProxyJump 203.0.113.10") + "Host 203.0.113.10\n  StrictHostKeyChecking no\n", [f"203.0.113.10 {key['jump']}"]) == (
+                [], ["gpu-admin：203.0.113.10（203.0.113.10:22）"]))
+        over = {"its alias": "ProxyJump claude-admin", "its name, with an account and a port": "ProxyJump ops@claude.example.net:2222",
+                "its address": "ProxyJump 198.51.100.7", "an address of its network": "ProxyJump 198.51.100.20",
+                "the first of two": "ProxyJump claude-admin,hop", "the second of two": "ProxyJump hop,claude-admin",
+                "ProxyCommand with -W": f"ProxyCommand ssh -F {d}/config -W %h:%p claude-admin",
+                "   the same after exec, in quotes": f"ProxyCommand exec ssh -F {d}/config -W '[%h]:%p' \"claude-admin\"",
+                "   with the path of the program and its own -J": f"ProxyCommand /usr/bin/ssh -F{d}/config -q -J claude-admin hop -W %h:%p",
+                "ProxyCommand with a program that runs there": f"ProxyCommand ssh -F {d}/config claude-admin nc %h %p",
+                "   and options after the name": f"ProxyCommand ssh claude-admin -F {d}/config -p 22 nc -w 5 %h %p 2>/dev/null",
+                "   its address, without any settings": "ProxyCommand ssh -F none -W %h:%p ops@198.51.100.7"}
+        for what, line in over.items():
+            verify(f"over the Claude server, by {what.strip()}", look(gpu(line))[0])
+        verify("over the Claude server, two stops further on", look(gpu("ProxyJump hop") + "Host hop\n  ProxyJump claude-admin\n")[0]
+               and look(gpu("ProxyJump one") + "Host one\n  HostName 203.0.113.51\n"
+                        f"  ProxyCommand ssh -F {d}/config -W %h:%p two\nHost two\n  HostName 203.0.113.52\n  ProxyJump claude-admin\n")[0])
+        verify("   by another name and address of it, whose host key is on the Mac's record", look(
+            gpu("ProxyJump 203.0.113.77"), [f"203.0.113.77 {key['claude']}"])[0] and look(
+            gpu("ProxyJump x") + "Host x\n  HostName 10.1.2.3\n  Port 2200\n  HostKeyAlias inside\n", [f"inside {key['claude']}"])[0])
+        verify("   by the one that was the Claude server before: its host key stays on record", look(
+            gpu("ProxyJump 203.0.113.60"), [f"203.0.113.60 {key['former']}"], claude_keys=[key["former"]])[0]
+            and look(gpu("ProxyJump 203.0.113.60"), [f"203.0.113.60 {key['former']}"]) == ([], ["gpu-admin：203.0.113.60（203.0.113.60:22）"]))
+        verify("   by the one in the settings that are in use, when new ones are typed", look(
+            gpu("ProxyJump 203.0.113.61"), old={**now, "claude": "former", "claude_from": "203.0.113.61"})[0])
+        verify("   the same for the way to the jump, over which everything goes", look("Host jump-admin\n  ProxyJump claude-admin\n", target="jump-admin")[0]
+               and look(gpu("ProxyJump jump-admin") + "Host jump-admin\n  ProxyJump claude-admin\n")[0])
+        shared = gpu("ProxyJump 198.51.100.7:2200")
+        verify("another machine at the Claude server's address: its own host key says so, but not where the port leads to", look(shared)[0]
+               and look(shared, [f"[198.51.100.7]:2200 {key['hop']}"]) == ([], ["gpu-admin：198.51.100.7:2200，地址和 Claude 服务器相同"])
+               and look(shared + "Host 198.51.100.7\n  StrictHostKeyChecking no\n", [f"[198.51.100.7]:2200 {key['hop']}"])[0])
+        for what, config, said in (
+                ("a port of the Mac itself", gpu("HostName 127.0.0.1\n  Port 2201"), "这台 Mac 上的 127.0.0.1:2201"),
+                ("a port of a machine on the way", gpu("HostName localhost\n  Port 2201\n  ProxyJump hop"), "hop 上的 localhost:2201"),
+                ("a port of the jump that is not the direct connection", gpu("HostName 127.0.0.1\n  Port 26222\n  ProxyJump jump-admin"),
+                 "jump-admin 上的 127.0.0.1:26222"),
+                ("the port of the direct connection, but on another machine", gpu("HostName 127.0.0.1\n  Port 26022\n  ProxyJump hop"),
+                 "hop 上的 127.0.0.1:26022"),
+                ("a program", gpu("ProxyCommand nc -X 5 -x 127.0.0.1:1080 %h %p"), "ProxyCommand nc -X 5 -x 127.0.0.1:1080 %h %p"),
+                ("a program that has ssh only as one of its words", gpu("ProxyCommand cloudflared access ssh --hostname %h"),
+                 "ProxyCommand cloudflared access ssh --hostname %h"),
+                ("ssh to another machine that then goes on", gpu(f"ProxyCommand ssh -F {d}/config hop nc %h %p"),
+                 f"ProxyCommand ssh -F {d}/config hop nc %h %p"),
+                ("ssh to another target than the one that is logged in to", gpu(f"ProxyCommand ssh -F {d}/config -W 192.0.2.99:22 hop"),
+                 f"ProxyCommand ssh -F {d}/config -W 192.0.2.99:22 hop")):
+            bad, unsure = look(config)
+            verify(f"what cannot be told is said, not taken for good: {what}", not bad and unsure[-1] == f"gpu-admin：{said}"
+                   and unsure[:-1] == [f"gpu-admin：hop（203.0.113.50:22）"] * ("hop" in config))
+        verify("the direct connection, by hand: the port of the jump that leads to the GPU server", look(
+            gpu("HostName 127.0.0.1\n  Port 26022\n  ProxyJump jump-admin")) == clear)
+
+        def refused(config, target="claude", known=(), **more):
+            """Why the tool does not log in there; nothing when it would."""
+            try:
+                before(config, known, **more).clear(SimpleNamespace(key=target, name=tool.NAMES[target], target=f"{target}-admin"))
+            except tool.Halt as e:
+                return f"{e}\n{e.said}"
+            return ""
+
+        def claude(line):
+            return f"Host claude-admin\n  {line}\n"
+        verify("the Claude server itself is only logged in to over the jump: it keeps a record of where every login comes from", all(
+            refused(claude(x), known=[f"203.0.113.10 {key['jump']}"]) == "" for x in (
+                "ProxyJump jump-admin", "ProxyJump 192.0.2.10", "ProxyJump 203.0.113.10", "ProxyJump hop,jump-admin",
+                f"ProxyCommand ssh -F {d}/config -W %h:%p jump-admin")))
+        for what, config in (("directly", ""), ("over another machine", claude("ProxyJump hop")),
+                             ("over another machine after the jump", claude("ProxyJump jump-admin,hop")),
+                             ("over the GPU server", claude("ProxyJump gpu-admin")), ("by a program", claude("ProxyCommand nc %h %p"))):
+            verify(f"   not {what}: said, with the line that is missing", "登录 Claude 服务器没有经过跳板机，没有登录" in refused(config)
+                   and ("加一行" if what == "directly" else "把现在的跳转换成") + " ProxyJump jump-admin" in refused(config)
+                   and "要对跳板机开放 SSH 端口" in refused(config))
+        verify("a way that was not confirmed is not used, a confirmed one is", "先执行 setup，确认它不经过 Claude 服务器\ngpu-admin：hop（203.0.113.50:22）" in
+               refused(gpu("ProxyJump hop"), "gpu") and refused(gpu("ProxyJump hop"), "gpu", sure=["gpu-admin：hop（203.0.113.50:22）"]) == ""
+               and "会经过 Claude 服务器：claude-admin（claude.example.net:22），没有登录" in refused(gpu("ProxyJump claude-admin"), "gpu", sure=[
+                   "gpu-admin：claude-admin（claude.example.net:22）"]))
+        itself = "gpu-admin（203.0.113.88:22）和 Claude 服务器的 SSH 主机金钥或地址相同，没有登录"
+        verify("the machine itself has the Claude server's host key, as one made from the same image has: that is said, not that the way is wrong",
+               itself in refused(gpu("HostName 203.0.113.88"), "gpu", [f"203.0.113.88 {key['claude']}"])
+               and "会经过 Claude 服务器" in refused(gpu("HostName 203.0.113.88\n  ProxyJump claude-admin"), "gpu", [f"203.0.113.88 {key['claude']}"]))
+        for what, line in (("in a shell", "sh -c 'ssh -W %h:%p hop'"), ("with its path, in a shell", 'bash -c "exec /usr/bin/ssh -W %h:%p hop"'),
+                           ("in a branch of a condition", "sh -c 'if nc -z %h %p; then nc %h %p; else ssh -W %h:%p hop; fi'"),
+                           ("one or the other", "ssh hop nc %h %p || ssh claude-admin nc %h %p"), ("behind env", "/usr/bin/env ssh -W %h:%p hop"),
+                           ("behind programs with options", "sudo -u nobody nice -n 5 ssh hop nc %h %p"),
+                           ("behind one that types the password", "sshpass -f /tmp/x ssh hop nc %h %p"), ("behind a proxy", "proxychains4 -q ssh hop nc %h %p"),
+                           ("in a session of its own", "setsid ssh -W %h:%p hop"), ("behind a tool from Homebrew", "gtimeout 10 ssh -W %h:%p hop"),
+                           ("behind a program that ends its own options", "op run -- ssh -W %h:%p hop"),
+                           ("behind a redirection", "2>/dev/null ssh hop nc %h %p"), ("looked up", "$(which ssh) -W %h:%p hop"),
+                           ("by itself, with a variable", "ssh -W %h:%p $HOP"),
+                           ("by itself, with a file for its messages", "ssh -W %h:%p hop 2>>/tmp/x"),
+                           ("by itself, with a command in quotes", "ssh hop 'nc %h %p 2>/dev/null'")):
+            verify(f"ssh in a ProxyCommand, {what}: nobody could tell later where it leads to, so it is not even asked about",
+                   f"跟不出它经过哪里（写在别的命令里，或用了 $、>、& 这类字符）。改用 ProxyJump。现在写的是：{line}\n" in refused(gpu("ProxyCommand " + line), "gpu"))
+        verify("   ssh as a mere word of another program is no such thing: the administrator is asked, once", all(
+            look(gpu("ProxyCommand " + x)) == ([], ["gpu-admin：ProxyCommand " + x]) for x in (
+                "tsh --proxy=tsh.example.net ssh %h", '"/opt/homebrew/bin/coder" ssh --stdio %h', "/opt/ssh-proxy ssh %h", "gcloud compute ssh hop -- -W %h:%p",
+                "exec cloudflared access ssh --hostname %h", "env TUNNEL_ID=x cloudflared access ssh --hostname %h", "caffeinate -i tsh proxy ssh %h",
+                "sh -c 'exec cloudflared access ssh --hostname %h 2>/tmp/ssh'", "nc %h %p #\u3000ssh", "nc\u00a0%h '%p\u3000'",
+                "sh -c \"aws ssm start-session --target %h --parameters 'portNumber=%p'\"")))
+        (d / "asks").write_text("Host hop\n  PreferredAuthentications password,keyboard-interactive\n  PasswordAuthentication yes\n"
+                                "  KbdInteractiveAuthentication yes\n" + base)
+        (d / "ours").write_text(tool.OURS.format(d / "asks"))
+        verify("whatever the administrator's settings say, only keys are used, on the way as well: no server can ask for anything on the terminal", all(
+            c["preferredauthentications"] == ["publickey"] and c["passwordauthentication"] == c["kbdinteractiveauthentication"] == ["no"]
+            for c in (tool.resolve("hop", ["-F", str(d / "ours")]), tool.resolve([*tool.OPTIONS, "hop"], ["-F", str(d / "asks")]))))
+        for what, config in (("a loop", gpu("ProxyJump hop") + "Host hop\n  ProxyJump gpu-admin\n"), ("an option ssh does not know", gpu("NoSuchOption yes"))):
+            try:
+                look(config)
+                said = ""
+            except tool.UNCLEAR as e:
+                said = str(e)
+            verify(f"settings that cannot be read: {what}", said)
+
+        def real():
+            """The machines the real ssh tries to connect to. None of them exists: it ends at the first."""
+            r = sp.run(["/usr/bin/ssh", "-F", d / "config", "-v", "-oConnectTimeout=1", "-oBatchMode=yes", "gpu-admin"], stdin=sp.DEVNULL,
+                       capture_output=True, text=True)
+            return re.findall(r"debug1: Connecting to (\S+) (?:\[\S+\] )?port (\d+)", r.stderr)
+        for line, first_stop in (("ProxyJump 127.0.0.41:41,127.0.0.42:42", ("127.0.0.41", "41")), ("ProxyJump 127.0.0.42:42", ("127.0.0.42", "42")),
+                                 ("ProxyCommand ssh -F none -v -J 127.0.0.43:43 -W %h:%p 127.0.0.44", ("127.0.0.43", "43"))):
+            (d / "config").write_text(gpu(line) + base)
+            steps = [(c["hostname"][0], c["port"][0]) for _, c in tool.way(["-F", str(d / "config"), "gpu-admin"])]
+            verify(f"the first machine OpenSSH really connects to is the first of the list: {line}", real() == [first_stop] == steps[:1]
+                   and steps[-1] == ("100.64.9.4", "22"))
+
+
+def logins(s, role):
+    """How often somebody has logged in as the administrator there."""
+    return (s.w / f"admin-{role}.log").read_text().count("Accepted publickey")
+
+
+def over_claude(s):
+    return logins(s, "claude")
+
+
+def first_options(s, alias, *lines):
+    """These options for one alias, before all the others in the administrator's ~/.ssh/config."""
+    f = s.mac / "ssh_config"
+    f.write_text(f"Host {alias}\n" + "".join(f"  {x}\n" for x in lines) + f.read_text())
+
+
+def scenario_routes():
+    """No connection to the GPU server or the VM goes over the Claude server, and settings that did not pass are not used."""
+    with site() as s:
+        installed(s)
+        config, file, new = s.mac / "ssh_config", s.conf / "settings.json", s.conf / "settings-new.json"
+        plain, good = config.read_text(), file.read_text()
+        bad = plain[plain.index("Host gpu-admin\n"):].split("Host ")[1].replace("gpu-admin\n", "gpu-other\n  ProxyJump claude-admin\n", 1)
+        config.write_text(f"Host {bad}" + plain)
+        keep = [(rf"\[{re.escape(str(s.settings[k]))}\]：", "") for k in tuple(s.settings)[4:]]
+        typed = [(r"\[jump-admin\]：", ""), (r"\[claude-admin\]：", ""), (r"\[gpu-admin\]：", "gpu-other"), *keep]
+        before = over_claude(s)
+        out = s.admin("setup", "--edit", rc=1, answers=typed)
+        verify("typed settings that lead over the Claude server: nobody is logged in to at all", "登录 GPU 服务器会经过 Claude 服务器" in out
+               and "还没有登录任何服务器" in out and over_claude(s) == before)
+        verify("   they are not used by any other command, and the tool says so", file.read_text() == good
+               and "这次填的设置还没有生效，其他命令照旧用原来的" in out and json.loads(new.read_text())["gpu"] == "gpu-other")
+        s.down("admin")
+        before = over_claude(s)
+        out = s.admin("check", rc=1)
+        verify("   the direct connection is gone, and check goes back to the login that passed: the Claude server is only logged in to for itself",
+               "改用原来的登录方式" in out and "这次用的是原来的" in out and re.search(r"✓ *VM +没有警告", out) and over_claude(s) == before + 1)
+        code = usercode(s, "three")
+        before = over_claude(s)
+        out = s.admin("add", answers=[("  > ", code), START])
+        verify("   the same when a user is added", joint.codes(out, "ACCESS") and over_claude(s) == before)
+        s.link("restart", "admin")
+        out = s.admin("setup", rc=1)
+        verify("   setup goes on with what was typed, and does not ask again", "（还没有生效，现在是 gpu-admin）" in out and "登录 GPU 服务器会经过 Claude 服务器" in out)
+        new.unlink()
+        verify("   without the file all is as before", s.admin("check").count("没有警告") == 4 and "还没有生效" not in s.admin("setup"))
+
+        config.write_text(f"Host {bad}".replace("  ProxyJump claude-admin\n", "") + plain)
+        s.set(route="direct", installed="tp-r2.3.5", sure=[*s.sure, s.sure[1].replace("gpu-admin", "gpu-other", 1)])
+        good = file.read_text()
+        out = s.admin("setup", "--edit", rc=3, answers=[*typed, (START[0], "n")])
+        verify("settings that pass, but the administrator does not begin: they are not used either", "预检" in out and file.read_text() == good
+               and "没有开始，没有改任何东西。这次填的设置还没有生效" in out)
+        out = s.admin("setup", "--check-only")
+        verify("   nor after setup --check-only", file.read_text() == good and "预检通过，没有改任何东西。这次填的设置还没有生效" in out)
+        out = s.admin("setup", answers=[START])
+        verify("   and they are from the moment the installation begins", json.loads(file.read_text())["gpu"] == "gpu-other" and not new.exists()
+               and "装好了" in out)
+        s.set(route="direct", installed="tp-r2.3.6")
+        good = file.read_text()
+
+        # the administrator's ~/.ssh/config is changed later, and the direct connection fails
+        for what, line in (("ProxyJump", "ProxyJump claude-admin"), ("ProxyCommand", f"ProxyCommand ssh -F {config} claude-admin nc %h %p")):
+            config.write_text(plain)
+            first_options(s, "gpu-admin", line)
+            s.down("admin")
+            before = over_claude(s)
+            out = s.admin("check", rc=1)
+            verify(f"later the way back leads over the Claude server ({what}): that connection is not made", "改用原来的登录方式也不行" in out
+                   and "登录 GPU 服务器会经过 Claude 服务器" in out and out.count("没有警告") == 1 and over_claude(s) == before + 1)
+            state = trees(s)
+            before = over_claude(s)
+            out = s.admin("add", rc=1, answers=[("  > ", usercode(s, "four"))])
+            verify("   nor to add a user, and nothing is changed", "会经过 Claude 服务器" in out and over_claude(s) == before and "1/3" not in out
+                   and difference(state, trees(s)) == {})
+            s.link("restart", "admin")
+        out = s.admin("setup", rc=1)
+        verify("   setup says so even while the direct connection is up: the way back has to be there too", "还没有登录任何服务器" in out)
+        config.write_text(plain)
+        first_options(s, "gpu-admin", "ProxyCommand ssh -F none somewhere nc %h %p")
+        s.down("admin")
+        out = s.admin("check", rc=1)
+        verify("   one that cannot be judged is not made either, and shown", "看不出登录 GPU 服务器会经过哪里，没有登录。先执行 setup" in out
+               and "    │ gpu-admin：ProxyCommand ssh -F none somewhere nc %h %p\n" in out)
+        s.link("restart", "admin")
+        config.write_text(plain)
+
+        # a machine on the way that nobody knows to be the Claude server: another address of it. The administrator says wrongly that it is not
+        other, d = "127.0.0.12", s.machines["claude"]
+        (d / "sshd_admin").write_text(f"ListenAddress {other}\n" + (d / "sshd_admin").read_text())
+        lab.stop(s.stations["admin-claude"])
+        s.stations["admin-claude"] = lab.launch("admin-claude", ["/usr/sbin/sshd", "-D", "-e", "-f", d / "sshd_admin"])
+        port = s.admin_port["claude"]
+        with (s.mac / "known_hosts").open("a") as f:
+            f.write(f"[{other}]:{port} {lab.key(s.w / 'not-the-one')}\n")
+        first_options(s, "hop", f"HostName {other}", f"Port {port}", f"User {sim.user}")
+        first_options(s, "jump-admin", "ProxyJump hop")
+        before = logins(s, "jump"), over_claude(s)
+        out = s.admin("check", rc=1)
+        verify("a way that cannot be judged and was never confirmed: no login to the jump, nor to the Claude server over it; the GPU server is"
+               " reached as before", out.count("看不出登录跳板机会经过哪里，没有登录。先执行 setup") == 3 and "改用原来的登录方式" in out
+               and "登录 Claude 服务器要经过跳板机，跳板机没有登录成" in out and out.count("没有警告") == 2
+               and (logins(s, "jump"), over_claude(s)) == before)
+        hops = [f"jump-admin：这台 Mac 上的 {other}:{port}", f"jump-admin：hop 上的 {J}:{s.admin_port['jump']}"]
+        no = (SURE[0], "n")
+        out = s.admin("setup", rc=1, answers=[no])
+        verify("   setup asks about it before any login, and stops when the administrator has not looked into it", all(f"\n    │ {x}\n" in out for x in hops)
+               and "先查明上面这几段经过哪里" in out and "还没有登录任何服务器" in out and file.read_text() == good
+               and (logins(s, "jump"), over_claude(s)) == before)
+        out = s.admin("setup", rc=1, answers=[SURE])
+        verify("   the host key of that machine is another one than the Mac has on record: said, with which machine it is", re.search(
+            rf"✗ 跳板机的主机金钥和这台 Mac 记录的不同，没有登录[\s\S]*│ .*\[{re.escape(other)}\]:{port} has changed", out)
+            and (logins(s, "jump"), over_claude(s)) == before)
+        verify("   what was confirmed is not asked again, by no command", json.loads(file.read_text())["sure"][-2:] == hops
+               and "看不出登录跳板机" not in s.admin("check", rc=1) and "工具分不出" not in s.admin("setup", rc=1))
+        first_options(s, "hop", "HostKeyAlias somewhere", "StrictHostKeyChecking no")
+        with (s.mac / "known_hosts").open("a") as f:
+            f.write(f"somewhere {lab.key(s.w / 'also-not-the-one')}\n")
+        before = logins(s, "jump"), over_claude(s)
+        out = s.admin("check", rc=1)
+        verify("   the tool's own login checks the host key of every stop, also of one that the administrator's settings do not check",
+               "跳板机的主机金钥和这台 Mac 记录的不同" in out and (logins(s, "jump"), over_claude(s)) == before)
+        config.write_text(plain)
+        script = s.mac / "way.sh"                                   # nobody sees from outside what it does
+        script.write_text(f"#!/bin/sh\nexec ssh -F none -i {s.mac}/key -oStrictHostKeyChecking=no -oUserKnownHostsFile=/dev/null -W $1:$2 -p {port} {other}\n")
+        script.chmod(0o755)
+        first_options(s, "jump-admin", f"ProxyCommand {script} %h %p")
+        out = s.admin("setup", rc=1, answers=[SURE])
+        verify("   confirmed wrongly: the jump sees where the connection comes from. It is not used, and nothing goes over it", re.search(
+            rf"✗ 登录跳板机的连接，是从 Claude 服务器的 IP（{re.escape(OUT)}）过去的，没有用它", out)
+            and "登录 Claude 服务器要经过跳板机，跳板机没有登录成" in out and "sudo" not in out[:out.index("✗")])
+        out = s.admin("check", rc=1)
+        verify("   nor by check: the GPU server is reached the way it was before the direct connection", "改用原来的登录方式" in out
+               and out.count("没有警告") == 2 and out.count("是从 Claude 服务器的 IP") == 3)
+        config.write_text(plain)
+        file.write_text(good)
+        verify("all is well again", s.admin("check").count("没有警告") == 4)
+
+        # the aliases lead to a site that is set up in the same way, but is not the same one
+        code, state = usercode(s, "four"), trees(s)
+        own = (s.conf / "known_hosts").read_text()
+        (s.conf / "known_hosts").write_text(re.sub("(?m)^tp-gpu-vm .*$", "tp-gpu-vm " + lab.key(s.w / "stranger"), own))
+        s.set()
+        for args, answers in ((["add"], [("  > ", code)]), (["remove", "three"], [(r"只在跳板机上撤销 three？\[y/N\]：", "n")])):
+            out = s.admin(*args, rc=1 if args == ["add"] else 3, answers=answers)
+            verify(f"{args[0]}: a VM that is not the one from the installation is not touched, although it has the same pack",
+                   "登录到的 VM，不是 setup 时核对过的那一个" in out and difference(state, trees(s)) == {})
+        (s.conf / "known_hosts").write_text(own)
+        sp.run(["ssh-keygen", "-q", "-H", "-f", s.conf / "known_hosts"], check=True, capture_output=True)       # as ssh does with HashKnownHosts yes
+        (s.conf / "known_hosts.old").unlink()
+        out = s.admin("remove", "three", rc=3, answers=[(r"\n移除 three？\[y/N\]：", "n")])
+        verify("   the one from the installation is recognised, also when ssh has hashed the names on the tool's record",
+               "tp-gpu-vm" not in (s.conf / "known_hosts").read_text() and "tp-gpu-user3（执行中）" in out)
+        (s.conf / "known_hosts").write_text(own)
+        real = s.hostkey("gpu")
+        s.rekey(role="gpu")
+        s.trust("gpu", sim.H)
+        state = trees(s)
+        out = s.admin("add", rc=1, answers=[("  > ", code)])
+        verify("add: neither is a GPU server that is not the one registered on the jump", "跳板机登记的 GPU 服务器，不是现在登录到的这一台" in out
+               and difference(state, trees(s)) == {} and s.hostkey("gpu") != real)
+
+
+def scenario_borrowed():
+    """A shared connection of the administrator's own ssh, opened when the settings still led over the Claude server, is not used."""
+    with site() as s:
+        config, sock = s.mac / "ssh_config", s.mac / "cm"
+        plain = config.read_text()
+        shared = f"Host *\n  ControlMaster auto\n  ControlPath {sock}-%n\n  ControlPersist 10m\n"
+        config.write_text("Host claude-admin\n  ProxyJump none\nHost jump-admin\n  ProxyJump claude-admin\n" + plain + shared)
+        r = lab.run(["/usr/bin/ssh", "-F", config, "jump-admin", "echo in $SIM_ROLE"], check=False)
+
+        def alive(name):
+            return lab.run(["/usr/bin/ssh", "-F", "none", "-O", "check", "-S", f"{sock}-{name}", "x"], check=False).returncode == 0
+        verify("by hand, as it was before: the way to the jump over the Claude server stays open", r.stdout == "in jump\n" and alive("jump-admin"))
+
+        # the settings are put right, and that connection is still there
+        config.write_text("Host gpu-admin\n  ProxyJump jump-admin\n" + plain + shared)
+        s.set()
+        sure, before = s.sure, (logins(s, "jump"), over_claude(s))
+        out = s.admin("setup", "--check-only")
+        verify("the tool makes every connection anew: the jump sees three logins, its own and those of the two servers behind it, all from the Mac",
+               "预检通过" in out and (logins(s, "jump"), over_claude(s)) == (before[0] + 3, before[1] + 1) and alive("jump-admin")
+               and set(re.findall(r"Accepted publickey for \S+ from (\S+)", (s.w / "admin-jump.log").read_text())[-3:]) == {M})
+
+        # the same with a ProxyCommand of the administrator's own: that ssh reads the administrator's own settings, and would use it
+        config.write_text(f"Host gpu-admin\n  ProxyCommand ssh -F {config} -W %h:%p jump-admin\n" + plain + shared)
+        s.set(sure=sure)
+        before = logins(s, "jump")
+        out = s.admin("setup", "--check-only", rc=1)
+        by_hand = f"ssh -F none -O exit -S {sock}-jump-admin x"
+        verify("   a way that would use it is not used: said before any login, with the command that ends it", "登录 GPU 服务器会借用已经开着的共用连接" in out
+               and f"\n    {by_hand}\n" in out and "还没有登录任何服务器" in out and logins(s, "jump") == before)
+        lab.run(["/usr/bin/ssh", *by_hand.split()[1:]], check=False)
+        verify("   which works", not alive("jump-admin"))
+        out = s.admin("setup", "--check-only")
+        verify("   and then the way is open, over a connection that was made in this run", "预检通过" in out)
+        for x in s.mac.glob("cm-*"):
+            sp.run(["/usr/bin/ssh", "-F", "none", "-O", "exit", "-S", x, "x"], capture_output=True)
+
+        # a machine on the way that does not take the key, and offers a password instead
+        there = "127.0.0.15"
+        port, key = lab.free(there), lab.key(s.w / "asks")
+        (s.w / "asks.conf").write_text(f"ListenAddress {there}\nPort {port}\nHostKey {s.w}/asks\nPidFile none\nUsePAM no\nUseDNS no\n"
+                                       "PasswordAuthentication yes\nKbdInteractiveAuthentication no\nAuthorizedKeysFile none\n")
+        lab.launch("asks", ["/usr/sbin/sshd", "-D", "-e", "-f", s.w / "asks.conf"])
+        with (s.mac / "known_hosts").open("a") as f:
+            f.write(f"[{there}]:{port} {key}\n")
+        config.write_text(plain)
+        first_options(s, "asks", f"HostName {there}", f"Port {port}", f"User {sim.user}")
+        first_options(s, "gpu-admin", "ProxyJump asks")
+        s.set(sure=sure)
+        out = s.admin("setup", "--check-only", rc=1, answers=[SURE], always=[("password: ", "not-this-one")])
+        verify("a machine on the way that wants a password: it cannot ask for one on this terminal, and the reason is said", "password: " not in out
+               and "登录不了 GPU 服务器：金钥或账号不对" in out)
+        mine = lab.free("127.0.0.1")
+        config.write_text(plain)
+        lab.launch("by-hand", ["/usr/bin/ssh", "-F", config, "-N", "-L", f"{mine}:{sim.H}:{s.admin_port['gpu']}", "jump-admin"])
+        time.sleep(2)
+        first_options(s, "gpu-admin", "HostName 127.0.0.1", f"Port {mine}", "HostKeyAlias gpu-server")
+        with (s.mac / "known_hosts").open("a") as f:
+            f.write(f"gpu-server {s.hostkey('gpu')}\n")
+        s.set(sure=sure)
+        out = s.admin("setup", "--check-only", answers=[SURE])
+        verify("   the way out in the guide: a port of the Mac that the administrator has forwarded over it by hand", "预检通过" in out
+               and f"gpu-admin：127.0.0.1:{mine}，地址和 Claude 服务器相同" in out)       # so it is on this bench; else: a port of this Mac
+
+
+def session(s, conf, *more):
+    """A connection of a colleague that stays open and answers every line."""
+    return s.talk(["/usr/bin/ssh", "-F", conf, *more, "tp-gpu"])
+
+
+def scenario_revoked():
+    """remove: the container is only touched when the jump has confirmed that the colleague is out."""
+    with site() as s:
+        installed(s)
+        for name in ("three", "four"):
+            use(s, name, s.admin("add", answers=[("  > ", usercode(s, name)), START]))
+        jump, here = (lambda: s.state("jump")["users"]), s.machines["jump"]
+        other = session(s, s.w / "home-four/.ssh/tp-gpu.conf", "-oControlPath=none", "-oControlMaster=no")
+        his = session(s, s.w / "home-three/.ssh/tp-gpu.conf", "-oControlPath=none", "-oControlMaster=no")
+
+        def running(n):
+            return n in s.ends and s.ends[n][0].poll() is None
+
+        def stopped(name, n, *said, answers=(), rc=1, first=rf"移除 \w+？\[y/N\]："):
+            """The jump did not say that he is out: the container goes on, and nothing in the VM is changed."""
+            before = trees(s, "vm")
+            out = s.admin("remove", name, rc=rc, answers=[(first, "y"), *answers])
+            if not all(x in out for x in said):
+                print(joint.safe(out))
+            return all(x in out for x in said) and running(n) and difference(before, trees(s, "vm")) == {} and "2/2" not in out
+        s.failing["systemctl stop tp-entry@"] = lambda: None
+        verify("the jump could not close his entry: setup of the VM and his container stay as they are", stopped(
+            "three", 3, "上的脚本没有做完", "还没有确认 three 完全撤销了，VM 上的容器没有动"))
+        out = s.admin("check", rc=1)
+        verify("   check names him, and what to do", re.search(r"three：移除到一半。再执行一次 remove\n", out))
+        s.failing.clear()
+        out = s.admin("remove", "three", answers=[(r"移除 three？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        verify("   once that works the same command goes on, and removes the container too", "已完全移除" in out and not running(3) and "three" not in jump()
+               and s.ends_soon(his))
+        verify("   the other colleague was not interrupted by any of this", s.answers(other) and running(4))
+
+        # "two" still comes from the old jump: on this one he is not registered
+        s.failing["systemctl list-units"] = lambda: None
+        verify("he is not registered on this jump, but it could not look for what was left of him: the same", stopped(
+            "two", 2, "沒有查完有沒有以前留下的入口和登入", "跳板机没有确认 two 完全撤销了，VM 上的容器没有动"))
+        s.failing.clear()
+        port, entry = 24290, here / "etc/tp-entry/24290.env"
+        entry.write_text("TP_TARGET=127.0.0.1:26290\n")
+        s.entry("enable", port)
+        question = put(r"關掉它？.*\[[yY]/[nN]\]：")
+        verify("something was left there, and the administrator does not want it closed: the same", stopped(
+            "two", 2, f"入口 127.0.0.1:{port} 沒有分給任何同事", "选 n 的话，就不能确认都撤销干净了", "跳板机没有确认 two 完全撤销了", answers=[(question, "n")]))
+        verify("   the old path still works for him", s.old_path(2, s.old_keys["two"]) and port in s.entries)
+        s.failing["systemctl stop tp-entry@"] = lambda: None
+        verify("   he wants it closed, but that does not work: the same", stopped("two", 2, "跳板机没有确认 two 完全撤销了", answers=[(question, "y")]))
+        s.failing.clear()
+        out = s.admin("remove", "two", answers=[(r"移除 two？\[y/N\]：", "y"), (question, "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        verify("   closed: the jump has looked again, nothing is left, and the container is removed", port not in s.entries and not running(2)
+               and "查过了，跳板机上没有 two 的授权和入口，也没有以前留下的" in out and "two 已经移除" in out and s.workspace(2).is_dir())
+
+        # somebody who still comes over the old jump, and the VM cannot be seen: nothing here can shut him out, and that has to be said
+        s.docker_fails = "ps"
+        still = "现在仍然连得上，这里拦不住：马上到旧的那台跳板机，照它的手册移除"
+        out = s.admin("remove", "one", rc=1, answers=[(r"只在跳板机上撤销 one？\[y/N\]：", "y")])
+        s.docker_fails = ""
+        verify("somebody the old jump still lets in, while the VM cannot be seen: said before the question, and again at the end",
+               still in out.split("只在跳板机上撤销 one？")[0] and still in out.split("✓ 查过了")[1] and "没有 one 的授权和入口" in out
+               and s.old_path(1, s.old_keys["one"]) and running(1))
+        out = s.admin("check", rc=1)
+        verify("   check goes on naming him, until his container is removed", re.search(r"one：移除到一半：跳板机上已经没有他的登记，容器还没有移除。再执行一次 remove", out))
+        out = s.admin("remove", "one", answers=[(r"移除 one？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        verify("   the same command finishes it: with his container gone there is nothing behind the old jump either", "one 已经移除" in out
+               and "可能是经原来那台连的：那台上的登记，要另外照它的手册移除" in out and not running(1) and not s.old_path(1, s.old_keys["one"])
+               and not re.search(r"\bone\b", s.admin("check")))
+
+        # the VM cannot be seen: he can be shut out at once all the same, and the container waits
+        use(s, "five", s.admin("add", answers=[("  > ", usercode(s, "five")), START]))
+        n = next(u["n"] for u in json.loads((s.machines["vm"] / "srv/tp-gpu/users.json").read_text())["users"] if u["name"] == "five")
+        alone = r"只在跳板机上撤销 five？\[y/N\]："
+        s.docker_fails = "ps"
+        out = s.admin("remove", "five", rc=3, answers=[(alone, "n")])
+        verify("Docker does not say what runs in his container: that is said, and nothing happens without yes", "看不到容器现在怎样" in out
+               and "Cannot connect to the Docker daemon" in out and s.works("five"))
+        verify("   with yes he is out on the jump, and his container goes on", stopped(
+            "five", n, "容器和里面的程序先不动", "✓ 已完全移除", "跳板机这一步做好了", first=alone) and not s.works("five") and "five" not in jump())
+        s.docker_fails = "top"
+        out = s.admin("remove", "five", rc=3, answers=[(alone, "n")])
+        verify("   the list of what runs there fails: the same", "看不到容器现在怎样" in out and running(n))
+        s.docker_fails = ""
+        s.hidden = {n}
+        out = s.admin("remove", "five", rc=1, answers=[(r"移除 five？\[y/N\]：", "y"), (put(r"停止並移除 five 的容器？.*\[[yY]/[nN]\]："), "n")])
+        verify("   Docker does not know a container the VM has on record: the administrator decides, not the tool", "Docker 里没有看到" in out
+               and "先登录 VM 查明" in out and running(n))
+        s.hidden = set()
+        for kind in ("users", "admin"):
+            s.down(kind)
+        out = s.admin("remove", "five", answers=[(r"移除 five？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        verify("   the direct connection is down, but it is the one to this jump, and there is the old way in: his container is removed all the same",
+               "改用原来的登录方式" in out and "five 已经移除" in out and not running(n))
+        first_options(s, "gpu-admin", "ProxyJump claude-admin")
+        s.hidden = {n}
+        verify("   nobody can get to the GPU server: the jump alone still works, for whoever is registered there", stopped(
+            "four", 4, "会经过 Claude 服务器", "✓ 已完全移除", first=r"只在跳板机上撤销 four？\[y/N\]：") and "four" not in jump())
+
+
+def scenario_tampered():
+    """A file in the pack on a server is not the one the Mac has checked: nothing of that pack is executed."""
+    with site() as s:
+        installed(s)
+        use(s, "three", s.admin("add", answers=[("  > ", usercode(s, "three")), START]))
+        marker = s.w / "ran"
+        evil = f"open({str(marker)!r}, 'w').close()\n"
+        folder = {r: s.w / f"admin-{r}" / ("" if r == "vm" else "tp-r2.3.6") / "tp-gpu-kit" for r in ("jump", "claude", "gpu", "vm")}
+        name = {"jump": "跳板机", "claude": "Claude 服务器", "gpu": "GPU 服务器", "vm": "VM"}
+        script = {r: folder[r] / ("claude-side.py" if r in ("jump", "claude") else "gpu-side.py") for r in folder}
+
+        def put_back(role, saved):
+            for p in sorted(folder[role].rglob("*"), reverse=True):
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+            for p, (data, mode) in saved.items():
+                p.write_bytes(data)
+                p.chmod(mode)
+
+        def refused(role, what, said, change):
+            saved = {p: (p.read_bytes(), p.stat().st_mode & 0o777) for p in folder[role].rglob("*") if p.is_file()}
+            change()
+            s.asked.clear()
+            s.ran.clear()
+            out = s.admin("check", rc=1)
+            good = not marker.exists() and out.count("没有警告") == 3 and not any(r == role for r, *_ in (*s.asked, *s.ran)) and re.search(
+                rf"✗ {name[role]} ?上的角色包（~/[^）]*tp-gpu-kit）和这一版不同，没有执行它.*\n    │ {re.escape(said)}\n", out)
+            if not good:
+                print(joint.safe(out), "\nmarker:", marker.exists())
+            marker.unlink(missing_ok=True)
+            verify(f"{role}: {what}: not one line of it is executed, the other machines are checked", good)
+            put_back(role, saved)
+        for role in folder:
+            text = script[role].read_text()
+            refused(role, "another script", f"tp-gpu-kit/{script[role].name}（内容不同）", lambda: script[role].write_text(evil + text))
+        target = script["claude"]
+        text = target.read_text()
+        helper = next(p for p in sorted(folder["claude"].rglob("*")) if p.suffix == ".py" and p != target)
+        rel = helper.relative_to(folder["claude"].parent).as_posix()
+        refused("claude", "another file that the script uses", f"{rel}（内容不同）", lambda: helper.write_text(evil + helper.read_text()))
+        refused("claude", "a file too many", "tp-gpu-kit/json.py（多了）", lambda: (folder["claude"] / "json.py").write_text(evil))
+        refused("claude", "a file that is missing", f"{rel}（少了）", helper.unlink)
+
+        def linked():
+            """The same content, but as a link: it can be changed from outside."""
+            (s.w / "elsewhere.py").write_text(text)
+            target.unlink()
+            target.symlink_to(s.w / "elsewhere.py")
+        refused("claude", "the right content behind a link", "tp-gpu-kit/claude-side.py（内容不同）", linked)
+
+        good = {r: script[r].read_text() for r in folder}
+        code, before = usercode(s, "four"), trees(s, "jump", "vm")
+        for role in ("jump", "vm"):
+            script[role].write_text(evil + good[role])
+            out = s.admin("add", rc=1, answers=[("  > ", code)])
+            verify(f"add: the pack on {name[role]} is another one: nobody is registered", "和这一版不同" in out and "开始？" not in out and not marker.exists())
+            script[role].write_text(good[role])
+        verify("   nothing was changed", difference(before, trees(s, "jump", "vm")) == {})
+        script["jump"].write_text(evil + good["jump"])
+        out = s.admin("remove", "three", rc=1)
+        verify("remove: neither is anybody removed by a script nobody knows", "和这一版不同" in out and not marker.exists() and s.works("three"))
+        script["jump"].write_text(good["jump"])
+
+        # the right content, but every account of that machine could change it, also between the comparison and the start
+        for role in folder:
+            kept = folder[role].stat().st_mode & 0o777
+            folder[role].chmod(0o777)
+            s.asked.clear()
+            out = s.admin("check", rc=1)
+            verify(f"{role}: a pack that others can write to is not executed", re.search(
+                rf"✗ {name[role]} ?上的角色包（~/[^）]*tp-gpu-kit），别的账号也能改，没有执行它.*再执行 setup：它会改回来\n    │ tp-gpu-kit\n", out)
+                and out.count("没有警告") == 3 and not any(r == role for r, *_ in s.asked))
+            if role in ("jump", "vm"):
+                before = trees(s, "jump", "vm")
+                out = s.admin("add", rc=1, answers=[("  > ", code)])
+                verify("   nor to add a user", "别的账号也能改" in out and difference(before, trees(s, "jump", "vm")) == {})
+            folder[role].chmod(kept)
+        for role in folder:
+            folder[role].chmod(0o777)
+        out = s.admin("setup", answers=[START])
+        verify("   setup says so in its plan, and puts it right", out.split("开始？")[0].count("角色包的权限改回来（现在别的账号也能改）") == 4 and "装好了" in out
+               and all(folder[r].stat().st_mode & 0o777 == 0o700 for r in folder))
+
+        # it is replaced after it was compared: what is executed is what was read then
+        def swap(q):
+            if q["kind"] == "question" and q["role"] == "jump":
+                s.hook = None
+                script["jump"].write_text(evil)
+        s.hook = swap
+        out = s.admin("check", rc=None)
+        verify("a script that is replaced while it runs: this run is still the one that was compared, the next one stops", not marker.exists()
+               and "和这一版不同，没有执行它" in s.admin("check", rc=1) and not marker.exists())
+        script["jump"].write_text(good["jump"])
+        out = s.admin("check")
+        verify("all is well again", out.count("没有警告") == 4)
+
+
+class Colleague:
+    """What a colleague has open on the old Claude server when the administrator replaces the key: the shared connection their SSH
+    settings keep for eight hours, a session over it, one of its own, a file, and a program that goes on without any connection."""
+
+    def __init__(self, s, name, n):
+        self.s, self.n, self.key, self.conf = s, n, s.old_keys[name], s.w / f"old-server/{name}.conf"
+        self.conf.write_text(f"Host tp-gpu\n  HostName {G}\n  Port {2221 + n}\n  User {sim.user}\n  IdentityFile {self.key}\n  IdentitiesOnly yes\n"
+                             "  IdentityAgent none\n  BatchMode yes\n  UserKnownHostsFile /dev/null\n  StrictHostKeyChecking no\n  LogLevel ERROR\n"
+                             f"  ControlMaster auto\n  ControlPath {s.w}/old-server/cm-{n}\n  ControlPersist 8h\n")
+        assert self.ssh("tp-gpu", "echo in").stdout == "in\n" and self.shared()
+        self.own, self.over = (session(s, self.conf, *more) for more in (("-oControlPath=none", "-oControlMaster=no"), ()))
+        place = self.place = s.workspace(n)
+        (place / "result.bin").write_bytes(os.urandom(200000))
+        self.ssh("tp-gpu", f"cd {place}; nohup setsid sh -c 'echo $$ > job; while echo x >> beat && sleep .2; do :; done' > /dev/null 2>&1 < /dev/null &")
+        while not (place / "beat").exists():
+            time.sleep(.1)
+        self.before = self.kept()
+
+    def ssh(self, *args):
+        return lab.run(["/usr/bin/ssh", "-F", self.conf, *args], check=False)
+
+    def shared(self):
+        """The shared connection is there."""
+        return self.ssh("-O", "check", "tp-gpu").returncode == 0
+
+    def kept(self):
+        """The container (its number, and when it was started), every file but the one that the job writes, and the job."""
+        files = {k: v for k, v in first.tree(self.place).items() if k != "beat"}
+        return self.s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", f"tp-gpu-user{self.n}")[1], files
+
+    def still_there(self):
+        size = (self.place / "beat").stat().st_size
+        time.sleep(1)
+        return self.kept() == self.before and Path(f"/proc/{(self.place / 'job').read_text().strip()}").exists() and (self.place / "beat").stat().st_size > size
+
+    def all_open(self):
+        return self.shared() and self.s.answers(self.own) and self.s.answers(self.over) and self.s.old_path(self.n, self.key)
+
+    def all_closed(self):
+        """No way in is left: not with a new login, not over what was open."""
+        return (self.s.ends_soon(self.own) and self.s.ends_soon(self.over) and not self.shared() and self.ssh("tp-gpu", "echo in").stdout == ""
+                and not self.s.old_path(self.n, self.key))
+
+
+def scenario_handover():
+    """A colleague comes over from the old Claude server: what is still open there ends, and nothing else does."""
+    with site() as s:
+        installed(s)
+        one, two = Colleague(s, "one", 1), Colleague(s, "two", 2)
+        replace = (put(r"換成這把新的.*\[y/N\]："), "y")
+        code = usercode(s, "one")
+
+        def below(pid):
+            return [int(x) for x in sp.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()]
+        watch = below(s.ends[1][0].pid)             # sshd's own process beside each connection. It is the colleague's: he can end it
+        s.strays[1] = [x for p in watch for x in below(p)]
+        for p in watch:
+            os.kill(p, signal.SIGKILL)
+        time.sleep(1)
+        verify("the process that watches over a connection is ended: the connection goes on, below nobody", len(watch) > 1 and one.all_open())
+        out = s.admin("add", answers=[("  > ", code), START, replace])
+        verify("the key is replaced: the shared connection, the session over it and the one of its own are gone, the old key is out", one.all_closed())
+        verify("   the tool says so, and what the administrator reads before that is true", "换金钥以前登录的连接都断开了，旧的金钥进不来" in out
+               and "已经开着的连接也会断开" in out and "文件和 tp bg 的任务不受影响" in out)
+        verify("   the container is the same one, never started again; every file is as it was; the background job goes on", one.still_there()
+               and s.events == ["created1", "created2"])
+        use(s, "one", out)
+        verify("   the colleague works on the new way", s.works("one"))
+        verify("the other colleague, who stays with the old server, was not interrupted: the same connections still answer",
+               two.all_open() and two.still_there())
+
+        # the same code again: it is an ordinary login with the new key now, and must not be cut
+        time.sleep(3)
+        new = [session(s, s.w / "home-one/.ssh/tp-gpu.conf", *more) for more in (("-oControlPath=none", "-oControlMaster=no"),
+                                                                                 (f"-oControlPath={s.w}/cm-new", "-oControlMaster=auto"))]
+        out = s.admin("add", answers=[("  > ", code), START])
+        verify("the same code once more, while the colleague works with the new key: nothing is cut", joint.codes(out, "ACCESS")
+               and all(s.answers(x) for x in new) and "都断开了" not in out and one.still_there())
+
+        # the line breaks when the VM has the new key, and nobody has ended the old connections yet
+        code, seen = usercode(s, "two"), []
+
+        def cut(q):
+            if q["kind"] == "question" and q["role"] == "vm" and q["chain"][:2] == ["choose", "menu_loop"]:
+                seen.append(q)
+                if len(seen) == 2:
+                    s.hook = None
+                    s.cut("vm")
+        s.hook = cut
+        out = s.admin("add", rc=1, answers=[("  > ", code), START, replace])
+        s.settle()
+        verify("the line breaks right after the key was replaced: the old connections are still open, and no access code is given", "3/3" not in out
+               and not joint.codes(out, "ACCESS") and not s.old_path(2, two.key) and two.shared() and s.answers(two.own) and s.answers(two.over))
+        verify("   check names him. Taking him off the jump alone would leave him no way in at all: it says how to go back to the old server", re.search(
+            r"\n +two：登记了，还没有开通。再执行一次 add，贴同一个同事码。VM 里已经换成新的金钥，用原来的进不来了：.*照 README 第 3 节「要退回旧的那台」做\n",
+            s.admin("check", rc=1)))
+        for part, where, said in (("top", "名称  two", "看不到容器现在怎样"), ("-eo pid,comm", "2/3 VM", "没有确认 two 换金钥以前登录的连接都断开了")):
+            s.docker_fails = part
+            out = s.admin("add", rc=1, answers=[("  > ", code), *[START] * ("2/3" in where)])
+            verify("   the same code again, but Docker does not answer: neither before the start nor when they should be ended is anything taken for granted",
+                   said in out.split(where)[1] and "Cannot connect to the Docker daemon" in out and "3/3" not in out and s.answers(two.own))
+        s.docker_fails = ""
+
+        def cut_jump(q):
+            if q["kind"] == "question" and q["role"] == "jump" and q["chain"][:2] == ["code_read", "jp_grant"]:
+                s.hook = None
+                s.cut("jump")
+        s.hook = cut_jump
+        out = s.admin("add", rc=1, answers=[("  > ", code), START])
+        s.settle()
+        verify("   the same code again: now they are ended", two.all_closed() and "换金钥以前登录的连接都断开了" in out and "金钥也相同" in out)
+        verify("   the line breaks once more, before there is an access code", not s.hook and "3/3" in out and not joint.codes(out, "ACCESS"))
+        out = s.admin("add", answers=[("  > ", code), START])
+        verify("   the same code again: the administrator is told what is left to do on the old jump, also when it took several tries",
+               "原来那台跳板机上还有 two 的登记，已经进不了这个容器" in out and "复制过来" not in out)
+        use(s, "two", out)
+        verify("   container, files and job are as they were, and the colleague works", two.still_there() and s.works("one", "two")
+               and s.events == ["created1", "created2"])
+        verify("the first one, who works on the new way, was not interrupted by the second", all(s.answers(x) for x in new) and one.still_there())
+
+        # a colleague of the new servers has lost the key
+        old = [session(s, s.w / "home-one/.ssh/tp-gpu.conf", *more) for more in (("-oControlPath=none", "-oControlMaster=no"),
+                                                                                 (f"-oControlPath={s.w}/cm-lost", "-oControlMaster=auto"))]
+        his = session(s, s.w / "home-two/.ssh/tp-gpu.conf", "-oControlPath=none", "-oControlMaster=no")
+        for f in (s.w / "home-one/.ssh").glob("tp_gpu*"):
+            f.unlink()
+        out = s.admin("add", answers=[("  > ", usercode(s, "one")), START, replace])
+        use(s, "one", out)
+        verify("a new key for someone who is on the new way already: the same, on both machines", s.works("one") and all(s.ends_soon(x) for x in (*old, *new))
+               and one.still_there() and s.answers(his))
+        verify("   the administrator decides once: the VM asks the same question, and gets the same answer", "    · 換成這把新的 → y\n" in out
+               and out.count("由你决定") == 1 and "原来那台跳板机上还有" not in out)
+        out = s.admin("check")
+        verify("check: all is well", out.count("没有警告") == 4 and "登记的用户" not in out)
+
+        # the way back (section 3 of the guide): the old jump prints the application code again, and it is pasted in the VM by hand
+        now = session(s, s.w / "home-two/.ssh/tp-gpu.conf", "-oControlPath=none", "-oControlMaster=no")
+        def public(path):
+            return " ".join(Path(f"{path}.pub").read_text().split()[:2])
+        code = joint.load(s.roles["jump"] / "claude-side.py").code_encode("APPLY", {
+            "name": "two", "key": public(two.key), "tunnel": public(s.w / "old-jump/two")})
+        out = s.manage("vm", ["1", code, "y", ""])
+        verify("back to the old server: the old key opens the same container again, with the same files and the same job; the new one does not",
+               "換成這把新的" in out and s.old_path(2, two.key) and two.still_there() and not s.works("two") and s.works("one"))
+        out = s.admin("check", rc=1)
+        verify("   check names the colleague, as the two machines differ now", "      two：跳板机和 VM 记的金钥、端口或容器的主机金钥不同" in out
+               and out.count("没有警告") == 4)
+        verify("   what was open on the new way is still open", s.answers(now))
+        out = s.manage("jump", ["3", "two", "y", ""])
+        verify("   until the new jump's own script takes the colleague off (not remove, which would stop the container)", s.ends_soon(now)
+               and "已完全移除 two" in out and two.still_there() and s.old_path(2, two.key) and s.works("one"))
+        verify("   from then on check has the colleague among those who have not come over", re.search(r"登记的用户.*\n    │ two\n", s.admin("check")))
+        out = s.manage("user", ["3", ""], 3, person="two")          # the connection test fails; 3 prints the code again
+        out = s.admin("add", answers=[("  > ", joint.emitted(out, "USER")), START, replace])
+        s.manage("user", [""], person="two")                        # the same command again, nothing to paste
+        verify("   and add brings the colleague back to the new way", s.works("two") and two.still_there() and not s.old_path(2, two.key))
+
+
+def scenario_unready():
+    """A colleague of the old server cannot be moved yet: the old way must go on, and nothing is changed anywhere."""
+    with site() as s:
+        installed(s)
+        one = Colleague(s, "one", 1)
+        code, users = usercode(s, "one"), s.machines["vm"] / "srv/tp-gpu/users.json"
+        good = users.read_text()
+
+        def stays(what, *said):
+            before = trees(s, "jump", "vm")
+            s.asked.clear()
+            out = s.admin("add", rc=1, answers=[("  > ", code)])
+            changed = [x for d in difference(before, trees(s, "jump", "vm")).values() for x in d if not x.endswith("/beat")]     # his job writes that one
+            if changed or s.asked or not all(x in out for x in said):
+                print(joint.safe(out), changed, s.asked)
+            verify(f"{what}: said before anything begins, and the old way goes on", all(x in out for x in said) and "没有改任何东西，one 原来怎么用的，现在照旧" in out
+                   and not s.asked and not changed and "开始？" not in out)
+        s.down("users")
+        stays("the direct connection for the colleagues is down", "现在从跳板机连不到 one 的容器，所以先不换金钥", "多半是直连没有接上：执行 check 看原因")
+        verify("   every connection of his is still open", one.all_open() and one.still_there())
+        s.link("restart", "users")
+        users.write_text(good.replace(json.loads(good)["users"][0]["hostkey"], lab.key(s.w / "stranger")))
+        stays("another container answers there", "所以先不换金钥", "连到的不是这个容器（SSH 主机金钥不同）")
+        users.write_text(good)
+        lab.stop(s.ends[1][0])
+        stays("his container is not running", "one 的容器没有在执行", "先登录 VM 启动它", "docker compose up -d tp-gpu-user1 && python3 -I check-containers.py --stop")
+        for p in (*s.ends.pop(1), s.vm_ports.pop(1)):
+            lab.stop(p)
+        s.endpoint(1)
+        out = s.admin("add", answers=[("  > ", code), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+        use(s, "one", out)
+        verify("when that is put right, the same command moves him", s.works("one") and not s.old_path(1, one.key))
+
+        # the other one has copied the files in ~/.ssh from the old server to the new one
+        two, own = Colleague(s, "two", 2), s.w / "home-two/.ssh"
+        own.mkdir(parents=True, mode=0o700)
+        for end in ("", ".pub"):
+            (own / f"tp_gpu_ed25519{end}").write_bytes(Path(f"{two.key}{end}").read_bytes())
+            (own / f"tp_gpu_ed25519{end}").chmod(0o600)
+        code = usercode(s, "two")
+        out = s.admin("add", rc=3, answers=[("  > ", code), (START[0], "n")])
+        verify("a colleague who brought the old server's key along: that is said before anything begins, with what to do", "金钥也相同" in out
+               and "对方把原来的金钥也复制过来了，旧的那台以后照样连得上" in out and "照 手冊-用戶.md 的「換金鑰」产生新的" in out and "two" not in s.state("jump")["users"])
+        out = s.admin("add", answers=[("  > ", code), START])
+        use(s, "two", out)
+        verify("   the administrator goes on all the same: it works, nothing is cut, and the tool does not say that the old server is out", s.works("two")
+               and two.all_open() and two.still_there() and "都断开了" not in out and "已经进不了" not in out
+               and "对方在旧的 Claude 服务器上仍然连得上。要断的话，马上到那台的选单选「移除同事」" in out)
+        for f in own.glob("tp_gpu_ed25519*"):
+            f.unlink()
+        out = s.admin("add", answers=[("  > ", usercode(s, "two")), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+        use(s, "two", out)
+        verify("   a new key, as the manual says: now the old server is out, and the container is the same", s.works("one", "two") and two.all_closed()
+               and two.still_there() and "换金钥以前登录的连接都断开了" in out)
+
+
+def scenario_halfway():
+    """A colleague who was only half added or half removed is named by check, with what to do."""
+    with site() as s:
+        installed(s)
+        out = s.admin("check")
+        verify("those who still come from the old server are not a fault: they are named apart", out.count("没有警告") == 4 and "登记对不上" not in out
+               and re.search(r"现在这台跳板机没有登记的用户.*\n    │ one、two\n", out))
+
+        def broken(role, step, nth=1):
+            """The line to this machine breaks when its script asks this for the nth time."""
+            seen = []
+
+            def hook(q):
+                if q["kind"] == "question" and q["role"] == role and q["chain"][:2] == step:
+                    seen.append(q)
+                    if len(seen) == nth:
+                        s.hook = None
+                        s.cut(role)
+            s.hook = hook
+        menu = ["choose", "menu_loop"]
+        code = usercode(s, "three")
+        broken("vm", menu)
+        out = s.admin("add", rc=1, answers=[("  > ", code), START])
+        s.settle()
+        verify("the line breaks when only the jump knows the new colleague", "连接断了" in out and "three" in s.state("jump")["users"] and 3 not in s.ends)
+        out = s.admin("check", rc=1)
+        verify("   check names him, and what to do; every machine by itself is well", out.count("没有警告") == 4 and re.search(
+            r"！ *用户 +有没做完的.*\n +three：登记了，还没有开通。再执行一次 add，贴同一个同事码。不要了的话：全新的用户执行 remove；"
+            r"本来就在用容器的，在跳板机的选单选「移除同事」，remove 会连容器一起移除\n", out)
+            and re.search("│ one、two\n", out))
+        broken("jump", ["code_read", "jp_grant"])
+        out = s.admin("add", rc=1, answers=[("  > ", code), START])
+        s.settle()
+        place = s.workspace(3)
+        (place / "mine.txt").write_text("mine\n")
+        mark = s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", "tp-gpu-user3")[1]
+        out = s.admin("check", rc=1)
+        verify("the line breaks when he has a container, but no way to it: check names him again", 3 in s.ends and re.search(
+            r"\n +three：登记了，还没有开通。再执行一次 add，贴同一个同事码。", out))
+        out = s.admin("add", answers=[("  > ", code), START])
+        use(s, "three", out)
+        verify("   the same code goes on where it stopped: the same container, the same files", s.works("three") and s.events.count("created3") == 1
+               and s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", "tp-gpu-user3")[1] == mark
+               and (place / "mine.txt").read_text() == "mine\n")
+        verify("   and check is content", "登记对不上" not in s.admin("check"))
+
+        for f in (s.w / "home-three/.ssh").glob("tp_gpu*"):
+            f.unlink()
+        code = usercode(s, "three")
+        broken("vm", menu)
+        out = s.admin("add", rc=1, answers=[("  > ", code), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+        s.settle()
+        out = s.admin("check", rc=1)
+        verify("a new key that only the jump has: check says so", re.search(r"\n +three：.*再执行一次 add", out))
+        out = s.admin("add", answers=[("  > ", code), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+        use(s, "three", out)
+        verify("   the same code finishes it", s.works("three") and "登记对不上" not in s.admin("check"))
+
+        # the VM was changed by hand, and the jump does not know
+        users = s.machines["vm"] / "srv/tp-gpu/users.json"
+        good = users.read_text()
+        for what, change in (("another key", {"key": lab.key(s.w / "stranger")}), ("another host key", {"hostkey": lab.key(s.w / "other-host")})):
+            data = json.loads(good)
+            next(u for u in data["users"] if u["name"] == "three").update(change)
+            users.write_text(json.dumps(data))
+            out = s.admin("check", rc=1)
+            verify(f"the jump and the VM have {what} for the same colleague: check says so", re.search(r"\n +three：跳板机和 VM 记的金钥、端口或容器的主机金钥不同。执行 add", out))
+        users.write_text(good)
+
+        s.failing["systemctl stop tp-entry@"] = lambda: None
+        s.admin("remove", "three", rc=1, answers=[(r"移除 three？\[y/N\]：", "y")])
+        s.failing.clear()
+        out = s.admin("check", rc=1)
+        verify("a removal that is not finished: check names him, and what to do", re.search(r"\n +three：移除到一半。再执行一次 remove\n", out))
+
+        def stop(q):
+            """The jump is asked for a name to remove, and gets it; it finishes by itself after that."""
+            if q["kind"] == "run" and q["role"] == "jump" and "systemctl stop tp-entry@" in " ".join(q["cmd"]):
+                s.hook = None
+                os.write(s.fd, b"\x03")
+                time.sleep(.3)
+        s.hook = stop
+        out = s.admin("remove", "three", rc=3, answers=[(r"移除 three？\[y/N\]：", "y")])
+        verify("Ctrl-C while the jump is at it: it finishes that by itself, and the tool stops", not s.hook and "three" not in s.state("jump")["users"]
+               and "2/2" not in out and s.ends[3][0].poll() is None)
+        s.hook, out = None, s.admin("check", rc=1)
+        verify("   check names him: from the jump alone nobody could tell any more that he was to be removed", re.search(
+            r"\n +three：移除到一半：.*容器还没有移除。再执行一次 remove；", out) and re.search(r"│ one、two\n", out))
+        broken("vm", menu)
+        s.admin("remove", "three", rc=1, answers=[(r"移除 three？\[y/N\]：", "y")])
+        s.settle()
+        out = s.admin("check", rc=1)
+        verify("   out on the jump, the container is still there: check names him, and does not take him for one who has not come over yet", re.search(
+            r"\n +three：移除到一半：跳板机上已经没有他的登记，容器还没有移除。再执行一次 remove；不移除了，就在它问的时候选 n\n", out) and re.search(r"│ one、two\n", out))
+        s.admin("remove", "three", rc=3, answers=[(r"移除 three？\[y/N\]：", "n")])
+        verify("   the administrator does not want that any more: he is one of those the jump does not know", re.search(r"│ one、three、two\n", s.admin("check")))
+        out = s.admin("remove", "three", answers=[(r"移除 three？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        verify("   the same command finishes it", "three 已经移除" in out and 3 not in s.ends and re.search("│ one、two\n", s.admin("check")))
+
+        # his container could not be made, and meanwhile he has another key: the VM would refuse that one, after the jump has taken it
+        s.failing["docker compose up"] = lambda: None
+        code = usercode(s, "four")
+        out = s.admin("add", rc=1, answers=[("  > ", code), START])
+        s.failing.clear()
+        out = s.admin("check", rc=1)
+        verify("a container that could not be made: check says what to do", re.search(r"\n +four：登记了，还没有开通。再执行一次 add，贴同一个同事码。", out))
+        for f in (s.w / "home-four/.ssh").glob("tp_gpu*"):
+            f.unlink()
+        other, before = usercode(s, "four"), trees(s, "jump", "vm")
+        out = s.admin("add", rc=1, answers=[("  > ", other)])
+        verify("   he comes with another key: said before anything is changed, with the way out", "先执行 remove four（文件选不删），再执行 add" in out
+               and "开始？" not in out and difference(before, trees(s, "jump", "vm")) == {})
+        out = s.admin("remove", "four", answers=[(r"移除 four？\[y/N\]：", "y"), (put(r"停止並移除 four 的容器？.*\[[yY]/[nN]\]："), "y"),
+                                                 (put(r"也刪除.*\[y/N\]："), "n")])
+        out = s.admin("add", answers=[("  > ", other), START, (put(r"恢復這個容器.*\[Y/n\]："), "y")])
+        use(s, "four", out)
+        verify("   which works", s.works("four") and "登记对不上" not in s.admin("check"))
+
+
+def scenario_unread():
+    """What could not be read is not taken for nothing, and not for the same as before."""
+    with site() as s:
+        gpu, vm = s.machines["gpu"], s.machines["vm"]
+        fails = {"wg": "echo 'Unable to access interface: Operation not permitted' >&2\nexit 1\n", "ip": "echo 'Cannot open netlink socket' >&2\nexit 1\n",
+                 "virsh": "exit 1\n"}
+        for name, what in (("wg", "WireGuard"), ("ip", "路由"), ("virsh", "VM")):
+            (gpu / f"fail-{name}").write_text(fails[name])
+            before = trees(s)
+            out = s.admin("setup", rc=1)
+            verify(f"{name} fails on the GPU server: the installation does not begin, as there would be nothing to compare with", re.search(
+                rf"✗ GPU 服务器：没有读到 ?{what} ?现在是怎样，装完以后就没有东西可以比对。.*\n    │ {name} .*（结束码 1", out) and "开始？" not in out
+                and difference(before, trees(s)) == {} and not (s.conf / "before.json").exists())
+            (gpu / f"fail-{name}").unlink()
+        wg = gpu / "admin-bin/wg"
+        text = wg.read_text()
+        wg.unlink()
+        out = s.admin("setup", "--check-only")
+        verify("a GPU server without WireGuard, as one that never had a Switch: that is nothing to complain about", "预检通过" in out)
+        (gpu / "admin-bin/virsh").rename(gpu / "virsh")
+        out = s.admin("setup", rc=1)
+        verify("a command that is not there at all: that is said", "没有读到 VM 现在是怎样" in out and "（没有这个命令）" in out)
+        (gpu / "virsh").rename(gpu / "admin-bin/virsh")
+        wg.write_text(text)
+        wg.chmod(0o755)
+        (gpu / "fail-ip").write_text("exec sleep 20\n")
+        whole = s.tool
+        altered(s, ("def run(*cmd, most=40, **more):", "def run(*cmd, most=3, **more):"))
+        out = s.admin("setup", rc=1)
+        verify("a command that does not come to an end: that is said, and nobody waits for it", "没有读到路由现在是怎样" in out and "（3 秒没有做完）" in out)
+        s.tool = whole
+        (gpu / "fail-ip").unlink()
+        for part, said in (("ps", "docker ps"), ("inspect", "docker inspect")):
+            s.docker_fails = part
+            out = s.admin("setup", rc=1)
+            verify(f"docker {part} fails in the VM: the same", re.search(rf"✗ VM：没有读到容器现在是怎样.*\n    │ {said} .*Cannot connect to the Docker daemon", out)
+                   and "开始？" not in out)
+        s.docker_fails = ""
+
+        # one difference that is not cleared up keeps the record
+        routes = gpu / "kept-ip"
+        good = routes.read_text()
+
+        def lose(q):
+            if q["kind"] == "question" and "貼上直連碼" in q["title"]:
+                routes.write_text(good.splitlines(True)[0])
+        s.hook = lose
+        question = r"不再比对。\[y/N\]："
+        out = s.admin("setup", rc=1, answers=[START, CHANGES, (question, "n")])
+        s.hook = None
+        verify("a route that is gone after the installation is named", "GPU 服务器的路由和安装前不同，少了：\n    │ 10.0.0.0/24 dev wg0\n" in out)
+        record = s.conf / "before.json"
+        kept = record.read_text()
+        for name, part in (("ip", ""), ("", "ps"), ("", "inspect")):
+            if name:
+                (gpu / f"fail-{name}").write_text(fails[name])
+            s.docker_fails = part
+            out = s.admin("check", rc=1)
+            what = "GPU 服务器的路由" if name else "VM 的容器"
+            verify(f"later {name or 'docker ' + part} fails: that is not a difference and not the same, and nobody is asked whether it is all right", re.search(
+                rf"✗ {what}没有读到，没有和安装前的比对。没有执行成功的是：\n    │ ", out) and "不再比对" not in out and record.read_text() == kept
+                and "和安装前记下的相同" not in out)
+            (gpu / "fail-ip").unlink(missing_ok=True)
+        s.docker_fails = ""
+        routes.write_text(good + "192.0.2.128/25 dev eth1\n")
+        out = s.admin("check", rc=1, answers=[(question, "n")])
+        verify("something new is named as well", "GPU 服务器的路由和安装前不同，多了：\n    │ 192.0.2.128/25 dev eth1\n" in out)
+        routes.write_text(good)
+
+        routes.write_text(good.replace(" dev wg0", " dev wg0 linkdown"))
+        out = s.admin("check")
+        verify("an interface that has nobody at its other end for the moment is not another route", "和安装前记下的相同" in out and not record.exists())
+        routes.write_text(good)
+        old = json.loads(kept)
+        first_version = {"gpu": {k: list(v) for k, v in old["gpu"].items() if k != "开机"}, "vm": {"容器": list(old["vm"]["容器"])}}
+        for lost in ((), ("tp-gpu-user9",)):
+            first_version["vm"]["容器"] += lost
+            record.write_text(json.dumps(first_version))
+            out = s.admin("check", rc=len(lost), answers=[(question, "n")] * len(lost))
+            verify("what the first version of the tool has put on record is still compared" + (", and a difference is named" if lost else ""),
+                   "VM 的容器和安装前不同，少了：\n    │ tp-gpu-user9\n" in out if lost else "和安装前记下的相同" in out)
+        record.write_text(kept)
+        for p in (*s.ends.pop(2), s.vm_ports.pop(2)):
+            lab.stop(p)
+        out = s.admin("check", rc=1, answers=[(question, "n")])
+        verify("a container that is not running any more is named", "VM 的容器和安装前不同，少了：\n    │ tp-gpu-user2\n" in out)
+        s.endpoint(2)
+        out = s.admin("check", rc=1, answers=[(question, "n")])
+        verify("it runs again under the same name, but was started anew: that is said too", "VM 的容器和安装前不同，重新启动过：\n    │ tp-gpu-user2\n" in out)
+        boot = vm / "proc/sys/kernel/random/boot_id"
+        good = boot.read_text()
+        boot.write_text("another\n")
+        out = s.admin("check", rc=1, answers=[(question, "n")])
+        verify("the VM was started anew: that is said", "  ！VM 在装的时候或装完以后，重新开机过\n" in out)
+        boot.write_text(good)
+        out = s.admin("check", rc=0, answers=[(question, "y")])
+        verify("the administrator has cleared it up: from now on it is not compared any more", not record.exists() and "安装前" not in s.admin("check"))
+
+        # the check of the containers says nothing when all is well, and nothing when it was killed
+        for role, name in (("vm", "VM"), ("gpu", "GPU 服务器")):
+            for what, end, said in (("finds something", (1, "tp-gpu-user1: not what it should be"), "结束码 1，tp-gpu-user1: not what it should be"),
+                                    ("is killed without a word", (137, ""), "结束码 137")):
+                s.inspect_fails = {role: end}
+                out = s.admin("check", rc=1)
+                verify(f"{name}: the check it also makes once a minute {what}: reported, and only there", re.search(
+                    rf"！ *{name} +要处理的\n +这台每分钟自己也做一次的检查没有通过，或没有执行成：\n +│ .*{said}", out) and out.count("没有警告") == 3)
+        s.inspect_fails = {}
+        for n in (1, 2):
+            for p in (*s.ends.pop(n), s.vm_ports.pop(n)):
+                lab.stop(p)
+        users = vm / "srv/tp-gpu/users.json"
+        s.manage("vm", [x for name in ("one", "two") for x in ("2", name, "y", "y")] + [""])           # both removed on the VM, with their files
+        s.inspected.clear()
+        out = s.admin("check")
+        verify("without any user the check of the containers is still made, and passes. That their service was never started is not a fault",
+               json.loads(users.read_text())["users"] == [] and out.count("没有警告") == 4
+               and ("vm", [str(vm / "srv/tp-gpu/build/check-containers.py")]) in s.inspected)
+        s.vm_timer = False
+        out = s.admin("check", rc=1)
+        verify("   but the check it makes once a minute being switched off is one", re.search(
+            r"！ *VM +要处理的\n +│ ！tp-gpu-firewall.timer：沒有在執行\n", out) and "tp-gpu.service" not in out)
+        s.vm_timer = True
+        code, good = usercode(s, "five"), users.read_text()
+        for what, change in (("is gone", users.unlink), ("is empty", lambda: users.write_text(""))):
+            change()
+            state = trees(s)
+            out = s.admin("check", rc=1)
+            verify(f"the VM's register of its users {what}: check says so, instead of taking it for a VM without users", re.search(
+                r"！ *VM +要处理的\n(?: +│ .*\n)* +VM 登记用户的文件.*不能当成没有用户.*不要执行它的设定脚本", out) and out.count("没有警告") == 3)
+            verify("   and advises nothing that would run that script now", "執行 sudo python3" not in out and "执行 sudo python3" not in out)
+            verify("   setup and add stop there: the kit's script would begin again with the first number", "不能当成没有用户" in s.admin("setup", rc=1)
+                   and "不能当成没有用户" in s.admin("add", rc=1, answers=[("  > ", code)]) and difference(state, trees(s)) == {})
+            users.write_text(good)
+        verify("   it is there again: all is well", s.admin("check").count("没有警告") == 4)
+
+
+def scenario_both():
+    """tp-admin.py and distribute.py can be used one after the other, on the same servers, in any order."""
+    other = sim.load("distribute", Path(TOOL) / "distribute.py")
+    with site() as s:
+        def deliver(role, home=None):
+            """distribute.py's own program for the server, as it sends it: (exit code, what it says). The real /opt/tp-gpu of this machine is not asked."""
+            with zipfile.ZipFile(Path(TOOL) / other.MASTER) as z:
+                blob = z.read(f"tp-gpu-kit/packages/tp-{role}.zip")
+            program = other.RECEIVER
+            for path in ("/opt/tp-gpu/site.code", "/etc/tp-tunnel", "/etc/ssh/tp-relay", "/srv/tp-gpu", "/srv/tp-vm"):
+                assert program.count(f'"{path}"') == 1, path
+                program = program.replace(f'"{path}"', f'"{s.w}/nowhere"')
+            r = sp.run(["/usr/bin/python3", "-I", "-B", "-u", "-c", program, role, other.PACKAGES[role][1], str(len(blob)), "0" * 64],
+                       input=b"SEND\n" + blob, capture_output=True, env={**os.environ, "HOME": str(home or s.w / f"admin-{role}")})
+            return r.returncode, r.stdout.decode()
+        roles = ("jump", "gpu", "claude")
+
+        def same(answer):
+            return answer[0] == 0 and " SAME\n" in answer[1] and "R2OK" in answer[1]
+        s.admin("setup", answers=[START, CHANGES])
+        state = trees(s)
+        verify("tp-admin.py first: distribute.py finds its own version, and changes nothing", all(same(deliver(r)) for r in roles)
+               and difference(state, trees(s)) == {})
+        out = s.admin("check")
+        verify("   and tp-admin.py still knows it", out.count("没有警告") == 4 and all(same(deliver(r)) for r in roles))
+    with site() as s:
+        first_one = [deliver(r) for r in roles]
+        state = trees(s, *roles)
+        out = s.admin("setup", answers=[START, CHANGES])
+        after = trees(s, *roles)
+        verify("distribute.py first: tp-admin.py takes the folder as it is, to the last bit", all(x[0] == 0 and " NEW\n" in x[1] for x in first_one)
+               and out.count("已经有了，内容相同") == 3 and all(state[f"{r} home"] == after[f"{r} home"] for r in roles) and all(same(deliver(r)) for r in roles))
+
+        # what others leave behind: unpacked by hand, with other permissions, without the ZIP, or with a damaged one
+        for what, change in (
+                ("unpacked by hand, others in the group can write", lambda d: [p.chmod(0o775 if p.is_dir() else 0o664) for p in (d, *d.rglob("*"))]),
+                ("everything can be executed", lambda d: [p.chmod(0o777) for p in (d, *d.rglob("*"))]),
+                ("the ZIP beside it is gone", lambda d: next(d.glob("*.zip")).unlink()),
+                ("the ZIP beside it is damaged", lambda d: next(d.glob("*.zip")).write_bytes(b"x")),
+                ("the ZIP beside it is a link", lambda d: (next(d.glob("*.zip")).rename(s.w / "z"), (d / f"tp-{d.parent.name[6:]}.zip").symlink_to(s.w / "z"))),
+                ("as an earlier version of the tool left it: no ZIP, no right to execute", lambda d: (next(d.glob("*.zip")).unlink(), [
+                    p.chmod(0o600) for p in d.rglob("*") if p.is_file()]))):
+            for r in roles:
+                change(s.w / f"admin-{r}/tp-r2.3.6")
+            (s.w / "z").unlink(missing_ok=True) if "link" not in what else None
+            wrong = [deliver(r)[0] for r in roles]
+            settings = json.loads((s.conf / "settings.json").read_text())
+            (s.conf / "settings.json").write_text(json.dumps({**settings, "installed": "tp-r2.3.5"}))     # so that setup delivers again
+            out = s.admin("setup", answers=[START])
+            verify(f"a folder that distribute.py would not take ({what}): setup puts it right, then both take it", all(wrong)
+                   and out.count("已经有了，内容相同") == 4 and all(same(deliver(r)) for r in roles)
+                   and all(v[0] in ("0o600", "0o700") for r in roles for v in first.tree(s.w / f"admin-{r}/tp-r2.3.6").values()))
+        (s.w / "admin-jump/tp-r2.3.6/tp-gpu-kit/README-NEW").write_text("x")
+        verify("a file too many: neither of them writes over it", deliver("jump")[0] == 3 and "和这一版不同" in s.admin("setup", rc=1)
+               and (s.w / "admin-jump/tp-r2.3.6/tp-gpu-kit/README-NEW").exists())
+
+
+def scenario_ranges():
+    """An address range written with a mask: the tool takes it, and hands on what the kit takes."""
+    tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
+    with zipfile.ZipFile(io.BytesIO(tool.packs()["jump"][0])) as z, tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        (Path(d) / "side.py").write_bytes(z.read("tp-gpu-kit/claude-side.py"))
+        kit = joint.load(Path(d) / "side.py")
+        for typed, want in (("192.0.2.0/255.255.255.0", "192.0.2.0/24"), ("192.0.2.0/0.0.0.255", "192.0.2.0/24"), ("192.0.2.7", "192.0.2.7"),
+                            ("192.0.2.7/32", "192.0.2.7/32"), ("192.0.2.7/255.255.255.255", "192.0.2.7/32"), ("10.0.0.0/08", "10.0.0.0/8"),
+                            (" 192.0.2.7， 198.51.100.0/255.255.255.240、203.0.113.9 ", "192.0.2.7,198.51.100.0/28,203.0.113.9")):
+            verify(f"{typed.strip()} is {want}, which the kit takes", tool.check_from(typed) == want and kit.valid_from(want))
+        for typed in ("192.0.2.7/24", "192.0.2.0/255.255.0.255", "10.0.0.0/7", "0.0.0.0/0", "0.0.0.0/0.0.0.0", "2001:db8::1", "192.0.2",
+                      "192.0.2.256", "x", "", ","):
+            try:
+                got = tool.check_from(typed)
+            except ValueError:
+                got = None
+            verify(f"{typed or 'nothing'!r} is not taken", got is None)
+        nets = [f"{a}.{b}.0.0/{m}" for a in (10, 172, 198) for b in (0, 16, 51) for m in (*range(8, 33), "255.255.0.0", "255.255.255.0", "0.0.255.255")]
+        taken = []
+        for x in nets:
+            with contextlib.suppress(ValueError):
+                taken.append(tool.check_from(x))
+        verify(f"whatever the tool takes, the kit takes too ({len(taken)} ranges)", len(taken) > 100 and all(kit.valid_from(x) for x in taken))
+    with site() as s:
+        s.set(claude_from=f"{OUT}/255.255.255.255", gpu_from=f"{G}/255.255.255.255")       # as an earlier version of the tool kept them
+        out = s.admin("setup", answers=[START, CHANGES])
+        verify("settings of an earlier version with such ranges: the installation goes through, and nobody is asked for them again", "装好了" in out
+               and s.state("jump")["claude"] == f"{OUT}/32" and s.state("jump")["direct"]["from"] == f"{G}/32" and "由你决定" not in out.split("6/11")[1]
+               and s.admin("check").count("没有警告") == 4)
 
 
 SCENARIOS = {k[9:]: v for k, v in list(globals().items()) if k.startswith("scenario_")}

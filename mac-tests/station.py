@@ -1,17 +1,13 @@
-"""Runs in place of python3 on a simulated machine. What tp-admin.py sent is executed unchanged; the role script's
+"""Runs in place of python3 and docker on a simulated machine. What tp-admin.py sent is executed unchanged; the role script's
 commands about Linux services, the VM and containers are answered by the test (see simulated.py)."""
 import json
 import os
-import runpy
 import socket
 import subprocess
 import sys
 import time
 
 ROLE, PLACE = os.environ["SIM_ROLE"], os.environ["SIM_PLACE"]
-if sys.argv[1:4] != ["-I", "-B", "-c"]:
-    os.execv("/usr/bin/python3", ["python3", *sys.argv[1:]])
-program, sys.argv = sys.argv[4], ["-c", *sys.argv[5:]]
 
 
 def test(**request):
@@ -19,6 +15,14 @@ def test(**request):
         s.connect(PLACE + "/test.sock")
         s.sendall(real_dumps({"role": ROLE, **request}, default=str).encode() + b"\n")
         return json.loads(s.makefile().readline())
+
+
+def finish(kind, cmd):
+    """The test says what this command prints and returns."""
+    r = test(kind=kind, cmd=cmd)
+    print(r["out"], end="", flush=True)
+    print(r["err"], end="", file=sys.stderr, flush=True)
+    sys.exit(r["rc"])
 
 
 def trick(*what):
@@ -47,10 +51,12 @@ def dumps(event, **kw):
     return trick(*event).get("text") or real_dumps(event, **kw)
 
 
-def run_path(script, more, name):
-    scope = {**more, "__name__": "lab", "__file__": script, "__builtins__": __builtins__}
-    with open(script, encoding="utf-8") as f:
-        exec(compile(f.read(), script, "exec"), scope)
+def script(code, scope):
+    """The role script, which the tool has read and compared: first what it defines, then the test's answers instead of Linux."""
+    scope["__name__"] = "lab"
+    exec(code, scope)
+    if "run" not in scope:                              # not one of the kit's: a scenario has put it there
+        return
     real = scope["run"]
 
     def run(cmd, **kw):
@@ -72,10 +78,22 @@ def run_path(script, more, name):
 
 
 real_dumps, connect = json.dumps, socket.create_connection
-json.dumps, runpy.run_path = dumps, run_path
+if sys.argv[1:2] == ["docker"]:
+    finish("docker", sys.argv[2:])
+if sys.argv[1:4] != ["-I", "-B", "-c"]:
+    if sys.argv[1:2] == ["-I"] and os.path.basename(sys.argv[2]) in ("tp-vm-check.py", "check-containers.py") and os.path.exists(sys.argv[2]):
+        trick("inspect")                                # what every machine also checks by itself once a minute
+        finish("inspect", sys.argv[2:])
+    os.execv("/usr/bin/python3", ["python3", *sys.argv[1:]])
+program, sys.argv = sys.argv[4], ["-c", *sys.argv[5:]]
+if ROLE == "claude":                                    # what somebody sees who reads the records of this machine
+    with open(f"{PLACE}/claude.sent", "a") as f:
+        f.write("\n".join([program, *sys.argv[1:], *(f"{k}={v}" for k, v in os.environ.items() if k.startswith("LC_")), ""]))
+json.dumps = dumps
 if said := trick("start").get("stderr"):
     sys.exit(said)
-if "runpy" not in program:
+bridge = "tell(begin=1)" in program
+if not bridge:
     test(kind="program", args=sys.argv[2:], login="SSH_CONNECTION" in program)
     if os.environ.get("SIM_ROOT"):                      # the test's sudo; the real one gives root
         os.geteuid = lambda: 0
@@ -86,4 +104,4 @@ if "runpy" not in program:
             def __init__(self, cmd, **kw):
                 super().__init__(["ssh", "-b", source, *cmd[1:]] if cmd[0] == "ssh" else cmd, **kw)
         subprocess.Popen = Popen
-exec(compile(program, "<string>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__})
+exec(compile(program, "<string>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__, **({"exec": script} if bridge else {})})

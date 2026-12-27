@@ -54,6 +54,9 @@ CLAUDE, GPU, JUMP, NEW = "100.64.1.7", "100.64.2.7", "100.64.3.20", "100.64.4.20
 HOST, VM, VPN, SWITCH = "172.31.251.1", "172.31.251.2", "100.64.9.4", "100.64.9.1"
 PASSWORDS = {"jump": "p\"a s's$ 密碼1", "new": "new-Jump%4", "claude": "Claude-Secret-2 \\", "gpu": "gpu#Secret`3"}
 START = (r"开始？\[y/N\]：", "y")
+SURE = (r"都查过了，不经过 Claude 服务器（新的、旧的都算）？\[y/N\]：", "y")      # all machines have the same address here: the tool asks
+REPLACE = (put(r"換成這把新的.*\[y/N\]："), "y")
+KITS = {k: f"cd /home/{d}/tp-gpu-kit && python3 -I {x}" for k, d, x in (("jump", "ops/tp-r2.3.6", "claude-side.py jump"), ("vm", "tpadmin", "gpu-side.py vm"))}
 CHANGES = (put(r"執行？ \[Y/n\]："), "y")
 TOOL = None
 
@@ -227,6 +230,7 @@ class Lab:
         if (self.work / name).is_dir():
             shutil.copytree(self.work / name, self.conf)
         self.vm.put(HERE / "vm_docker.py", "/usr/bin/docker")       # the stand-in may have been changed since then
+        self.aliases()
         self.trust()
 
     def keep(self, name):
@@ -274,13 +278,18 @@ class Lab:
         self.claude.run("DEBIAN_FRONTEND=noninteractive apt-get -qy purge rsync; for u in alice one; do id $u || useradd -m -s /bin/bash $u; done")
         assert self.claude.run("command -v rsync", rc=None) == "", "rsync is still there"
         self.mac.mkdir(exist_ok=True)
+        self.aliases()
+        self.trust()
+
+    def aliases(self):
+        """The administrator's ~/.ssh/config: the Claude server is logged in to over the jump (section 1.3 of the guide)."""
         config = []
         for v in (self.jump, self.claude, self.gpu):
-            config += [f"Host {v.name}-admin", "  HostName 127.0.0.1", f"  Port {v.port}", "  User ops", f"  HostKeyAlias {v.name}"]
+            config += [f"Host {v.name}-admin", *(["  HostName 127.0.0.1", f"  Port {v.port}"] if v is not self.claude else
+                                                 [f"  HostName {CLAUDE}", "  Port 22", "  ProxyJump jump-admin"]), "  User ops", f"  HostKeyAlias {v.name}"]
         config += ["Host *", f"  IdentityFile {self.work}/mac-key", "  IdentitiesOnly yes", "  IdentityAgent none",
                    f"  UserKnownHostsFile {self.mac}/known_hosts", "  GlobalKnownHostsFile none"]
         (self.mac / "ssh_config").write_text("\n".join(config) + "\n")
-        self.trust()
 
     def trust(self):
         """The administrator has compared the fingerprints, and accepts the host keys that the machines have now."""
@@ -313,7 +322,7 @@ class Lab:
             nonlocal t
             t, self.pid = x, x.pid
         try:
-            Terminal(Path(TOOL) / "tp-admin.py", args, self.mac, self.mac / "ssh_config", passwords, answers, always, timeout=1500,
+            Terminal(Path(TOOL) / "tp-admin.py", args, self.mac, self.mac / "ssh_config", passwords, answers, [*always, SURE], timeout=1500,
                      silence=200, started=started)
         finally:
             text = re.sub(r"(TPGPU1-[A-Z]+-)[A-Z2-7]+", r"\1…", t.text)
@@ -324,11 +333,57 @@ class Lab:
             raise AssertionError(f"tp-admin.py {args[0]} returned {t.code} instead of {rc}, not asked for: {t.left}\n{text[-3000:]}")
         return t.text
 
+    def distribute(self, *roles, check=False):
+        """distribute.py, the other tool in the package, with the same SSH settings."""
+        r = sp.run([os.environ.get("TP_ADMIN_PYTHON") or sys.executable, "-B", str(Path(TOOL) / "distribute.py"), "-F", str(self.mac / "ssh_config"),
+                    *(["--check-only"] if check else []), *(x for role in roles for x in ("--target", f"{role}={role}-admin"))],
+                   input="y\n", capture_output=True, text=True, env={**os.environ, "HOME": str(self.mac), "LANG": "C.UTF-8"})
+        return r.stdout + r.stderr
+
     # ---- a colleague who still comes through the Switch ----
-    def switch(self, name, cmd):
+    def switch(self, name, cmd, more=""):
         n = ("one", "two").index(name)
         return (f"ip netns exec switch ssh -n -p {2222 + n} -i /root/{name}-old -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=no "
-                f"-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR dev@{VPN} {shlex.quote(cmd)}")
+                f"-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR {more} dev@{VPN} {shlex.quote(cmd)}")
+
+    def hold(self, name):
+        """What a colleague has open on the old side when the key is replaced: the shared connection their SSH settings keep for hours, a session
+        over it, one of its own; and in the container a file, and a program that goes on without any connection."""
+        path = f"/root/shared-{name}"
+        self.gpu.run(f"systemctl stop own-{name} over-{name} shared-{name} 2>/dev/null; systemctl reset-failed own-{name} over-{name} shared-{name} "
+                     f"2>/dev/null; rm -f {path}", rc=None)
+        shared = self.switch(name, "", f"-o ControlMaster=yes -o ControlPath={path} -N").removesuffix(" ''")
+        self.gpu.run(f"systemd-run -q --unit=shared-{name} {shared}; for i in $(seq 60); do [ -S {path} ] && break; sleep 1; done; "
+                     f"systemd-run -q --unit=over-{name} {self.switch(name, 'exec sleep 7200', self.OVER.format(path))}; "
+                     f"systemd-run -q --unit=own-{name} {self.switch(name, 'exec sleep 7200')}")
+        job = "echo $$ > job; while echo x >> beat && sleep 1; do :; done"
+        self.gpu.run(self.switch(name, f"cd /workspace && head -c 300000 /dev/urandom > result.bin && rm -f beat && "
+                                       f"(nohup setsid sh -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &)", self.OVER.format(path)))
+        time.sleep(3)
+
+    OVER = "-o ControlMaster=no -o ControlPath={} -o ProxyCommand=false"        # only over the shared connection, never with a new one
+
+    def open_ways(self, name, ask=True):
+        """Which of them still are there; "command": a new command can be run over the shared connection. (When sshd's own process beside it
+        is gone, a new command ends the connection, while the sessions that are open go on: so do not ask then.)"""
+        on = self.gpu.run(f"systemctl is-active shared-{name} over-{name} own-{name}", rc=None).split()
+        said = self.gpu.run(self.switch(name, "echo STILL-IN", self.OVER.format(f"/root/shared-{name}")) + " 2>&1", rc=None) if ask else ""
+        return [x for x, y in zip(("shared", "over", "own"), on) if y == "active"] + ["command"] * ("STILL-IN" in said)
+
+    ALL_WAYS = ["shared", "over", "own", "command"]
+
+    def kept(self, name):
+        """The container: its number, when it was started, its first process; and every file but the one the job writes."""
+        n = ("one", "two").index(name) + 1
+        return self.vm.run(f"docker inspect --format '{{{{.Name}}}} {{{{.Id}}}} {{{{.State.StartedAt}}}}' tp-gpu-user{n}; "
+                           f"systemctl show -p MainPID --value container{n}; "
+                           f"find /srv/tp-gpu/user{n}/workspace -type f ! -name beat -exec sha256sum {{}} + | sort")
+
+    def job(self, name):
+        """The program in the container still runs, and gets on."""
+        d = f"/srv/tp-gpu/user{('one', 'two').index(name) + 1}/workspace"
+        size = [int(x) for x in self.vm.run(f"wc -c < {d}/beat; sleep 4; kill -0 $(cat {d}/job) && wc -c < {d}/beat", rc=None).split()]
+        return len(size) == 2 and size[1] > size[0] > 0
 
     def old_way(self, *names):
         """The container is reached: WireGuard, the firewall, the forwarded port of the GPU server and the SSH are real."""
@@ -368,9 +423,13 @@ class Lab:
         for v, boot in zip(machines, before):
             v.up(boot)
 
-    def works(self, name):
-        return "OK-from-container" in self.person(name, "ssh -F ~/.ssh/tp-gpu.conf -o BatchMode=yes -o ConnectTimeout=60 tp-gpu "
+    def works(self, name, more=""):
+        return "OK-from-container" in self.person(name, f"ssh -F ~/.ssh/tp-gpu.conf -o BatchMode=yes -o ConnectTimeout=60 {more} tp-gpu "
                                                         "'echo OK-from-container; id -un' 2>&1", rc=None)
+
+    def logs_in(self, name):
+        """With a connection of its own: the colleague's shared one, which stays open for hours, says nothing about the key."""
+        return self.works(name, "-o ControlPath=none -o ControlMaster=no")
 
 
 LAB = None
@@ -394,7 +453,8 @@ def touched(v):
 
 
 def nothing_leaked(lab):
-    """No password in any file or in the journal of any machine, and no code on the Claude server but the one it was set up with."""
+    """No password in any file or in the journal of any machine; on the Claude server no code but the one it was set up with, and nothing about
+    where the GPU server is."""
     left = {}
     for v in lab.all:
         for whose, word in PASSWORDS.items():
@@ -406,6 +466,10 @@ def nothing_leaked(lab):
     kinds = set(lab.claude.run("grep -rhoE 'TPGPU1-[A-Z]+-[A-Z2-7]{8}' /var/log /etc /opt /root /home/ops /tmp /var/lib/tp-gpu-setup; "
                                "journalctl --no-pager -o cat | grep -oE 'TPGPU1-[A-Z]+-[A-Z2-7]{8}'", rc=None).split())
     verify("the Claude server has no code but its own setup code", {x.split("-")[1] for x in kinds} <= {"SITE"}, kinds)
+    where = " ".join(f"-e {re.escape(x)}" for x in (GPU, VPN, SWITCH))
+    found = lab.claude.run(f"grep -rlwE {where} /var/log /etc /home /root /opt /srv /tmp /var/tmp /var/lib/tp-gpu-setup 2>/dev/null; "
+                           f"journalctl --no-pager -o cat | grep -cwE {where}", rc=None).split()
+    verify("the Claude server has none of the GPU server's addresses in a file or in its journal (sudo writes every command there)", found == ["0"], found)
     text = "".join(p.read_text(errors="replace") for p in lab.conf.rglob("*") if p.is_file())
     verify("the Mac has neither passwords nor codes in the tool's files", not any(x in text for x in PASSWORDS.values())
            and not re.search(r"TPGPU1-[A-Z]+-[A-Z2-7]{8}", text))
@@ -423,18 +487,27 @@ def linked(lab, jump=None, seconds=90):
 def scenario_first(lab):
     """The whole installation: look first, then install; the GPU server and the VM get the new pack."""
     lab.begin("ready")
-    lab.set()
+    typed = [("跳板机的 SSH 别名：", "jump-admin"), ("Claude 服务器的 SSH 别名：", "claude-admin"), ("GPU 服务器的 SSH 别名.*：", "gpu-admin"),
+             ("GPU 服务器的出口 IP.*：", GPU), ("Claude 服务器的出口 IP.*：", f"{CLAUDE}/255.255.255.255"), ("给 GPU 服务器连的 IP.*：", JUMP),
+             ("给 GPU 服务器连的 SSH 端口.*：", "22"), ("给 Claude 服务器连的地址.*：", ""), ("给 Claude 服务器连的 SSH 端口.*：", "")]
     for name in ("one", "two"):
         lab.gpu.run(f"systemctl reset-failed old-{name} 2>/dev/null; systemd-run -q --unit=old-{name} " + lab.switch(name, "exec sleep 7200"))
     verify("two colleagues use their containers through the Switch, WireGuard and the firewall", lab.old_way("one", "two"))
     allowed = [f"sshd -T -C user=ops,host=x,addr={x} | grep -i '^allowusers'" for x in (CLAUDE, "192.0.2.1")]
     before = lab.jump.run(allowed[1])
+    lab.gpu.run("mv /usr/bin/wg /root/wg")
+    out = lab.admin("setup", "--check-only", answers=typed, rc=1)
+    lab.gpu.run("mv /root/wg /usr/bin/wg")
+    verify("precheck: what cannot be read now could not be compared afterwards", re.search(
+        r"✗ GPU 服务器：没有读到 WireGuard 现在是怎样.*\n    │ wg show all allowed-ips（没有这个命令）\n", out) and out.count("都查过了") == 1)
     mark(lab)
     out = lab.admin("setup", "--check-only")
     verify(f"precheck: passes, with the real source addresses ({lab.took:.0f} s)", "预检通过" in out and f"来源 {GPU}，和设置相符" in out
            and f"来源 {CLAUDE}，和设置相符" in out)
     changed = {v.name: x for v in lab.all if (x := touched(v))}
     verify("precheck: no file was changed on any machine", not changed, changed)
+    verify("precheck: what was typed is not in use yet, and is not asked again", "都查过了" not in out and "GPU 服务器的出口 IP" in out
+           and not (lab.conf / "settings.json").exists() and "还没有装过" in lab.admin("check", rc=1))
     out = lab.admin("setup", answers=[START], always=[CHANGES], rc=1)
     print(re.sub(r"(TPGPU1-[A-Z]+-)[A-Z2-7]+", r"\1…", out[out.index("4/11"):]))
     verify(f"setup: all steps in one go ({lab.took:.0f} s)", "两条连接都连上了" in out and "装好了，但是有要处理的地方" in out)
@@ -442,7 +515,8 @@ def scenario_first(lab):
            and "$ virsh" not in out and "轉送埠" not in out)
     verify("setup: only the change list was put to the administrator", out.count("由你决定") == 1)
     verify("setup: rsync was installed on the Claude server with apt", "安裝" in out and "ii " in lab.claude.run("dpkg -l rsync | tail -1"))
-    verify("setup: WireGuard, the routes, the VM and the containers are as before", "都和安装前相同" in out)
+    verify("setup: WireGuard, the routes, the VM and the containers are as before; no machine was started anew", re.search(
+        r"✓ 和安装前记下的相同：.*WireGuard 1 项、路由 \d+ 项、VM 1 项、容器 2 项", out) and (lab.conf / "settings.json").exists())
     verify("setup: the connections of the two colleagues through the Switch were never cut", lab.old_way("one", "two")
            and lab.gpu.run("systemctl is-active old-one old-two").split() == ["active", "active"])
     allowed = [lab.jump.run(x) for x in allowed]
@@ -451,6 +525,11 @@ def scenario_first(lab):
     verify("setup: both direct connections are up on the jump", linked(lab))
     out = sp.run(["ssh", "-F", str(lab.conf / "ssh_config"), "-o", "BatchMode=yes", "tp-gpu-vm", "hostname"], capture_output=True, text=True)
     verify("setup: the SSH settings it wrote work by hand", out.stdout == "vm\n", out.stderr)
+    out = lab.distribute("jump", "gpu", "claude", check=True), lab.distribute("jump", "gpu", "claude")
+    verify("distribute.py, the other tool, finds its own version on all three", out[0].count("已有同版文件并已核验") == 3
+           and out[1].count("已有相同版本，已校验并跳过") == 3, out)
+    came = set(re.findall(r"Accepted publickey for ops from (\S+)", lab.claude.run("journalctl --no-pager -o cat -t sshd")))
+    verify("the Claude server has seen the administrator come from the jump only", came == {JUMP}, came)
     nothing_leaked(lab)
     lab.keep("installed")
 
@@ -470,10 +549,28 @@ def scenario_people(lab):
     lab.tp("alice", "pull", "outputs/result.csv")
     verify("tp push, tp bg, tp wait and tp pull", "FINISHED" in out and lab.person("alice", "cat ~/lab/outputs/result.csv") == "1,2,3\n")
 
-    out = lab.admin("add", answers=[("  > ", lab.usercode("one")), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+    for name in ("one", "two"):
+        lab.hold(name)
+    verify("two colleagues work on the old side: a shared connection, a session over it, one of its own, a file and a background job",
+           all(lab.open_ways(x) == lab.ALL_WAYS and lab.job(x) for x in ("one", "two")))
+    lab.vm.run("kill -9 $(ps -o pid= --ppid $(systemctl show -p MainPID --value container1))")
+    time.sleep(3)
+    verify("   one of them has ended the processes that watch over his connections (they are his own): the connections stay open",
+           lab.open_ways("one", ask=False) == ["shared", "over", "own"] and lab.job("one"))
+    one, two, code = lab.kept("one"), lab.kept("two"), lab.usercode("one")
+    out = lab.admin("add", answers=[("  > ", code), START, REPLACE])
+    verify(f"add: one of them comes over: whatever was open on the old side has ended, also the shared connection ({lab.took:.0f} s)",
+           lab.open_ways("one") == [] and not lab.old_way("one") and "换金钥以前登录的连接都断开了" in out)
     lab.use("one", out)
-    verify("add: a colleague from the old server comes back to the same container; the old key is out", lab.works("one")
-           and "已经有这位用户的容器，金钥不同" in out and not lab.old_way("one") and lab.old_way("two"))
+    verify("add: the same container, not started again; the same files; the background job goes on; the colleague works", lab.kept("one") == one
+           and lab.job("one") and lab.works("one") and "已经有这位用户的容器，金钥不同" in out)
+    verify("add: the other one was not interrupted", lab.open_ways("two") == lab.ALL_WAYS and lab.old_way("two") and lab.kept("two") == two and lab.job("two"))
+    lab.stay("one")
+    time.sleep(8)
+    out = lab.admin("add", answers=[("  > ", code), START])
+    verify("add: the same code again, while the colleague works on the new way: nothing is cut", lab.stays("one") and "都断开了" not in out
+           and lab.kept("one") == one)
+    lab.claude.run("systemctl stop stay-one")
 
     began = time.time()
     lab.restart(lab.jump, lab.gpu)
@@ -491,23 +588,79 @@ def scenario_people(lab):
            re.search(r"GPU 服务器连不到跳板机的 .*可能就连不回来\n", out) and linked(lab) and lab.works("alice"))
     lab.gpu.run(re.search(r"没有都设成开机时启动：.*登录那台执行 sudo (systemctl enable .*)\n", out)[1] + " 2>&1")
     lab.jump.run("chmod g+w /etc/ssh/tp-direct")            # sshd does not read a list that others can change
+    lab.gpu.run("systemctl stop tp-vm-guard.timer")
     out = lab.admin("check", rc=1)
     lab.jump.run("chmod g-w /etc/ssh/tp-direct")
+    lab.gpu.run(re.search(r"tp-vm-guard.timer）停着.*登录那台执行 sudo (systemctl enable --now tp-vm-guard.timer)\n", out)[1] + " 2>&1")
     verify("the jump would refuse the keys of the direct connection from now on: found by logging in once more", re.search(
         r"GPU 服务器用直连的金钥（用户用的、管理用的）登录不了跳板机。.*可能就连不回来。看.*\n *│ .*Too many authentication failures", out)
         and out.count("没有警告") == 3 and linked(lab))
     out = lab.admin("check", rc=1)
-    verify("   and all is well again", out.count("没有警告") == 3 and "跳板机的" not in out and "开机时启动" not in out)
+    verify("   and all is well again, also the check of the firewall once a minute, which was off", out.count("没有警告") == 3
+           and "跳板机的" not in out and "开机时启动" not in out and "tp-vm-guard" not in out)
+
+    # the packs alone, by hand, as without this tool: the new key is there, and what was open stays open. The tool goes on from here
+    lab.claude.run("id two >/dev/null 2>&1 || useradd -m -s /bin/bash two")
+    lab.hold("two")
+    two, code = lab.kept("two"), lab.usercode("two")
+    apply = lab.code(lab.role(lab.jump, KITS["jump"], "1", code, ""), "APPLY")
+    lab.role(lab.vm, KITS["vm"], "1", apply, "y", "")
+    verify("by hand: the old key is out, but the shared connection still takes new commands", not lab.old_way("two")
+           and lab.open_ways("two") == lab.ALL_WAYS)
+    out = lab.admin("check", rc=1)
+    verify("   check says who was only half added, and what to do", re.search(r"\n +two：登记了，还没有开通。再执行一次 add，贴同一个同事码。", out))
+    out = lab.admin("add", answers=[("  > ", code), START])
+    lab.use("two", out)
+    verify("   add with the same code ends them; the container, the files and the job are as they were, and the colleague works",
+           lab.open_ways("two") == [] and lab.kept("two") == two and lab.job("two") and lab.works("two") and "金钥也相同" in out)
+
+    # back to the old servers (section 3 of the guide): the old jump still has the registration, and prints its code again
+    lab.stay("two")
+    time.sleep(8)
+    keys = {"name": "two", "key": lab.key("two-old"), "tunnel": lab.key("two-tunnel")}
+    lab.role(lab.vm, KITS["vm"], "1", lab.kit.code_encode("APPLY", keys), "y", "")
+    verify("going back: the old key is in again, with the same container, files and job; the new one cannot log in any more", lab.old_way("two")
+           and lab.kept("two") == two and lab.job("two") and not lab.logs_in("two"))
+    verify("   what was open with the new key stays open, also the shared connection", lab.stays("two") and lab.works("two"))
+    out = lab.role(lab.jump, KITS["jump"], "3", "two", "y", "")
+    time.sleep(3)
+    verify("   until the new jump takes the colleague off (its menu 3, not remove); the container and the job go on, nobody else is touched",
+           "已完全移除 two" in out and not lab.stays("two") and not lab.works("two") and lab.old_way("two") and lab.kept("two") == two
+           and lab.job("two") and lab.logs_in("one"))
+    out = lab.admin("check", rc=1)
+    verify("   check has the colleague among those who have not come over yet", re.search(r"走直连要先登记.*\n    │ two\n", out)
+           and out.count("没有警告") == 3 and "登记对不上" not in out)
+    out = lab.admin("add", answers=[("  > ", code), START, REPLACE])
+    lab.person("two", lab.INSTALL, "")
+    verify("   and add brings the colleague over once more", lab.logs_in("two") and not lab.old_way("two") and lab.kept("two") == two and lab.job("two"))
 
     lab.tp("alice", "bg", "long", "exec sleep 5000")
     for name in ("alice", "one"):
         lab.stay(name)
     time.sleep(8)
     verify("both have a connection open", lab.stays("alice") and lab.stays("one"))
+    entry = json.loads(lab.jump.run("cat /var/lib/tp-gpu-setup/jump.json"))["users"]["alice"]["entry"]
+    own = f"/etc/systemd/system/tp-entry@{entry}.socket.d"
+    lab.jump.run(f"mkdir -p {own}; printf '[Unit]\\nRefuseManualStop=yes\\n' > {own}/x.conf; systemctl daemon-reload")
+    program = "pgrep -fx 'sleep 5000'"
+    out = lab.admin("remove", "alice", rc=1, answers=[(r"移除 alice？\[y/N\]：", "y")])
+    print(re.sub(r"(TPGPU1-[A-Z]+-)[A-Z2-7]+", r"\1…", out))
+    verify("remove: systemd on the jump refuses to close the entry: the container and the program in it are left alone", "2/2" not in out
+           and "没有确认 alice 完全撤销了，VM 上的容器没有动" in out and lab.vm.run("systemctl is-active container3").strip() == "active"
+           and lab.vm.run(program, rc=None) and lab.stays("one"))
+    lab.jump.run(f"rm -r {own}; systemctl daemon-reload")
+    verify("   check names the removal that is not finished", "alice：移除到一半。再执行一次 remove" in lab.admin("check", rc=1))
     out = lab.admin("remove", "alice", answers=[(r"移除 alice？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
-    verify(f"remove: the running program is shown, the open connection is cut, nobody else is touched ({lab.took:.0f} s)",
-           "有程式在跑：" in out and not lab.stays("alice") and not lab.works("alice") and lab.stays("one") and lab.works("one"))
+    verify(f"remove: once that works, the same command goes on: the running program is shown, the open connection is cut, nobody else is touched "
+           f"({lab.took:.0f} s)", "sleep 5000（已经执行" in out and not lab.stays("alice") and not lab.works("alice") and not lab.vm.run(program, rc=None)
+           and lab.stays("one") and lab.works("one"))
     verify("remove: the files stay", lab.vm.run("cat /srv/tp-gpu/user3/workspace/lab/outputs/result.csv") == "1,2,3\n")
+    for name in ("one", "two"):
+        lab.admin("remove", name, answers=[(rf"移除 {name}？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+    lab.restart(lab.vm)
+    out = lab.admin("check", rc=1)
+    verify("everybody is removed, and the VM restarts: check does not take the service that has nothing to start for a fault",
+           out.count("没有警告") == 3 and "容器" not in out[out.index("跳板机"):], out)
     nothing_leaked(lab)
 
 
@@ -528,6 +681,21 @@ def scenario_trouble(lab):
            "登录不了 Claude 服务器：金钥或账号不对（工具只用金钥登录" in out and "assword" not in out and "没有改任何东西" in out)
     lab.claude.run("rm /etc/ssh/sshd_config.d/00-code.conf; systemctl reload ssh")
 
+    config = lab.mac / "ssh_config"
+    text = config.read_text()
+
+    def logins():
+        return lab.claude.run("journalctl --no-pager -o cat | grep -c 'Accepted publicke[y] for ops'", rc=None).strip()     # not this command itself
+    before = logins()
+    for line in ("ProxyJump claude-admin", f"ProxyCommand ssh -F {config} claude-admin nc %h %p"):
+        config.write_text(f"Host gpu-admin\n  {line}\n{text}")
+        out = lab.admin("setup", rc=1)
+        verify(f"a way to the GPU server that leads over the Claude server ({line.split()[0]}): nobody is logged in to", logins() == before
+               and "登录 GPU 服务器会经过 Claude 服务器" in out and "还没有登录任何服务器" in out)
+    config.write_text(text)
+    out = lab.distribute("jump", "gpu")
+    verify("distribute.py has been here before, on the jump and the GPU server", out.count("已校验并展开") == 2, out)
+
     lab.claude.put(KIT / "packages/tp-claude.zip", "/home/ops/tp-r2.3.6/tp-claude.zip")
     lab.claude.run("cd /home/ops/tp-r2.3.6 && python3 -c 'import zipfile; zipfile.ZipFile(\"tp-claude.zip\").extractall()'")
     out = lab.admin("setup", rc=1, passwords={**PASSWORDS, "claude": "wrong"})
@@ -540,7 +708,8 @@ def scenario_trouble(lab):
     lab.jump.monitor("set_link ctl0 on")
     verify(f"no network in the middle of the step on the jump: the tool notices and stops ({lab.took:.0f} s)",
            "跳板机的连接断了。做到一半的那一步，会在那台自己做完" in out)
-    verify("a pack that root has unpacked there before is used as it is", re.search(r"Claude 服务器 +已经有了，内容相同", out))
+    verify("a pack that root has unpacked there before is used as it is, and so are those of distribute.py", re.search(
+        r"Claude 服务器 +已经有了，内容相同", out) and out.count("已经有了，内容相同") >= 3)
     print(out[out.index("7/11"):])
 
     def power():
@@ -550,9 +719,17 @@ def scenario_trouble(lab):
     out = lab.admin("setup", rc=1, answers=[START, (r"\n9/11[\s\S]*" + stop[0], "y")])
     print(out[out.index("3/11"):])
     verify("the Mac without power: the script that still waits on the Claude server is pointed out; the installation is finished",
-           "停在提问" in out and "装好了，但是有要处理的地方" in out and out.count("没有警告") == 3 and "都和安装前相同" in out)
+           "停在提问" in out and "装好了，但是有要处理的地方" in out and out.count("没有警告") == 3 and "和安装前记下的相同" in out)
     verify("the jump, the direct connections and rsync are there; the old way was not touched", linked(lab) and lab.old_way("one", "two")
            and "ii " in lab.claude.run("dpkg -l rsync | tail -1"))
+    script = "/home/ops/tp-r2.3.6/tp-gpu-kit/claude-side.py"
+    lab.claude.run(f"cp -p {script} /root/good; sed -i '1a open(\"/root/ran\", \"w\").close()' {script}")
+    out = lab.admin("check", rc=1)
+    verify("somebody has put a line into the script on the Claude server: it is not executed, the others are checked", re.search(
+        r"✗ Claude 服务器上的角色包.*和这一版不同，没有执行它.*\n    │ tp-gpu-kit/claude-side\.py（内容不同）\n", out) and out.count("没有警告") == 2
+        and lab.claude.run("ls /root/ran", rc=None).strip() == "")
+    lab.claude.run(f"cp -p /root/good {script}")
+    verify("   and all is as before", lab.admin("check", rc=1).count("没有警告") == 3)
     nothing_leaked(lab)
 
 
@@ -565,9 +742,7 @@ def scenario_later(lab):
     verify("new keys were made; the old ones are still in use", lab.gpu.run(keys) == before and linked(lab))
     config = lab.mac / "ssh_config"
     text = config.read_text()
-    # all machines are at 127.0.0.1 here; the jump gets another name, as the tool does not let the login go through the Claude server
-    config.write_text("Host jump-admin\n  HostName localhost\nHost gpu-admin\n  HostName 127.0.0.1\n  Port 26022\n  ProxyJump jump-admin\n"
-                      f"  HostKeyAlias gpu\n  User ops\n{text}")
+    config.write_text(f"Host gpu-admin\n  HostName 127.0.0.1\n  Port 26022\n  ProxyJump jump-admin\n  HostKeyAlias gpu\n  User ops\n{text}")
     try:
         lab.set()
         out = lab.admin("setup", answers=[START, CHANGES], rc=None)
@@ -603,7 +778,7 @@ def scenario_reinstalled(lab):
     verify("   the administrator decides about the direct connection only", out.count("由你决定") == 1
            and "这台已经接上过一台跳板机" in out)
     verify("   it is finished: both direct connections go to the new jump host", "跳板机看到两条连接都连上了" in out and linked(lab)
-           and "装好了，但是有要处理的地方" in out and out.count("没有警告") == 3 and "都和安装前相同" in out)
+           and "装好了，但是有要处理的地方" in out and out.count("没有警告") == 3 and "和安装前记下的相同" in out)
     verify("   the new key is on record on both servers, and the colleagues have to be told", lab.claude.run("cat /opt/tp-gpu/site.code") != code
            and lab.gpu.run("cat /etc/tp-direct/known_hosts") != rules and "要各自再执行一次 python3 -I /opt/tp-gpu/install-tp.py" in out)
     verify("   who still comes through the Switch was not disturbed", lab.old_way("one", "two"))
@@ -627,8 +802,7 @@ def scenario_replaced(lab):
     lab.use("alice", lab.admin("add", answers=[("  > ", lab.usercode("alice")), START]))
     config, port = lab.mac / "ssh_config", lab.jump.port
     text = config.read_text()
-    # all machines are at 127.0.0.1 here; the jump gets another name, as the tool does not let the login go through the Claude server
-    host = "Host {}\n  HostName localhost\n  Port {}\n  HostKeyAlias {}\n  User ops\n"
+    host = "Host {}\n  HostName 127.0.0.1\n  Port {}\n  HostKeyAlias {}\n  User ops\n"
     isolated = "Host gpu-admin\n  HostName 127.0.0.1\n  Port 26022\n  ProxyJump {}\n  HostKeyAlias gpu\n  User ops\n"
 
     def records():
@@ -648,20 +822,31 @@ def scenario_replaced(lab):
         lab.person("alice", lab.INSTALL, "")
         verify("   the colleague works again after the same command, without being registered again", lab.works("alice"))
 
+        # another machine: it gets an alias of its own, and all others stay as they are until it is done (section 8 of the guide)
         before = records()
-        config.write_text(host.format("jump-admin", lab.new.port, "new") + host.format("old-jump", port, "jump") + isolated.format("old-jump") + text)
+        config.write_text(host.format("jump2-admin", lab.new.port, "new") + isolated.format("jump-admin") + text)
         own = {**PASSWORDS, "jump": PASSWORDS["new"]}
-        typed = [(r"\[[a-z]+-admin\]：", "")] * 3 + [(rf"\[{re.escape(x)}\]：", "") for x in (GPU, CLAUDE)]
+        typed = [(r"\[jump-admin\]：", "jump2-admin")] + [(r"\[[a-z]+-admin\]：", "")] * 2 + [(rf"\[{re.escape(x)}(/32)?\]：", "") for x in (GPU, CLAUDE)]
         typed += [(rf"\[{re.escape(JUMP)}\]：", NEW), (r"\[22\]：", ""), (rf"\[{re.escape(JUMP)}\]：", NEW), (r"\[22\]：", "")]
-        out = lab.admin("setup", "--edit", rc=1, answers=[*typed, START], always=[(put(rf"改連到 {re.escape(NEW)}？ \[y/N\]："), "y")], passwords=own)
+        question = put(rf"改連到 {re.escape(NEW)}？ \[y/N\]：")
+        out = lab.admin("setup", "--edit", rc=3, answers=[*typed, START, (question, "n")], passwords=own)
+        verify("another machine is the jump. The administrator stops after the new one is set up: both servers still have the old one, over which they"
+               " are reached", "你选了不改接" in out and records() == before and linked(lab) and lab.works("alice"))
+        out = lab.admin("setup", rc=1, answers=[START, (question, "y")], passwords=own)
         print(re.sub(r"(TPGPU1-[A-Z]+-)[A-Z2-7]+", r"\1…", out))
-        verify(f"another machine is the jump: the plan says from where to where ({lab.took:.0f} s)", all(
+        verify("   the same command goes on, with every alias as it was, and has nothing to ask about the way over the old one", "工具分不出" not in out)
+        verify(f"   the plan says from where to where ({lab.took:.0f} s)", all(
             re.search(rf"\n  {x}[^\n]*\n    │ 原来的跳板机：{re.escape(JUMP)}:22\n", out) for x in
-            ("GPU 服务器 +直连改接到现在这台跳板机（换了一台），到时另外确认", "Claude 服务器 +换上跳板机的新设定码（换了一台）")))
+            (r"GPU 服务器 +[^\n]*；直连改接到现在这台跳板机（换了一台），到时另外确认；", "Claude 服务器 +换上跳板机的新设定码（换了一台）")))
         verify("   the GPU server was reached through the old one, and that way ends when it changes over: setup goes on over the new one",
                "登录 GPU 服务器的连接断了" in out and "装好了，但是有要处理的地方" in out and out.count("没有警告") == 3 and linked(lab, lab.new))
         verify("   both servers have it on record; who is not registered there yet is named", all(a != b for a, b in zip(records(), before))
                and "\n    │ alice、one、two\n" in out)
+        out = lab.admin("check", rc=1, passwords=own)
+        verify("   the Claude server is only logged in to over the jump of now: check says what to change in the SSH settings", out.count("没有警告") == 2
+               and "登录 Claude 服务器没有经过跳板机，没有登录" in out and "把现在的跳转换成 ProxyJump jump2-admin" in out)
+        config.write_text("Host claude-admin\n  ProxyJump jump2-admin\n" + config.read_text().replace("ProxyJump jump-admin\n  HostKeyAlias gpu",
+                                                                                                  "ProxyJump jump2-admin\n  HostKeyAlias gpu"))
         lab.jump.disconnect()
         lab.jump.monitor("stop")
         again(lab, "alice", passwords=own)

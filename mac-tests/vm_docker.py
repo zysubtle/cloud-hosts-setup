@@ -19,6 +19,11 @@ def running():
                                                                                 "--state=running", "container*.service")))
 
 
+def there():
+    """Containers that exist: also those that were stopped, until they are removed."""
+    return sorted(int(x[9:]) for x in os.listdir("/run") if re.fullmatch(r"container\d+", x) and os.path.exists(f"/run/{x}/id"))
+
+
 def names(words):
     """The numbers of the services that are named, or of all in compose.yaml."""
     with open(BUILD + "/compose.yaml") as f:
@@ -33,6 +38,9 @@ def up(n):
         uid = next(u["uid"] for u in json.load(f)["users"] if u["n"] == n)
     d, home = f"/run/container{n}", f"/srv/tp-gpu/user{n}"
     os.makedirs(d, exist_ok=True)
+    if n not in there():
+        with open(d + "/id", "w") as f:
+            f.write(os.urandom(32).hex())
     with open(BUILD + "/sshd_config") as f, open(d + "/sshd_config", "w") as to:
         to.write(re.sub(r"(?m)^Port .*", f"Port {2221 + n}\nListenAddress 172.31.251.2", f.read()))
     with open("/etc/passwd") as f, open(d + "/passwd", "w") as to:
@@ -49,7 +57,7 @@ def ps(a):
         return
     want = [x.split("=", 1)[1] for x in a if x.startswith("name=")]
     form = a[a.index("--format") + 1] if "--format" in a else "{{.Names}}"
-    for n in reversed(running()):
+    for n in reversed(there() if "-a" in a else running()):
         if all(re.search(w.replace("^/", "^"), f"tp-gpu-user{n}") for w in want):
             print(form.replace("{{.Names}}", f"tp-gpu-user{n}").replace("{{.Status}}", "Up 2 minutes").replace("\\t", "\t"))
 
@@ -63,10 +71,18 @@ def main():
         elif what in ("stop", "down"):
             for n in names(svcs) if svcs else running():
                 sp.run(["systemctl", "stop", f"container{n}"])
-        elif what not in ("build", "rm"):
+        elif what == "rm":
+            for n in names(svcs):
+                sp.run(["rm", "-rf", f"/run/container{n}"])
+        elif what != "build":
             sys.exit(f"compose {what}: not in this stand-in")
     elif args[:1] == ["ps"]:
         ps(args[1:])
+    elif args[:1] == ["exec"] and args[2:4] == ["pkill", "-f"]:
+        with open(f"/sys/fs/cgroup/system.slice/container{int(args[1].removeprefix('tp-gpu-user'))}.service/cgroup.procs") as f:
+            mine = f.read().split()
+        found = [x for x in out("pgrep", "-f", args[4]).split() if x in mine]
+        sys.exit(sp.run(["kill", *found]).returncode if found else 1)
     elif args[:1] == ["exec"]:
         n = int(args[1].removeprefix("tp-gpu-user"))
         assert args[2:] == ["/usr/sbin/sshd", "-T", "-f", "/etc/tp-gpu/sshd_config"], args
@@ -79,6 +95,11 @@ def main():
         head, *lines = out("ps", *args[2:]).splitlines()                # as Docker does it: only the lines of the container
         at = head.split().index("PID")
         print("\n".join([head, *(x for x in lines if x.split()[at] in mine)]))
+    elif args[:3] == ["inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}"]:
+        for x in args[3:]:
+            n = int(x.removeprefix("tp-gpu-user"))
+            with open(f"/run/container{n}/id") as f:
+                print(f"/{x}", f.read(), out("systemctl", "show", "-p", "ExecMainStartTimestampMonotonic", "--value", f"container{n}").strip())
     elif args[:2] == ["container", "inspect"]:
         there = [x for x in args[2:] if int(x.removeprefix("tp-gpu-user")) in running()]
         print(json.dumps([{"Name": "/" + x, "State": {"Running": True, "StartedAt": "2099-01-01T00:00:00Z"}, "Image": "sha256:0", "Mounts": []}
