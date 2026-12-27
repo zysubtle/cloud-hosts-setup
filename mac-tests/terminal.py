@@ -1,0 +1,81 @@
+"""Runs tp-admin.py on a terminal and answers it the way an administrator would."""
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import time
+
+PYTHON = os.environ.get("TP_ADMIN_PYTHON") or shutil.which("python3")
+WHO = {"跳板机": "jump", "Claude 服务器": "claude", "GPU 服务器": "gpu"}
+ASKED = re.compile("(?m)^  (" + "|".join(WHO) + r")上 \S+ 的 sudo 密码（输入时不显示）：")       # the tool's own words start here
+
+
+def put(question):
+    """A question of a script that is put to the administrator, up to the line of the tool that waits for the answer."""
+    return question + r"[\s\S]*?\n    你的回答，送到.*?："
+
+
+class Terminal:
+    """One run of the tool. The text it showed is in text, its exit code in code.
+
+    answers    [(what to wait for (regex), what to type or do)], in this order, all of them
+    always     the same, whenever it comes up
+    passwords  typed when the tool asks for the sudo password of a machine; a function is called first and returns it
+    others     {file object: function to call when it can be read}
+    silence    seconds without any output after which the run has failed"""
+
+    def __init__(self, tool, args, home, config, passwords, answers=(), always=(), others=None, env=None, timeout=600, silence=60, started=None):
+        out, seen, asks, told = b"", 0, 0, [0] * len(always)
+        self.left, end, quiet, others = list(answers), time.time() + timeout, time.time(), others or {}
+        base = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}
+        base.update({"HOME": str(home), "LANG": "C.UTF-8", "TERM": "dumb", "COLUMNS": "500", **(env or {})})      # wide: no line is folded
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execvpe(PYTHON, [PYTHON, "-B", str(tool), args[0], "-F", str(config), *args[1:]], base)
+        if started:
+            started(self)
+        try:
+            while True:
+                if time.time() > end or time.time() - quiet > silence:
+                    raise AssertionError(f"stuck, waiting for {self.left[:1]}")
+                ready = select.select([self.fd, *others], [], [], .2)[0]
+                quiet = time.time() if ready else quiet
+                for f in ready:
+                    if f in others:
+                        others[f]()
+                if self.fd in ready:
+                    try:
+                        data = os.read(self.fd, 65536)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    out += data
+                text = out.decode("utf-8", "replace").replace("\r\n", "\n")
+                for m in list(ASKED.finditer(text))[asks:]:
+                    asks += 1
+                    word = passwords[WHO[m[1]]]
+                    self.type(word() if callable(word) else word)
+                for i, (what, reply) in enumerate(always):
+                    for m in list(re.finditer(what, text))[told[i]:]:
+                        told[i] += 1
+                        self.type(reply)
+                while self.left and (m := re.search(self.left[0][0], text[seen:])):
+                    seen += m.end()
+                    act = self.left.pop(0)[1]
+                    act = act() if callable(act) else act
+                    if act is not None:
+                        self.type(act)
+        except BaseException:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+            raise
+        finally:
+            os.close(self.fd)
+            self.text = out.decode("utf-8", "replace").replace("\r\n", "\n")
+        self.code = os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+
+    def type(self, text):
+        os.write(self.fd, (text if text in ("\x03", "\x04") else text + "\n").encode())
