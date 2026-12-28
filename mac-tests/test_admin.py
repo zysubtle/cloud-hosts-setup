@@ -5,8 +5,9 @@
 
 Without a scenario all of them run, one after the other. Each has a simulated site of its own (simulated.py): the tool is
 the unmodified file, on a terminal, over real SSH. TP_ADMIN_PYTHON chooses the Python that plays the Mac's.
-The scenarios "upgrade" and "second" take the first two packages of the tool from the history of this repository (commits
-c5b95ab and bdc59db). Without the history, TP_ADMIN_FIRST and TP_ADMIN_SECOND say where these ZIPs are.
+The scenarios "upgrade", "second" and "third" take the first three packages of the tool from the history of this repository
+(commits c5b95ab, bdc59db and 39385ba). Without the history, TP_ADMIN_FIRST, TP_ADMIN_SECOND and TP_ADMIN_THIRD say where
+these ZIPs are.
 Run only as an unprivileged Linux account that may be thrown away. Nothing outside the test folder is changed."""
 import ast
 import base64
@@ -177,6 +178,13 @@ def questions(source):
     return out
 
 
+def goes_through(source):
+    """{function: the steps that it goes through one after the other, and has to have on record}."""
+    return {f.name: {x.elts[0].value for x in ast.walk(c) if isinstance(x, ast.Tuple) and len(x.elts) == 3 and isinstance(x.elts[0], ast.Constant)}
+            for f in ast.walk(ast.parse(source)) if isinstance(f, ast.FunctionDef)
+            for c in ast.walk(f) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "run_steps"}
+
+
 def scenario_table():
     """Every place where a script asks is answered by a rule, or left to the administrator on purpose."""
     tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
@@ -189,6 +197,9 @@ def scenario_table():
         with zipfile.ZipFile(io.BytesIO(packs[role][0])) as z:
             source = z.read("tp-gpu-kit/" + tool.SCRIPTS[role])
         verify(f"{role}: the answers were checked against the script in this pack", hashlib.sha256(source).hexdigest() == sha)
+        mine = {k: v for k, v in tool.STEPS.items() if k in ({"gpu": ("gpu", "vm")}.get(role, (role,)))}
+        verify(f"{role}: every step that the script goes on with when it is not on record is one that the tool looks for",
+               mine == {k: goes_through(source.decode())[f"{k}_role"] - ({"from"} if k == "jump" else set()) for k in mine})
         rules = [(step, start.replace("{name}", "X")) for t in TABLES[role] for step, start, _ in tool.ANSWERS[t]]
         notes, elsewhere, seen, unknown = [n[:2] for n in tool.NOTES], set(ELSEWHERE[role].split()), set(), []
         asked = questions(source.decode())
@@ -234,9 +245,9 @@ def scenario_table():
     started = {k: [{"own": x, "cmd": x, "why": "", "rc": 0, "said": ""} for x in v] for k, v in tool.OWN.items()}
 
     class Here(dict):
-        s = {"claude_from": "198.51.100.7,203.0.113.0/28"}
+        s = {"claude_from": "198.51.100.7,203.0.113.0/28", "claude_to": "192.0.2.9", "claude_port": "22"}
     here = Here(jump=server)
-    server.facts["state"] = {}
+    server.facts["state"] = {"jump": {"done": ["claude", "relay", "site"], "claude": Here.s["claude_from"], "hop1": "192.0.2.9", "hop1_port": 22}}
 
     def found(text="", limits=(), end=0, error="", odd=(), blind=""):
         server.call = lambda program, *ips: {"limits": list(limits) * len(ips) if ips == ("198.51.100.7", "203.0.113.0") else [], "error": error}
@@ -263,7 +274,16 @@ def scenario_table():
     server.call = broken
     old, own = tool.findings(here, server, talk)
     verify("   and when the connection breaks meanwhile, nothing that was found is lost", old == ["！還沒有", warning] and [str(x) for x in own] == [
-        "the connection broke", "所以其余的没有检查完，状态未知"])
+        "the connection broke", "所以其余的没有检查完，状态未知，包括装好的地址和设置是不是相同"])
+
+    def warned(*_, **__):
+        raise tool.Halt("the program did not end well", f"sudo: unable to resolve host x\n{RECORD['jump']}（格式不对，不是一份完整的记录：x）")
+    try:
+        said = tool.Server.probe(SimpleNamespace(key="jump", role="jump", open=lambda: None, home="/x", folder=tool.FOLDER, call=warned, want=None))
+    except tool.Halt as e:
+        said = e
+    verify("a record that is cut off, and sudo has something to say of its own first: what to do about the record is said, with both lines",
+           "把它改名成 jump.json.bad，执行 setup" in str(said) and len(said.said.splitlines()) == 2)
 
     class Knock:
         """The machine that knocks at the jump; what it answers."""
@@ -326,9 +346,9 @@ def scenario_table():
             ("is not there", run("no-such-command", "x"), "", "no-such-command x（没有这个命令）"), ("may not be executed", run(file), "", "Permission denied")):
         verify(f"a command that {what}: {why or 'no complaint'}", got[0] == out_ and (why in got[1] if why else got[1] == ""))
 
-    def people(here, there):
-        return tool.people(Here(jump=SimpleNamespace(facts={"state": {"jump": {"users": {"x": here} if here else {}}}}),
-                                vm=SimpleNamespace(facts={"users": [{"name": "x", "n": 1, "active": True, "provisioning": None, **there}] if there else []})))
+    def people(here, there, kept=(("容器", {}),), **more):
+        return tool.people(Here(jump=SimpleNamespace(facts={"state": {"jump": {"users": {"x": here} if here else {}}}}), vm=SimpleNamespace(
+            facts={"users": [{"name": "x", "n": 1, "active": True, "provisioning": None, **there}] if there else [], "kept": dict(kept), **more})))
     have = {"key": "ssh-ed25519 " + "K" * 68, "port": 2222, "hostkey": "H"}
     mine = {**have, "entry": 24222}
     for what, here_, there, said in (
@@ -343,7 +363,13 @@ def scenario_table():
         found_, waiting = people(here_, there)
         verify(f"a colleague of whom {what.strip()}: {said or 'nothing to say'}",
                not waiting and ([said in k and v == ["x"] for k, v in found_.items()] == [True] * bool(said)))
+    verify("   Docker did not answer: nobody can say that he has no container. When it did list all containers, that is enough", [
+        ("VM 的登记里没有他。Docker 没有回答" in x, "VM 里没有他的容器" in x) for kept, more in (((), {}), ((), {"containers": []}), ((("容器", {}),), {}))
+        for x in people(mine, None, kept, **more)[0]] == [(True, False), (False, True), (False, True)])
     verify("   and one the jump does not know is not a fault", people(None, have) == ({}, ["x"]) and people(None, {**have, "active": False}) == ({}, []))
+    for direct, said in ({"hostkey": "OTHER"}, "不是现在登录到的这一台"), ({}, "没有核对，状态未知"), (None, "没有核对，状态未知"), ({"port": 22}, "没有核对，状态未知"):
+        got = tool.apart(Here(jump=SimpleNamespace(facts={"state": {"jump": {"direct": direct}}}), gpu=SimpleNamespace(keys=["H"])))
+        verify(f"the GPU server on the jump's record is {direct}: {said}", said in got and ("不是现在登录到的" in got) == bool(direct and "hostkey" in direct))
     with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
         tool.CONF = Path(d)
         tool.mark("close", "x", "SHA256:x")
@@ -362,7 +388,7 @@ def scenario_table():
                and tool.marked("close") == {"x": "SHA256:x"})
         tool.mark("close", "x", tool.fingerprint(new))
         verify("   his container has the new key, and he was taken off the jump by hand: he has no way in at all now, and that is said", [
-            (["新旧两边都进不来。执行 add" in x and "要退回旧的那台" in x for x in found], waiting) for found, waiting in (
+            (["新旧两边都不能再登录，以前登录的连接还没有确认都断开，可能还能用。执行 add" in x and "要退回旧的那台" in x for x in found], waiting) for found, waiting in (
                 people(None, {**have, "key": k}) for k in (new, old))] == [([True], []), ([], ["x"])])
     tool.CONF = Path("/nowhere")
 
@@ -385,7 +411,8 @@ def scenario_table():
     def vm(users, running=(), text=""):
         """What is found in the VM with these users on record, and these containers running."""
         there = SimpleNamespace(key="vm", by_hand="ssh tp-gpu-vm", script="tp-gpu-kit/gpu-side.py", role="gpu", want=None, probe=lambda: None,
-                                facts={"users": users, "kept": {"容器": {x: "" for x in running}, "开机": {}}, "unread": {}})
+                                facts={"state": {"vm": {"done": list(tool.STEPS["vm"])}}, "users": users, "unread": {},
+                                       "kept": {"容器": {x: "" for x in running}, "开机": {}}})
         talk = SimpleNamespace(text=text, stuck="", menu=[], trusted=True, offers=[], end=0, ran=started["vm"], odd=[], blind="")
         old, own = tool.findings(Here(vm=there), there, talk)
         return old, "\n".join(f"{x}\n{getattr(x, 'said', '')}".strip() for x in own)
@@ -734,8 +761,19 @@ def scenario_precheck():
         stops("another system", "系统是 Debian 12，要是 Ubuntu 22.04 或 24.04",
               change={s.machines["jump"] / "etc/os-release": 'ID=debian\nVERSION_ID="12"\nPRETTY_NAME="Debian 12"\n'})
         gpu_file, vm_file = s.machines["gpu"] / "var/lib/tp-gpu-setup/gpu.json", s.machines["vm"] / "var/lib/tp-gpu-setup/vm.json"
-        stops("a GPU server that is not deployed", "GPU 服务器还没有部署完", change={gpu_file: {**gpu, "done": gpu["done"][:-1]}})
-        stops("a VM that is not finished", "VM 还没有设定完", change={vm_file: {**vm, "done": vm["done"][:-1]}})
+        again = "，不要放回旧的记录。已经在用、没有重装过的：先登录那台查明，有备份就放回去；没有的话，也不要执行它的设定脚本"
+        stops("a GPU server that is not deployed", "GPU 服务器设定脚本的进度记录不完整。还没有装好、正在重装的：照 GPU 手册装好它和 VM" + again,
+              change={gpu_file: {**gpu, "done": gpu["done"][:-1]}})
+        stops("a VM that is not finished", "VM 设定脚本的进度记录不完整。还没有装好、正在重装的：照 GPU 手册装好" + again,
+              change={vm_file: {**vm, "done": vm["done"][:-1]}})
+        for file, said in ((gpu_file, "GPU 服务器没有设定脚本的进度记录。还没有装好、正在重装的：照 GPU 手册装好它和 VM" + again),
+                           (vm_file, "VM 没有设定脚本的进度记录。还没有装好、正在重装的：照 GPU 手册装好" + again)):
+            text = file.read_text()
+            file.unlink()
+            out = s.admin("setup", "--check-only", rc=1)
+            file.write_text(text)
+            verify(f"stops: {file.stem} without a record. Nobody can see whether it is new or has lost it: both are said, with what to do",
+                   said in out and f"/var/lib/tp-gpu-setup/{file.name}（没有这个文件）" in out)
         question = r"指纹相同，是 VM 自己换过主机金钥？\[y/N\]："
         stops("a VM that is not the one in this GPU server", "不是这台 GPU 服务器里的那一个", f"登录到的是 {fingerprint(s.hostkey('vm'))}。\n",
               "ssh-keyscan -t ed25519 172.31.251.2", change={gpu_file: {**gpu, "vm_hostkey": other}}, answers=[(question, "n")])
@@ -747,12 +785,17 @@ def scenario_precheck():
         gpu_file.write_text(json.dumps({**gpu, "vm_hostkey": lab.key(s.w / "third")}))
         out = s.admin("setup", "--check-only", rc=1, answers=[(question, "n")])
         verify("   and once more when the GPU server has another one on record", "不是这台 GPU 服务器里的那一个" in out)
+        gpu_file.write_text(json.dumps({k: v for k, v in gpu.items() if k != "vm_hostkey"}))
+        out = s.admin("setup", "--check-only", rc=1, answers=[(r"  指纹相同？\[y/N\]：", "n")])
+        verify("   and when it has none on record any more: it is not passed over", "GPU 服务器的进度记录里没有记着" in out and "不是这台 GPU 服务器里的那一个" in out)
         stops("a jump with a Switch", "经 Switch 的路线", change={jump_state: {"profile": "TPGPU1", "done": ["claude"], "claude": OUT, "from": "192.0.2.7"}})
         stops("a jump that was set up with another address", f"│ Claude 服务器的出口 IP：装好的是 192.0.2.7，设置里是 {OUT}\n", "setup --edit",
               change={jump_state: {"profile": "TPGPU1", "done": ["claude"], "claude": "192.0.2.7"}})
-        out = stops("a record on a server that cannot be read", "Claude 服务器送来的内容看不懂",
-                    change={claude_state: {"profile": "TPGPU1", "done": 5}})
-        verify("   the other machines are still checked", all(f"✓ {x}" in out for x in ("跳板机", "GPU 服务器", "VM")))
+        for done in (5, ["tools", ["site"]]):
+            out = stops("a record on a server that is not one", "Claude 服务器设定脚本的进度记录不能用",
+                        "│ /var/lib/tp-gpu-setup/claude.json（格式不对，不是一份完整的记录：done 不是步骤的清单）",
+                        change={claude_state: {"profile": "TPGPU1", "done": done}})
+            verify("   the other machines are still checked", all(f"✓ {x}" in out for x in ("跳板机", "GPU 服务器", "VM")))
         stops("a machine that already has another role", "这台已经设定成 GPU 服务器，不能再当跳板机",
               change={s.machines["jump"] / "var/lib/tp-gpu-setup/gpu.json": {"profile": "TPGPU1", "done": []}})
 
@@ -1350,7 +1393,8 @@ def scenario_doubts():
                and "VM 还没有换完" in out and "✓ VM " not in out.split("5/11")[1])
         out = s.admin("check", rc=1)
         verify("   check says so too, and names what is not finished yet", re.search(r"！ *VM +要处理的\n +上次换成这一版时换到一半停下了", out)
-               and re.search(r"！ *跳板机 +要处理的\n    │ .*走哪條路線.*[\s\S]*?\n +还没有装完，脚本停在上面这个提问", out))
+               and re.search(r"！ *跳板机 +要处理的\n    │ .*走哪條路線.*[\s\S]*?\n +还没有装完，脚本停在上面这个提问", out)
+               and not any(x in out for x in ("进度记录", "没有这个文件", "没有核对", "不见了")))
 
         # an exit address nobody has seen yet, and a WireGuard peer that is gone afterwards
         s.set(gpu_from=f"{G},10.0.0.5")
@@ -1661,7 +1705,10 @@ def scenario_later():
 def scenario_moved():
     """The jump has another address or another host key; the VM is off; a server does not answer any more."""
     with site() as s:
+        record, first = s.conf / "before.json", []          # what the tool itself has put on record before it installed
+        s.hook = lambda q: first.append(json.loads(record.read_text())) if record.exists() and not first else None
         installed(s)
+        s.hook = None
         codec = joint.load(s.roles["jump"] / "claude-side.py")
         records = {k: s.machines[k] / f"var/lib/tp-gpu-setup/{k}.json" for k in ("claude", "gpu")}
         first_code = s.state("claude")["site"]
@@ -1709,7 +1756,7 @@ def scenario_moved():
         marks = dict(x.lstrip("/").split(" ", 1) for x in s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}",
                                                                    "tp-gpu-user1", "tp-gpu-user2")[1].splitlines())
         boot = (s.machines["vm"] / "proc/sys/kernel/random/boot_id").read_text().strip()
-        (s.conf / "before.json").write_text(json.dumps({"vm": {"容器": {k: f"/{k} {v}" for k, v in marks.items()}, "开机": {"": boot}}}))
+        record.write_text(json.dumps({**first[0], "vm": {"容器": {k: f"/{k} {v}" for k, v in marks.items()}, "开机": {"": boot}}}))
         out = s.admin("check", rc=1)
         verify("the VM is off: only the VM is reported, with where to look", re.search(
             r"✗ 登录不了 VM：连不到.*\n    改用原来的登录方式也不行：登录不了 VM：连不到.*\n    GPU 服务器登录得了的话.*：sudo virsh list --all\n    │ ", out)
@@ -2588,6 +2635,13 @@ def scenario_revoked():
         s.docker_fails = "top"
         out = s.admin("remove", "five", rc=3, answers=[(alone, "n")])
         verify("   the list of what runs there fails: the same", "看不到容器现在怎样" in out and running(n))
+        s.docker_fails = "ps"
+        out = s.admin("add", rc=1, answers=[("  > ", usercode(s, "six"))])
+        verify("   and nobody new is let in meanwhile: that he has no container yet cannot be seen either. Nothing is begun", "开始？" not in out
+               and "Cannot connect to the Docker daemon" in out and "没有办法核对登记是不是现在用的那一份" in out and "six" not in jump())
+        out = s.admin("remove", "six", rc=1, answers=[(r"名称没有打错？.*\[y/N\]：", "y")])
+        verify("   nor does remove say that there is nobody of this name in the VM", "没有办法核对登记是不是现在用的那一份" in out and "VM 上没有这位用户的容器" not in out
+               and "本来就没有 six" not in out and "VM 上的容器还没有动，原因在上面" in out)
         s.docker_fails = ""
         s.hidden = {n}
         out = s.admin("remove", "five", rc=1, answers=[(r"移除 five？\[y/N\]：", "y"), (put(r"停止並移除 five 的容器？.*\[[yY]/[nN]\]："), "n")])
@@ -2795,7 +2849,8 @@ def scenario_handover():
         verify("the line breaks right after the key was replaced: the old connections are still open, and no access code is given", "3/3" not in out
                and not joint.codes(out, "ACCESS") and not s.old_path(2, two.key) and two.shared() and s.answers(two.own) and s.answers(two.over))
         verify("   check names him. Taking him off the jump alone would leave him no way in at all: it says how to go back to the old server", re.search(
-            r"\n +two：登记了，还没有开通。再执行一次 add，贴同一个同事码。VM 里已经换成新的金钥，用原来的进不来了：.*照 README 第 3 节「要退回旧的那台」做\n",
+            r"\n +two：登记了，还没有开通。再执行一次 add，贴同一个同事码。VM 里已经换成新的金钥：用原来的不能再登录，以前登录的连接还没有确认都断开，可能还能用。"
+            r".*照 README 第 3 节「要退回旧的那台」做\n",
             s.admin("check", rc=1)))
         def deaf(q):
             """Docker stops answering when the jump's script is at work."""
@@ -3037,6 +3092,39 @@ def scenario_halfway():
         use(s, "four", out)
         verify("   which works", s.works("four") and "登记对不上" not in s.admin("check"))
 
+        # they come over from the old server, one with a new key, one with the old one. The jump opens the way in, and the line breaks before its answer is here
+        one, two = Colleague(s, "one", 1), Colleague(s, "two", 2)
+        (s.w / "home-one/.ssh").mkdir(parents=True, mode=0o700)
+        for end in ("", ".pub"):
+            (s.w / f"home-one/.ssh/tp_gpu_ed25519{end}").write_bytes(Path(f"{one.key}{end}").read_bytes())
+            (s.w / f"home-one/.ssh/tp_gpu_ed25519{end}").chmod(0o600)
+        for who, more, old in ((two, [(put(r"換成這把新的.*\[y/N\]："), "y")], "已经进不了这个容器。用新的确认好了，再到那台的选单选「移除同事」"),
+                               (one, [], "金钥没有换过的话，对方在旧的 Claude 服务器上仍然连得上。要断的话，马上到那台的选单选「移除同事」")):
+            name = {1: "one", 2: "two"}[who.n]
+            code = usercode(s, name)
+            broken("jump", menu, 4)
+            out = s.admin("add", rc=1, answers=[("  > ", code), START, *more])
+            s.settle()
+            verify(f"{name} comes over, and the line breaks when the jump has opened the way in: there is no code yet", "TPGPU1-ACCESS" not in out
+                   and "原来那台跳板机上还有" not in out and s.state("jump")["users"][name].get("entry"))
+            verify("   check names him, with what to do", re.search(rf"\n +{name}：add 停在一半：.*工具还没有印出连线码。再执行一次 add，贴同一个同事码（后来手工做完的也一样）\n", s.admin("check", rc=1)))
+            if who is two:              # and he has made another key in the meantime. What is left to be said does not depend on that
+                for f in (s.w / "home-two/.ssh").glob("tp_gpu*"):
+                    f.unlink()
+                code = usercode(s, name)
+            else:                       # he is taken off the jump by hand: he is one of those that it does not know, as before
+                s.manage("jump", ["3", name, "y", ""])
+                verify("   taken off the jump by hand in between: nothing is half done, he simply is not registered", re.search(
+                    rf"现在这台跳板机没有登记的用户.*\n    │ {name}\n", s.admin("check")))
+            out = s.admin("add", answers=[("  > ", code), START, *more])
+            verify("   the same command gives him the code, and says what is to be done on the old jump. That was not said yet", joint.codes(out, "ACCESS")
+                   and re.search(rf"原来那台跳板机上还有 {name} 的登记，{old}", out))
+            use(s, name, out)
+            out = s.admin("add", answers=[("  > ", code), START])
+            verify("   once more: that is not said again, and check is content", s.works(name) and "原来那台跳板机" not in out and "登记对不上" not in s.admin("check"))
+        verify("   the one with the new key is out on the old side, the other one is not, and neither container was started anew", two.all_closed()
+               and one.all_open() and one.still_there() and two.still_there())
+
 
 def scenario_unread():
     """What could not be read is not taken for nothing, and not for the same as before."""
@@ -3055,8 +3143,19 @@ def scenario_unread():
         wg = gpu / "admin-bin/wg"
         text = wg.read_text()
         wg.unlink()
+        net = gpu / "sys/class/net/eth0/uevent"
+        net.parent.mkdir(parents=True)
+        net.write_text("INTERFACE=eth0\nIFINDEX=2\n")
         out = s.admin("setup", "--check-only")
         verify("a GPU server without WireGuard, as one that never had a Switch: that is nothing to complain about", "预检通过" in out)
+        for what, mode, said in (("cannot be read, so it may be one of WireGuard", 0, "INTERFACE=eth0\n"), ("is one of WireGuard", 0o644, "DEVTYPE=wireguard\n")):
+            net.write_text(said)
+            net.chmod(mode)
+            out = s.admin("setup", "--check-only", rc=1)
+            verify(f"   an interface that {what}, and there is no command to ask: that is said", re.search(
+                r"✗ GPU 服务器：没有读到 WireGuard 现在是怎样.*\n +│ wg show all allowed-ips（没有这个命令）", out))
+            net.chmod(0o644)
+        shutil.rmtree(gpu / "sys/class")
         (gpu / "admin-bin/virsh").rename(gpu / "virsh")
         out = s.admin("setup", rc=1)
         verify("a command that is not there at all: that is said", "没有读到 VM 现在是怎样" in out and "（没有这个命令）" in out)
@@ -3173,6 +3272,432 @@ def scenario_unread():
                    and "不能当成没有用户" in s.admin("add", rc=1, answers=[("  > ", code)]) and difference(state, trees(s)) == {})
             users.write_text(good)
         verify("   it is there again: all is well", s.admin("check").count("没有警告") == 4)
+        last = gpu / "etc/tp-direct/last.json"
+        last.write_text('{"id": "x1", "resu')
+        out = s.admin("check", rc=1)
+        verify("the GPU server's note about the last change of the direct connection is cut off: the file is named, and what was not compared", re.search(
+            r"！ *GPU 服务器 +要处理的\n +GPU 服务器上的程序没有执行完\n +│ /etc/tp-direct/last\.json（格式不对，不是一份完整的记录：.*）\n"
+            r" +所以其余的没有检查完，状态未知，包括直连接到的是不是现在这台跳板机\n", out) and out.count("没有警告") == 3)
+        last.rename(last.with_name("last.json.bad"))
+        verify("   moved out of the way, as the guide says: all is well", s.admin("check").count("没有警告") == 4)
+
+
+RECORD = {k: f"/var/lib/tp-gpu-setup/{k}.json" for k in ("jump", "claude", "gpu", "vm")}
+USERS = "/srv/tp-gpu/users.json"
+# how a record can be unusable: {what it is: (what happens to the file, what the tool must say about it)}
+SPOILT = {"not there": (lambda p: p.unlink(), "没有这个文件"), "empty": (lambda p: p.write_text(""), "是空的"),
+          "not readable": (lambda p: p.chmod(0), "读不到：Permission denied"), "a folder": (lambda p: (p.unlink(), p.mkdir()), "读不到：Is a directory"),
+          "cut off": (lambda p: p.write_text(p.read_text()[:30]), "格式不对，不是一份完整的记录"),
+          "a list": (lambda p: p.write_text("[]"), "格式不对，不是一份完整的记录"),
+          "not text": (lambda p: p.write_bytes(p.read_bytes().replace(b"{", b'{"\xff": 1, ', 1)), "格式不对，不是一份完整的记录：'utf-8' codec"),
+          "incomplete": (lambda p: p.write_text(json.dumps({**json.loads(p.read_text()), "done": [], "users": None})), "没有")}
+NAMES = {"jump": "跳板机", "claude": "Claude 服务器", "gpu": "GPU 服务器", "vm": "VM"}
+
+
+@contextlib.contextmanager
+def spoilt(s, now, ways):
+    """These files, {(machine, path): how}, are unusable: from the start (now), or from the moment when the machine's script has checked everything,
+    and the tool reads the state of the machine at last. None: as soon as what this yields is called."""
+    good, left = {k: (s.machines[k[0]] / k[1][1:]) for k in ways}, dict(ways)
+    kept = {k: (p.read_bytes(), p.stat().st_mode & 0o777) for k, p in good.items()}
+
+    def spoil(role):
+        for k in [k for k in left if role in (None, k[0])]:
+            SPOILT[left.pop(k)][0](good[k])
+    if now:
+        spoil(None)
+    elif now is not None:
+        s.hook = lambda q: spoil(q["role"]) if q["kind"] == "program" and q["args"][:1] == [q["role"]] else None
+    try:
+        yield spoil
+        assert not left, left
+    finally:
+        s.hook = None
+        for k, p in good.items():
+            if p.is_dir():
+                p.rmdir()
+            else:
+                p.unlink(missing_ok=True)
+            p.write_bytes(kept[k][0])
+            p.chmod(kept[k][1])
+
+
+def scenario_misread():
+    """A record of a machine cannot be used when check reads it. What it is, which machine, and what has not been compared: all that is said, the exit code
+    is not 0, and the other machines are checked. The machine's own script has just found nothing wrong."""
+    with site() as s:
+        out = s.admin("check", rc=1)
+        verify("before the first installation there is no record on the new machines: nobody calls that lost, or something that was not compared",
+               out.count("上没有角色包") == 4 and not any(x in out for x in ("进度记录", "没有这个文件", "没有核对", "不见了")))
+        installed(s)
+        code = usercode(s, "three")
+        use(s, "three", s.admin("add", answers=[("  > ", code), START]))
+        ways, roles = list(SPOILT), list(RECORD)
+        what = {"jump": "装好的地址和设置是不是相同", "claude": "它记着的是不是现在这台跳板机", "gpu": "直连接到的是不是现在这台跳板机", "vm": "设定步骤有没有做完"}
+
+        def said(out, role, how, users=""):
+            """What is said about the record of this machine that is spoilt like that, after its script was content."""
+            if SPOILT[how][1].startswith("格式不对"):       # it is not read any further
+                return re.search(rf"！ *{NAMES[role]} +要处理的\n +{NAMES[role]} ?设定脚本的进度记录不能用。先登录那台查明，有备份就放回去；没有的话，.*\n"
+                                 rf" +│ {RECORD[role]}（{SPOILT[how][1]}.*）\n +所以其余的没有检查完，状态未知，包括{what[role]}\n", out)
+            word = {"not there": "不见了", "incomplete": "不完整"}.get(how, "不能用")
+            return re.search(rf"！ *{NAMES[role]} +要处理的\n +设定脚本的进度记录{word}，所以没有核对{what[role]}，状态未知。.*\n +│ {RECORD[role]}（{SPOILT[how][1]}.*）\n", out)
+        for i in range(len(ways)):
+            now = {(role, RECORD[role]): ways[(i + k) % len(ways)] for k, role in enumerate(roles)}
+            with spoilt(s, False, now):
+                out = s.admin("check", rc=1)
+            verify("each machine's script is content, and then its record is " + ", ".join(f"{how} ({role})" for (role, _), how in now.items())
+                   + ": every one is named, with the reason, and what was not compared", all(said(out, role, how) for (role, _), how in now.items())
+                   and out.count("没有警告") == 0 and re.search(r"！ *用户 +跳板机和 VM 的登记没有核对，状态未知：跳板机.*的登记没有读到，或不能用，原因在上面", out))
+        for role in ("jump", "vm"):
+            for how in ("empty", "not there"):
+                with spoilt(s, False, {(role, RECORD[role]): how}):
+                    out = s.admin("check", rc=1)
+                compared = "登记没有核对" not in out and "没有登记的用户" in out
+                verify(f"only that of the {role}, {how}: the other three are checked, and nothing is wrong there. The users are "
+                       + ("compared all the same, their register is another file" if role == "vm" else "not compared, and that is said"),
+                       said(out, role, how) and out.count("没有警告") == 3 and compared == (role == "vm"))
+        for how in ways:
+            with spoilt(s, how in ways[:3], {("vm", USERS): how}):
+                out = s.admin("check", rc=1)
+            verify(f"the VM's register of its users is {how}: that is not a VM without users, and not one that agrees with the jump", re.search(
+                rf"│ {USERS}（{'里面没有用户的清单' if how == 'incomplete' else SPOILT[how][1]}.*）\n", out) and "不能当成没有用户" in out
+                and "不要执行它的设定脚本" in out and re.search("！ *用户 +跳板机和 VM 的登记没有核对，状态未知：VM ?的登记没有读到，或不能用", out)
+                and out.count("没有警告") == 3)
+        users = s.machines["vm"] / USERS[1:]
+        now = json.loads(users.read_text())
+        users.write_text(json.dumps({**now, "users": [x for x in now["users"] if x["name"] != "three"]}))
+        out = s.admin("check", rc=1)
+        verify("the VM's register is a copy from before somebody was added, and his container is running: it is not believed, and nobody is told that he has none, "
+               "or to let the script write the containers anew", re.search(rf"│ {USERS}（里面没有 tp-gpu-user3，容器却还在：不是现在用的那一份", out)
+               and "没有他的容器" not in out and "照上面说的选" not in out and re.search("状态未知：VM ?的登记没有读到，或不能用", out) and out.count("没有警告") == 3)
+        for cmd, rc, answers in ((("setup", "--check-only"), 1, []), (("add",), 1, [("  > ", code)]), (("remove", "three"), 3, [("只在跳板机上撤销 three？", "n")])):
+            out = s.admin(*cmd, rc=rc, answers=answers)
+            verify(f"   {cmd[0]} does not go by it either", "里面没有 tp-gpu-user3，" in out and "开始？" not in out and "VM 上没有这位用户的容器" not in out)
+        lab.stop(s.ends[3][0])
+        out = s.admin("check", rc=1)
+        verify("   the same when his container is stopped: Docker still has it", re.search(rf"│ {USERS}（里面没有 tp-gpu-user3，容器却还在：", out)
+               and "没有他的容器" not in out and "照上面说的选" not in out and re.search("状态未知：VM ?的登记没有读到，或不能用", out))
+        out = s.admin("remove", "three", rc=3, answers=[("只在跳板机上撤销 three？", "n")])
+        verify("   and remove does not say that he has none", "里面没有 tp-gpu-user3，" in out and "VM 上没有这位用户的容器" not in out)
+        s.docker_fails = "ps"
+        out = s.admin("check", rc=1)
+        s.docker_fails = ""
+        verify("   Docker does not answer: nobody knows whether he has one, and that is said", re.search(
+            r"\n +three：跳板机上开通了，VM 的登记里没有他。Docker 没有回答，不知道有没有他的容器，状态未知。", out) and "VM 里没有他的容器" not in out)
+        for p in (*s.ends.pop(3), s.vm_ports.pop(3)):
+            lab.stop(p)
+        s.endpoint(3)
+        users.write_text(json.dumps({**now, "users": [None]}))
+        out = s.admin("check", rc=1)
+        verify("   what is in it are not users at all: the script ends with an error, and the file is named", re.search(rf"│ {USERS}（里面没有用户的清单）", out)
+               and "所以没有检查，状态未知" in out and re.search("！ *用户 +跳板机和 VM 的登记没有核对，状态未知：VM ?的登记没有读到，或不能用", out)
+               and out.count("没有警告") == 3)
+        users.write_text(json.dumps(now))
+        record = s.machines["jump"] / RECORD["jump"][1:]
+        good = record.read_text()
+        record.write_text(json.dumps({**json.loads(good), "users": {k: {**v, "removing": True} for k, v in json.loads(good)["users"].items()}}))
+        out = s.admin("check", rc=1)
+        record.write_text(good)
+        verify("the jump has something odd on record about a user: it is the jump that is named, not the VM", "跳板机送来的内容看不懂" in out
+               and "VM送来的内容看不懂" not in out and "VM 送来的内容看不懂" not in out)
+        verify("everything can be read again: all is well, and nobody was interrupted", s.admin("check").count("没有警告") == 4 and s.works("three"))
+        settings, config = s.conf / "settings.json", s.mac / "ssh_config"
+        kept, ways_in = settings.read_text(), config.read_text()
+        config.write_text(ways_in.replace(f"  Port {s.admin_port['jump']}\n", f"  Port {lab.free(J)}\n"))
+        s.set(sure=sorted({*json.loads(kept)["sure"], *s.sure}))        # not installed by this Mac; the address of the jump was asked about once
+        out = s.admin("check", rc=1)
+        config.write_text(ways_in)
+        verify("a Mac that has not finished a setup of its own yet, and the jump cannot be reached: nobody knows whether it is installed, so it is said that "
+               "the users were not compared", "登录不了 跳板机：连不到" in out and re.search("！ *用户 +跳板机和 VM 的登记没有核对，状态未知：跳板机的登记没有读到", out))
+        verify("   nor whether the others have this jump on record, and can reach it", re.search(
+            r"\n +跳板机这次没有检查完，状态未知。其他几台记着的是不是它、现在连不连得到它，也没有核对\n", out) and out.count("没有警告") == 2)
+        verify("   it can be reached again: they are compared, also from this Mac", "登记没有核对" not in s.admin("check"))
+        for how, silent in (("empty", False), ("cut off", False), ("not there", True), ("incomplete", True)):
+            with spoilt(s, True, {("jump", RECORD["jump"]): how}):
+                out = s.admin("check", rc=1)
+            verify(f"   the record of the jump is {how}: " + ("it may simply not be installed yet, so nothing is said about users" if silent else
+                                                             "it was installed, so the file is named, and that the users were not compared"),
+                   silent == ("登记没有核对" not in out) and silent == (f"{RECORD['jump']}（{SPOILT[how][1]}" not in out) and out.count("没有警告") == 3)
+        for role in ("gpu", "vm"):
+            with spoilt(s, True, {(role, RECORD[role]): "not there"}):
+                s.asked.clear()
+                out = s.admin("check", rc=1)
+                verify(f"   there is no record of the {role}, which was finished before this Mac had any settings: its script is not started, and writes no new one",
+                       f"{NAMES[role]}{' ' * (role == 'vm')}没有设定脚本的进度记录" in out and role not in [x[0] for x in s.asked]
+                       and not (s.machines[role] / RECORD[role][1:]).exists())
+        with spoilt(s, True, {("jump", RECORD["jump"]): "not there"}):
+            for cmd, answers in ((("add",), [("  > ", usercode(s, "four"))]), (("remove", "three"), [])):
+                s.asked.clear()
+                out = s.admin(*cmd, rc=1, answers=answers)
+                verify(f"   {cmd[0]}, before the jump is installed: setup comes first, and nothing is begun", re.search(
+                    rf"跳板机还没有装好这一版：先执行 setup。急着移除用户的话，先到他们现在用的那台跳板机.*\n +│ {RECORD['jump']}（没有这个文件）", out)
+                    and not s.asked)
+        with spoilt(s, True, {("gpu", RECORD["gpu"]): "not there"}):
+            out = s.admin("remove", "three", rc=3, answers=[("只在跳板机上撤销 three？", "n")])
+        verify("   remove does not know which jump the direct connection goes to, and leaves the container alone", "这次不能动 VM 上的容器" in out
+               and "GPU 服务器没有设定脚本的进度记录" in out)
+        settings.write_text(kept)
+        s.manage("jump", ["1", usercode(s, "four"), ""])
+        with spoilt(s, True, {("vm", USERS): "empty"}):
+            out = s.admin("check", rc=1)
+        verify("somebody is registered on the jump and has no way in yet, and the VM's register cannot be read: what the jump says itself is shown, as a clue",
+               re.search(r"！ *用户 +跳板机和 VM 的登记没有核对，状态未知：VM ?的登记没有读到，或不能用，原因在上面\n +跳板机的脚本检查时提到的，也没有和 VM 核对过：\n"
+                         r" +│ 等開通碼的同事：four\n", out))
+        verify("   it can be read again: he is named, with what to do next", re.search(r"\n +four：登记了，还没有开通。再执行一次 add，贴同一个同事码。", s.admin("check", rc=1)))
+
+
+def scenario_ownfiles():
+    """The records of the tool on the Mac itself cannot be used. That is said, with what is not known any more, and nothing is taken for well."""
+    with site() as s:
+        record, notes, settings = (s.conf / f"{x}.json" for x in ("before", "unfinished", "settings"))
+        first = []                                          # what the tool itself has put on record before it installed
+        s.hook = lambda q: first.append(record.read_text()) if record.exists() and not first else None
+        installed(s)
+        s.hook = None
+        code = usercode(s, "three")
+        use(s, "three", s.admin("add", answers=[("  > ", code), START]))
+        good, whole = settings.read_text(), trees(s)
+        marks = s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", *s.docker("ps", "--format", "{{.Names}}")[1].split())[1].splitlines()
+        marks = json.loads(first[0]) | {"vm": {**json.loads(first[0])["vm"], "容器": {x.split()[0].lstrip("/"): x.strip() for x in marks}}}
+        half, marks = json.dumps({"vm": marks["vm"]}), json.dumps(marks)
+        bad = {"cut off": '{"vm": {"容', "a list": "[]", "empty": "", "without a word in it": "{}", "of another kind": '{"vm": 5}', "about another machine": '{"x": {}}',
+               "without the GPU server": half}
+        for what, text in bad.items():
+            record.write_text(text)
+            out = s.admin("check", rc=1)
+            verify(f"what was there before the installation is on record, and the record is {what}: it is not compared, and that is said. The rest is checked",
+                   re.search(r"！没有和安装前的比对：.*before\.json 的内容坏了。安装前是怎样，没有东西可以比对了，状态未知", out)
+                   and out.count("没有警告") == 4 and record.read_text() == text)
+        out = s.admin("setup", rc=1)
+        verify("   setup has nothing to do, and says so as well", "before.json 的内容坏了" in out and "开始？" not in out and record.read_text() == text)
+        shutil.rmtree(s.w / "admin-claude/tp-r2.3.6")
+        for what, text in bad.items():
+            record.write_text(text)
+            out = s.admin("setup", rc=1, answers=[START])
+            verify(f"   there is something to do, and the record is {what}: setup stops before it changes anything on the four", "before.json 的内容坏了" in out
+                   and "4/11" not in out and not (s.w / "admin-claude/tp-r2.3.6").exists() and record.read_text() == text)
+        record.unlink()
+        verify("   without it, setup does it", "接着执行 add" in s.admin("setup", answers=[START]) and not record.exists() and (s.w / "admin-claude/tp-r2.3.6").exists())
+        record.write_text(marks)
+        with spoilt(s, True, {("jump", RECORD["jump"]): "empty"}):
+            out = s.admin("check", rc=1)
+        verify("the record is good, and that of the jump is not: what was there before is compared all the same", "✓ 和安装前记下的相同：" in out
+               and "登记没有核对，状态未知" in out and not record.exists())
+        record.write_text(marks)
+        with spoilt(s, True, {("vm", RECORD["vm"]): "cut off"}):
+            out = s.admin("check", rc=1)
+        verify("   that of the VM is cut off: it is not compared, for this reason, and stays on record", re.search(
+            rf"✗ 没有和安装前的比对：VM ?设定脚本的进度记录不能用。.*\n +│ {RECORD['vm']}（格式不对", out) and record.read_text() == marks)
+        record.unlink()
+        for what, text in {**{k: v for k, v in bad.items() if k in ("cut off", "a list", "empty")}, "of another kind": '{"close": 5}'}.items():
+            notes.write_text(text)
+            out = s.admin("check", rc=1)
+            verify(f"the notes about who is half done are {what}: that is said, and that the users were not compared to the end", re.search(
+                r"！ *用户 +登记没有核对完，状态未知。.*unfinished\.json 的内容坏了。里面记着哪几位的 add、remove 做到一半", out) and out.count("没有警告") == 4)
+            for cmd, answers in ((("add",), [("  > ", code)]), (("remove", "three"), [("移除 three？", "y")])):
+                s.asked.clear(), s.ran.clear()
+                out = s.admin(*cmd, rc=1, answers=answers)
+                verify(f"   {cmd[0]} stops before it changes anything", "unfinished.json 的内容坏了" in out and not s.asked and not s.ran
+                       and notes.read_text() == text)
+        notes.unlink()
+        for what, text in (("cut off", good[:40]), ("a list", "[]"), ("empty", "")):
+            settings.write_text(text)
+            for cmd in ("check", "setup"):
+                began = len(s.programs)
+                out = s.admin(cmd, rc=1)
+                verify(f"the settings are {what}: {cmd} does not log in anywhere, and does not ask for them as if there never were any",
+                       "settings.json 的内容坏了。把它删掉，再执行一次 setup：设置要重新填一次" in out and len(s.programs) == began and settings.read_text() == text)
+        settings.write_text(good)
+        record.write_text(marks), notes.write_text("{}")
+        for file, said in ((record, "没有和安装前的比对："), (notes, "登记没有核对完，状态未知。"), (settings, "✗ ")):
+            file.chmod(0)
+            out = s.admin("check", rc=1)
+            file.chmod(0o600)
+            verify(f"{file.name} cannot be read, and may still be good: nobody is told to delete it", re.search(
+                rf"{said}.*{file.name} 读不到：Permission denied。内容可能还是好的，先不要删", out) and "删掉" not in out)
+        record.unlink(missing_ok=True)                      # it could be read again, and was the same: then it goes by itself
+        verify("all of them are well again: so is everything, and nothing has changed on the four", s.admin("check").count("没有警告") == 4
+               and difference(whole, trees(s)) == {} and s.works("three"))
+
+
+def scenario_mislaid():
+    """The record of a machine that was installed is lost, or cannot be used, and stays like that. check does not start its script: that would begin to
+    install, and write a new record. add, remove and setup do not take it for a new machine either. And what they advise works."""
+    with site() as s:
+        installed(s)
+        code = usercode(s, "three")
+        use(s, "three", s.admin("add", answers=[("  > ", code), START]))
+        talking = session(s, s.w / "home-three/.ssh/tp-gpu.conf", "-oControlPath=none", "-oControlMaster=no")
+        ways, roles, whole = list(SPOILT), list(RECORD), trees(s)
+        word = {"not there": "不见了", "incomplete": "不完整"}
+
+        def looks(role):
+            """The record as it lies there: what it is, and what is in it."""
+            p = s.machines[role] / RECORD[role][1:]
+            return p.exists() and (p.stat().st_mode, None if p.is_dir() or not p.stat().st_mode & 0o400 else p.read_bytes())
+
+        def named(out, role, how):
+            """What it is, in which file, and what to do. A machine that is being installed anew looks the same when the record is not there, or not complete."""
+            what = " ?没有设定脚本的进度记录。" if how == "not there" else f" ?设定脚本的进度记录{word.get(how, '不能用')}。"
+            both = r"(?:重装过、还没有装完的：执行 setup 接着装|还没有装好、正在重装的：照 GPU 手册装好.*)，不要放回旧的记录。已经在用、没有重装过的：" * (how in word)
+            return re.search(rf"[✗：] ?{NAMES[role]}{what}{both}先登录那台查明，有备份就放回去；没有的话，.*\n"
+                             rf"(?: +.*\n)*? +│ {RECORD[role]}（{SPOILT[how][1]}.*）\n", out)
+        for i in range(len(ways)):
+            now = {(role, RECORD[role]): ways[(i + k) % len(ways)] for k, role in enumerate(roles)}
+            with spoilt(s, True, now):
+                before = {role: looks(role) for role in roles}
+                s.asked.clear(), s.ran.clear()
+                out = s.admin("check", rc=1)
+                kept = {role: looks(role) for role in roles} == before
+            verify("the record is " + ", ".join(f"{how} ({role})" for (role, _), how in now.items()) + ": every one is named with the reason. No script is "
+                   "started, and nothing is written in its place", all(named(out, role, how) for (role, _), how in now.items()) and kept
+                   and not s.asked and not s.ran and "没有警告" not in out and re.search("！ *用户 +跳板机和 VM 的登记没有核对，状态未知", out))
+        for role in roles:
+            with spoilt(s, True, {(role, RECORD[role]): "not there"}):
+                out = s.admin("check", rc=1)
+            verify(f"only that of the {role}: the other three are checked, and nothing is wrong there", named(out, role, "not there")
+                   and out.count("没有警告") == 3 and ("登记没有核对" in out) == (role in ("jump", "vm")))
+        for role, how in (("jump", "not there"), ("vm", "empty")):
+            with spoilt(s, True, {(role, RECORD[role]): how}):
+                out = s.admin("add", rc=1, answers=[("  > ", code)])
+                verify(f"add, and that of the {role} is {how}: it stops there, and says why", named(out, role, how) and "开始？" not in out)
+                ask = [("只在跳板机上撤销 three？", "n")] * (role == "vm")
+                out = s.admin("remove", "three", rc=3 if ask else 1, answers=ask)
+                verify("   remove says so too, " + ("and leaves the container alone: it could only revoke the colleague's access on the jump" if ask else
+                                                    "and stops there"), named(out, role, how) and ("这次不能动 VM 上的容器" in out) == bool(ask))
+        for role, how in (("jump", "empty"), ("claude", "a folder"), ("gpu", "cut off"), ("vm", "not readable"), ("gpu", "not there"), ("vm", "not there"),
+                          ("gpu", "incomplete"), ("vm", "incomplete")):
+            with spoilt(s, True, {(role, RECORD[role]): how}):
+                out = s.admin("setup", rc=1)
+            verify(f"setup, and that of the {role} is {how}: it stops before anything is done, names the file, and says what to do"
+                   + (". What depends on it was not looked at, and that is said" if (role, how) == ("gpu", "cut off") else ""), "开始？" not in out
+                   and named(out, role, how) and ("！VM 这次没有检查：要先处理好 GPU 服务器" in out) == ((role, how) == ("gpu", "cut off")))
+        verify("all are back in their place: nothing has changed on any of the four by all this, and nobody was interrupted", difference(whole, trees(s)) == {}
+               and s.answers(talking) and s.admin("check").count("没有警告") == 4)
+
+        # what a script would make up for by itself, although the later steps are done, or takes back
+        for role, lost, how in (("gpu", "network", ""), ("vm", "docker", ""), ("vm", "image", ""), ("jump", "claude", ""), ("claude", "tools", ""),
+                                ("jump", "tunnel", " tunnel 这一项"), ("claude", "site", "设定码")):
+            with spoilt(s, None, {(role, RECORD[role]): "empty"}) as spoil:
+                record = s.machines[role] / RECORD[role][1:]
+                data = json.loads(record.read_text())
+                spoil(None)
+                record.write_text(json.dumps({k: v for k, v in data.items() if k != lost} if how else {**data, "done": [x for x in data["done"] if x != lost]}))
+                before = looks(role)
+                s.asked.clear()
+                out = s.admin("check", rc=1)
+                verify(f"the record of the {role} is whole, but {lost} is not in it: its script is not started, writes nothing, and the file is named", re.search(
+                    rf"│ {RECORD[role]}（{f'记着做完了，里面却没有{how}' if how else f'没有记着做完：{lost}'}）\n", out) and looks(role) == before
+                    and role not in [x[0] for x in s.asked] and out.count("没有警告") == 3)
+                if role in ("gpu", "vm"):
+                    verify("   setup does not take it for finished either", re.search(rf"│ {RECORD[role]}（没有记着做完：{lost}）", s.admin("setup", rc=1)))
+                elif not how:
+                    out = s.admin("setup", rc=3, answers=[(START[0], "n")])
+                    verify("   setup would go on with it, and says so in the plan. Nothing is done before the administrator agrees", looks(role) == before
+                           and ("它以前装好过，进度记录却不齐全了" if role == "jump" else "安装 /opt/tp-gpu") in out)
+
+        # it goes while the administrator compares the fingerprint with the colleague. That may take minutes: the tool has looked, the script has not begun
+        lists = s.machines["vm"] / "srv/tp-gpu/build/compose.yaml"
+        for role, file, how in (("jump", RECORD["jump"], "not there"), ("vm", RECORD["vm"], "empty"), ("vm", USERS, "not there"), ("vm", USERS, "empty")):
+            with spoilt(s, None, {(role, file): how}) as spoil:
+                was = lists.read_text()
+
+                def meanwhile():
+                    spoil(None)
+                    s.asked.clear()
+                    return "y"
+                out = s.admin("add", rc=1, answers=[("  > ", code), (START[0], meanwhile)])
+                place = s.machines[role] / file[1:]
+                verify(f"{file} is {how} when the administrator has compared the fingerprint: the script of the {role} is not started on it, and nothing is written",
+                       (named(out, role, how) if file != USERS else re.search(rf"不能当成没有用户.*\n +│ {file}（{SPOILT[how][1]}）\n", out))
+                       and role not in [x[0] for x in s.asked] and "TPGPU1-ACCESS" not in out and lists.read_text() == was
+                       and (not place.exists() if how == "not there" else place.read_text() == ""))
+        verify("   it is back: the same add goes through, and nobody was interrupted", joint.codes(s.admin("add", answers=[("  > ", code), START]), "ACCESS")
+               and s.answers(talking) and s.admin("check").count("没有警告") == 4)
+
+        record, links = s.machines["gpu"] / RECORD["gpu"][1:], {k: p.pid for k, p in s.links.items()}
+        good = json.loads(record.read_text())
+        record.write_text(json.dumps({k: v for k, v in good.items() if k != "direct"}))
+        out = s.admin("check", rc=1)
+        verify("the record of the GPU server is whole, but does not say which jump its direct connection goes to: that this was not compared is said",
+               re.search(r"！ *GPU 服务器 +要处理的\n +设定脚本的进度记录里没有记着它接到哪一台跳板机，所以没有核对直连接到的是不是现在这台跳板机，状态未知", out)
+               and out.count("没有警告") == 3)
+        out = s.admin("setup", answers=[START])
+        verify("   setup puts it on record again, and check is content. Nobody was interrupted", "装好了" in out and s.admin("check").count("没有警告") == 4
+               and json.loads(record.read_text())["direct"]["jump"] == good["direct"]["jump"] and s.answers(talking)
+               and {k: p.pid for k, p in s.links.items()} == links)
+        record.write_text(json.dumps({k: v for k, v in good.items() if k != "direct"}))
+        taken = []
+
+        def shut(q):
+            """The script of the GPU server has the code and puts it on record. Then the tool looks, and cannot read that."""
+            if q["kind"] == "question" and "貼上直連碼" in q["title"]:
+                taken.append(q)
+            elif taken and q["kind"] == "program" and q["args"][:1] == ["gpu"]:
+                record.chmod(0)
+        s.hook = shut
+        out = s.admin("setup", rc=1, answers=[START])
+        s.hook = None
+        record.chmod(0o600)
+        verify("   it cannot be read just when setup looks which jump the connection goes to now: that is what it says, and not that it goes to another one",
+               taken and named(out, "gpu", "not readable") and "还没有改接" not in out and s.admin("check").count("没有警告") == 4 and s.answers(talking))
+
+        # nobody has a copy: what the tool advises for the jump and the Claude server
+        mark = s.docker("inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", "tp-gpu-user3")[1]
+        (s.workspace(3) / "mine.txt").write_text("mine\n")
+
+        def as_told(role):
+            """The administrator renames the record that cannot be used, just as the tool says: the role script takes some other names for its own."""
+            out, file = s.admin("setup", rc=1), s.machines[role] / RECORD[role][1:]
+            file.rename(file.with_name(re.search(r"没有的话，把它改名成 (\S+)，执行 setup ", out)[1]))
+        (s.machines["jump"] / RECORD["jump"][1:]).write_text("{")
+        as_told("jump")
+        out = s.admin("setup", rc=3, answers=[(START[0], "n")])
+        verify("the record of the jump is lost for good. setup says before it begins that the colleagues have to be added again", re.search(
+            r"跳板机 +.*它以前装好过，进度记录却不齐全了.*以前登记的用户，之后要逐位再执行一次 add", out) and out.count("已经装好，只核对") >= 1)
+        out = s.admin("setup", rc=1, answers=[START], always=[(put(r"執行？ \[Y/n\]："), "y")])
+        verify("   it installs the jump again. The colleague is still connected, and the direct connections were not interrupted", "装好了" in out
+               and s.answers(talking) and s.state("jump")["done"] and "three" not in s.state("jump").get("users", {})
+               and {k: p.pid for k, p in s.links.items()} == links)
+        verify("   what is left to do: the jump still has his key, and he is among those who are not registered there", out.count("没有警告") == 3
+               and re.search(r"！ *跳板机 +要处理的\n    │ ！轉送帳號登記了 three，但他沒有開通的通道.*\n  ✓", out)
+               and re.search(r"现在这台跳板机没有登记的用户.*\n    │ one、three、two\n", out))
+        out = s.admin("add", answers=[("  > ", code), START])
+        use(s, "three", out)
+        verify("   add with the same code: the same container, the same files, and the colleague works", s.works("three") and mark == s.docker(
+            "inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", "tp-gpu-user3")[1] and (s.workspace(3) / "mine.txt").read_text() == "mine\n"
+               and s.events.count("created3") == 1)
+        verify("   and check is content", s.admin("check").count("没有警告") == 4)
+        record = s.machines["claude"] / RECORD["claude"][1:]
+        record.write_text(json.dumps({k: v for k, v in json.loads(record.read_text()).items() if k != "site"}))
+        out = s.admin("check", rc=1)
+        verify("that of the Claude server says that all is done, but the setup code is not in it: its script cannot use it, and that is said", re.search(
+            rf"✗ Claude 服务器设定脚本的进度记录不能用。.*改名成 claude.json.bad，执行 setup 重新装好\n +│ {RECORD['claude']}（记着做完了，里面却没有设定码）", out)
+            and out.count("没有警告") == 3)
+        as_told("claude")
+        out = s.admin("setup", answers=[START])
+        verify("   as the tool says, it is renamed, and setup installs it again. The colleague works as before, and check is content", "装好了" in out
+               and s.works("three") and s.admin("check").count("没有警告") == 4 and {k: p.pid for k, p in s.links.items()} == links)
+
+        users, looked = s.machines["vm"] / USERS[1:], []
+
+        def lose(q):
+            """The script of the VM has removed the container. The tool looks whether he is gone, and cannot read the register."""
+            if q["kind"] == "program" and q["args"][:1] == ["vm"]:
+                looked.append(q)
+                if len(looked) == 2:
+                    users.chmod(0)
+        s.hook = lose
+        out = s.admin("remove", "three", rc=1, answers=[(r"移除 three？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        s.hook = None
+        users.chmod(0o600)
+        verify("remove has done its work, but the VM's register cannot be read when it looks: it does not say that he is gone, and names the file",
+               re.search(rf"没有确认 three 的容器移除了.*\n +│ {USERS}（读不到：Permission denied）\n", out) and "three 已经移除" not in out)
+        verify("   he is gone from both all the same: check has nothing to report", s.admin("check").count("没有警告") == 4 and not s.works("three"))
+        out = s.admin("remove", "three", answers=[(r"也移除。\[y/N\]：", "y")])
+        verify("   and the same remove says so, and has nothing on its list any more", "本来就没有 three" in out
+               and "three" not in str(json.loads((s.conf / "unfinished.json").read_text())))
 
 
 def scenario_starts():
@@ -3774,7 +4299,7 @@ def scenario_reissue():
         out = again()
         verify("the same code in the Mac's tool: it takes over. The old connections end, the shared one too, and the old key is out", one.all_closed()
                and "2 条开着的连接，是用别的金钥登录的" in out.split("开始？")[0] and "换金钥以前登录的连接都断开了，旧的金钥进不来" in out
-               and "已经进不了这个容器" in out and "仍然连得上" not in out)
+               and "已经进不了这个容器" in out and "在旧的 Claude 服务器上仍然连得上" not in out)
         verify("   whoever came with the new key at once, one second or three seconds after the change is still there", all(s.answers(x) for x in new))
         verify("   so are the colleague's programs that are only called like that: sshd-monitor, and even sshd", alive(*tasks))
         verify("   the container is the same, never started again; every file is as it was; the background job goes on", one.still_there()
@@ -3884,6 +4409,210 @@ def scenario_reissue():
                re.search(r"！他的容器里有 \d+ 条开着的连接，看不出是用哪一把金钥登录的，也会断开", out.split("开始？")[0]) and all(s.ends_soon(x) for x in new)
                and "换金钥以前登录的连接都断开了" in out and two.all_open() and one.still_there() and alive(*tasks))
         verify("   check is content", s.admin("check").count("没有警告") == 4)
+        gone = sp.Popen(["true"])
+        s.strays[1] = [gone.pid]
+        time.sleep(.3)
+        verify("a process of the container has just ended, and nobody has waited for it yet: it has no connection any more, and does not keep the tool from "
+               "seeing the others", joint.codes(again(), "ACCESS") and Path(f"/proc/{gone.pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z")
+        gone.wait()
+
+
+def came(s, name, n=1, *more):
+    """A session of this colleague with the key they have now, over the old way: past the jump, straight to their container."""
+    conf, old = s.w / f"old-server/{name}-new.conf", (s.w / f"old-server/{name}.conf").read_text()
+    conf.write_text(re.sub(r"(?m)^  IdentityFile .*$", f"  IdentityFile {s.w}/home-{name}/.ssh/tp_gpu_ed25519", old))
+    return [session(s, conf, "-oControlPath=none", "-oControlMaster=no", *more) for _ in range(n)]
+
+
+def by_hand(s, name, n):
+    """The administrator changes the key of this colleague without the tool, in the menus of the jump and of the VM. Returns the colleague's code."""
+    code, known = usercode(s, name), name in s.state("jump").get("users", {})
+    out = s.manage("vm", ["1", joint.emitted(s.manage("jump", ["1", code, *["y"] * known, ""]), "APPLY"), "y", ""])
+    assert "換成這把新的" in out
+    keys = s.machines["vm"] / f"srv/tp-gpu/user{n}/keys/authorized_keys"
+    time.sleep(max(0, keys.stat().st_mtime + 2.5 - time.time()))        # whoever comes from now on has certainly come after the change
+    return code
+
+
+def second_look(s, act, n=1):
+    """Do this once, when the tool is about to look at the connections in this container for the second time, after its first look."""
+    def hook(q):
+        if q["kind"] == "program" and q["role"] == "vm" and q["args"][:1] == [str(n)] and not q["args"][1].startswith("look"):
+            s.hook = None
+            act()
+    s.hook = hook
+
+
+def rotate(s, n):
+    """As Docker does it: the oldest part of the record of this container is thrown away. With it goes the login of the first one who is still connected."""
+    lines, rows = s.heard[n], [x.split() for x in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+    there = {int(x[1].split(":")[1], 16) for x in rows if x[3] == "01"}
+    logins = [(i, re.match(r"Accepted \S+ for \S+ from \S+ port (\d+) ", x)) for i, (_, x) in enumerate(lines)]
+    del lines[:next(i for i, at in logins if at and int(at[1]) in there) + 1]
+
+
+ODD = r"看不出是哪一把金钥的 (\d+) 条，也一起断开？(?s:.*?)\[y/N\]："       # what the tool asks about connections that nobody can attribute
+
+
+def scenario_rotated():
+    """The key was changed by hand, and add takes over. The record of the logins is gone before its second look: every connection that it has seen with
+    another key ends all the same, and whoever was seen with the present one stays. Nobody is asked anything more than usual."""
+    with site() as s:
+        installed(s)
+        one, two = Colleague(s, "one", 1), Colleague(s, "two", 2)
+        code = by_hand(s, "one", 1)
+        new = came(s, "one", 2)
+        second_look(s, lambda: rotate(s, 1))
+        before = [x for x in s.heard[1] if x[1].startswith("Accepted ")]
+        out = s.admin("add", answers=[("  > ", code), START])
+        verify("two old connections are seen, and then the login of one of them is no longer on record: both end, the old key is out", not s.hook
+               and before[0] not in s.heard[1] and before[-1] in s.heard[1] and one.all_closed()
+               and "2 条开着的连接，是用别的金钥登录的" in out.split("开始？")[0] and "换金钥以前登录的连接都断开了，旧的金钥进不来" in out)
+        verify("   so it is true that the old key opens nothing any more. Nothing was asked, and nothing is left open or unknown. It was not changed by this tool, so "
+               "nobody can know whether the old server has the present key as well", "用原来的金钥已经进不了这个容器（对方把现在这一把也放在旧的 Claude 服务器上的话，那台仍然连得上）" in out
+               and joint.codes(out, "ACCESS") and "看不出" not in out and "状态未知" not in out and json.loads((s.conf / "unfinished.json").read_text())
+               == {k: {} for k in json.loads((s.conf / "unfinished.json").read_text())})
+        verify("   whoever came with the new key is still there; the container, the files, the job and the other colleague are as they were", all(
+            s.answers(x) for x in new) and one.still_there() and two.all_open() and two.still_there() and s.events == ["created1", "created2"])
+        use(s, "one", out)
+        verify("   the colleague works over the new way, and check is content", s.works("one") and s.admin("check").count("没有警告") == 4)
+
+        # once more by hand: the ones with the key of just now are the old ones then, and this time the whole record cannot be read
+        for f in (s.w / "home-one/.ssh").glob("tp_gpu*"):
+            f.unlink()
+        code = by_hand(s, "one", 1)
+        old, new = new, came(s, "one", 2)
+        verify("changed by hand again: the connections of before are open", all(s.answers(x) for x in (*old, *new)))
+        second_look(s, lambda: setattr(s, "docker_fails", "logs"))
+        out = s.admin("add", answers=[("  > ", code), START])
+        s.docker_fails = ""
+        verify("the record cannot be read at the second look: the old ones that were seen end, the new ones that were seen stay, and nothing is asked",
+               all(s.ends_soon(x) for x in old) and all(s.answers(x) for x in new) and "也一起断开" not in out and "状态未知" not in out
+               and "换金钥以前登录的连接都断开了，旧的金钥进不来" in out and joint.codes(out, "ACCESS"))
+        verify("   nothing else has ended", one.still_there() and two.all_open() and two.still_there() and s.events == ["created1", "created2"])
+        use(s, "one", out)
+        verify("   and he works", s.works("one"))
+
+        # and once more. This time nobody can tell at first, the administrator keeps them, and then it is seen that they are the old ones
+        for f in (s.w / "home-one/.ssh").glob("tp_gpu*"):
+            f.unlink()
+        code = by_hand(s, "one", 1)
+        old, new = new, came(s, "one", 1)
+        second_look(s, lambda: setattr(s, "docker_fails", ""))
+        s.docker_fails = "logs"
+        out = s.admin("add", answers=[("  > ", code), START, (ODD, "n")])
+        verify("nobody can tell, and the administrator keeps them. Then it is on record that some came with the old key: these end, and that is said", all(
+            s.ends_soon(x) for x in old) and all(s.answers(x) for x in new) and re.search(ODD, out)
+            and f"你选了留着的 {len(old)} 条，后来看得出是用别的金钥登录的，也断开了" in out and "照你选的，留着" not in out and one.still_there() and two.all_open())
+        use(s, "one", out)
+
+        # while the administrator is asked whether to begin, somebody else changes the key in the VM once more
+        own, aside, others, seen = s.w / "home-one/.ssh", s.w / "aside", [], []
+
+        def noted():
+            return {k: v for k, v in json.loads((s.conf / "unfinished.json").read_text()).items() if v}
+
+        def meanwhile():
+            aside.mkdir()
+            for f in list(own.glob("tp_gpu*")):
+                f.rename(aside / f.name)
+            by_hand(s, "one", 1)
+            others.extend(came(s, "one", 1))
+            for f in own.glob("tp_gpu*"):
+                f.unlink()
+            for f in list(aside.iterdir()):
+                f.rename(own / f.name)
+            return "y"
+        second_look(s, lambda: seen.append(noted()))
+        out = s.admin("add", answers=[("  > ", code), (START[0], meanwhile), (put(r"換成這把新的.*\[y/N\]："), "y")])
+        verify("the key is another one by the time the VM's script begins, and it changes it to the colleague's. Until the connections are settled that is noted; "
+               "whoever came with the other key is out, the others stay", seen == [{"cut": {"one": fingerprint((own / "tp_gpu_ed25519.pub").read_text())}}]
+               and noted() == {} and all(s.ends_soon(x) for x in others) and all(s.answers(x) for x in new) and joint.codes(out, "ACCESS")
+               and "换金钥以前登录的连接都断开了" in out and "也一起断开" not in out)
+        use(s, "one", out)
+        verify("   he works, and nobody else was touched", s.works("one") and one.still_there() and two.all_open() and two.still_there())
+
+
+def scenario_newcomer():
+    """Between the two looks somebody comes, and nobody can tell with which key. The administrator has not been asked about that connection: they are,
+    before the colleague gets a way in. It stays noted until everything is settled, and nothing is claimed that is not known."""
+    with site() as s:
+        installed(s)
+        one, two = Colleague(s, "one", 1), Colleague(s, "two", 2)
+        code = by_hand(s, "one", 1)
+        unfinished, late = s.conf / "unfinished.json", []
+
+        def noted():
+            return {k: v for k, v in json.loads(unfinished.read_text()).items() if v}
+
+        def arrive():
+            """Somebody comes, and from now on Docker does not hand out the record of the logins."""
+            late.extend(came(s, "one"))
+            s.docker_fails = "logs"
+        second_look(s, arrive)
+        out = s.admin("add", rc=130, answers=[("  > ", code), START, (ODD, "\x03")])
+        s.docker_fails = ""
+        asked = re.search(ODD, out)
+        verify("the two old connections end. The one that has come since then is asked about, before anything is opened", asked and asked[1] == "1"
+               and one.all_closed() and s.answers(late[0]) and "3/3" not in out and not joint.codes(out, "ACCESS") and "开始以前没有说过这几条，所以先不开通" in out
+               and "docker logs" in out and "已经进不了" not in out and "✓ 换金钥以前" not in out)
+        verify("   Ctrl-C there: it stays noted that this is not finished", noted() == {"cut": {"one": fingerprint(Path(
+            f"{s.w}/home-one/.ssh/tp_gpu_ed25519.pub").read_text())}})
+        out = s.admin("check", rc=1)
+        verify("   check says so, and what to do", out.count("没有警告") == 4 and re.search(
+            r"\n +one：(登记了，还没有开通|add 停在一半：以前登录的连接还没有确认都断开，或工具还没有印出连线码)。再执行一次 add，贴同一个同事码", out))
+
+        second_look(s, arrive)
+        out = s.admin("add", rc=1, answers=[("  > ", code), START, (ODD, "n")])
+        s.docker_fails = ""
+        verify("the same code, and somebody comes again. n: that one stays, he gets his way in, and the exit code says that something is unknown", re.search(
+            ODD, out)[1] == "1" and out.index("也一起断开") < out.index("3/3") < out.index("TPGPU1-ACCESS") and all(s.answers(x) for x in late)
+            and "照你选的，留着 1 条看不出是用哪一把金钥登录的，状态未知" in out and "one 的容器里还有 1 条开着的连接" in out)
+        verify("   and nobody says that the old server cannot get in any more", "已经进不了" not in out and "都断开了，" not in out
+               and noted() == {})
+        use(s, "one", out)
+        out = s.admin("add", answers=[("  > ", code), START])
+        verify("   the record can be read again: they came with the present key, so nothing is asked and nobody ends", all(s.answers(x) for x in late)
+               and "断开" not in out and "看不出" not in out and s.works("one"))
+        second_look(s, arrive)
+        out = s.admin("add", answers=[("  > ", code), START, (ODD, "y")])
+        s.docker_fails = ""
+        verify("   y: only the one that was asked about ends. Those that were seen before are known, and stay", s.ends_soon(late[-1])
+               and all(s.answers(x) for x in late[:-1]) and "✓ 看不出是用哪一把金钥登录的 1 条连接断开了" in out and "已经进不了" not in out)
+        late.pop()
+
+        # nobody can tell at the first look, y, and at the second look it is on record: they came with the present key
+        def readable():
+            s.docker_fails = ""
+        second_look(s, readable)
+        s.docker_fails = "logs"
+        out = s.admin("add", answers=[("  > ", code), START, (ODD, "y")])
+        verify("nobody can tell at first, the administrator gives them up, and then it is seen that they are good: they stay, and that is said", all(
+            s.answers(x) for x in late) and "开始前看不出来的 2 条，现在看得出是用这一把金钥登录的，留着" in out and "条连接断开了" not in out)
+
+        # the tool itself has changed the key, and broke off before he got his code
+        unfinished.write_text(json.dumps({"close": {"one": fingerprint(Path(f"{s.w}/home-one/.ssh/tp_gpu_ed25519.pub").read_text())}}))
+        out = s.admin("check", rc=1)
+        verify("the tool broke off after a change of the key, at a time when the jump had everything already: check says so", out.count("没有警告") == 4
+               and "one：add 停在一半：以前登录的连接还没有确认都断开，或工具还没有印出连线码。再执行一次 add，贴同一个同事码" in out)
+        second_look(s, arrive)
+        out = s.admin("add", answers=[("  > ", code), START, (ODD, "y")])
+        s.docker_fails = ""
+        verify("   add goes on. Whoever comes in between was not announced either, and is asked about; those known to be good stay",
+               s.ends_soon(late.pop()) and all(s.answers(x) for x in late) and "换金钥以前登录的连接都断开了" in out and noted() == {})
+        verify("nobody else was touched: the container, the files, the job, the other colleague", one.still_there() and two.all_open() and two.still_there()
+               and s.events == ["created1", "created2"] and s.admin("check").count("没有警告") == 4)
+
+        # nothing has to be settled, and add breaks off all the same
+        second_look(s, lambda: setattr(s, "docker_fails", "top"))
+        out = s.admin("add", rc=1, answers=[("  > ", code), START])
+        s.docker_fails = ""
+        verify("everybody came with the present key, and Docker does not answer at the second look: add stops. Nothing is open that would have to be noted",
+               "没有确认 one 换金钥以前登录的连接都断开了" in out and "3/3" not in out and noted() == {} and s.admin("check").count("没有警告") == 4)
+        code = usercode(s, "four")
+        unfinished.write_text(json.dumps({"cut": {"four": fingerprint(Path(f"{s.w}/home-four/.ssh/tp_gpu_ed25519.pub").read_text())}}))
+        use(s, "four", s.admin("add", answers=[("  > ", code), START]))
+        verify("a note of old, and in the meantime he was removed by hand: when he has his container and his code, it is gone", noted() == {} and s.works("four"))
 
 
 ROLES = ("jump", "gpu", "claude")                       # distribute.py does not know the VM
@@ -3988,8 +4717,41 @@ def scenario_upgrade():
 
 def scenario_second():
     """Servers that the second version of the tool (bdc59db) has set up, and a change of a key that broke off there: this version goes on from that."""
+    taken_over("bdc59db")
+
+
+def scenario_third():
+    """The same with the third version (39385ba). And what it has left open when it said that the old server cannot get in any more: this one ends it."""
+    taken_over("39385ba", left_open)
+
+
+def left_open(s, two, new, old):
+    """39385ba: the record of the logins is rotated away between its two looks, and one of the two old connections stays open."""
+    code = by_hand(s, "two", 2)
+    s.tool = old
+    second_look(s, lambda: rotate(s, 2), 2)
+    out = s.admin("add", rc=1, answers=[("  > ", code), START])
+    verify("39385ba, after a change by hand: it says that the old server cannot get in any more, and gives the access code, while an old connection is open",
+           "已经进不了这个容器" in out and joint.codes(out, "ACCESS") and one_left(s, two))
+    s.tool = new
+    out = s.admin("add", rc=1, answers=[("  > ", code), START, (ODD, "n")])
+    verify("   this version, the same code: it asks about that one. n: it is still open, so it is not said that nobody gets in", one_left(s, two)
+           and "已经进不了" not in out and "照你选的，留着 1 条" in out)
+    out = s.admin("add", answers=[("  > ", code), START, (ODD, "y")])
+    use(s, "two", out)
+    verify("   y: it ends. The container, the files and the job are as they were, and the colleague works over the new way", two.all_closed()
+           and two.still_there() and s.works("two"))
+
+
+def one_left(s, who):
+    """The old key opens nothing any more, but something that was opened with it still works."""
+    return not s.old_path(who.n, who.key) and (who.shared() or s.answers(who.own))
+
+
+def taken_over(commit, more=None):
     with site() as s:
-        new, s.tool = s.tool, console.first_version(s.w / "second", sim.KIT.resolve().parent, "bdc59db")
+        new = s.tool
+        s.tool = old = console.first_version(s.w / commit, sim.KIT.resolve().parent, commit)
         record, copy = s.conf / "before.json", s.w / "before.json"
 
         def keep(q):
@@ -4011,7 +4773,7 @@ def scenario_second():
         s.hook = cut
         s.admin("add", rc=1, answers=[("  > ", code), START, replace])
         s.settle()
-        verify("bdc59db has installed the servers. It broke off when the new key was in: what the colleague had open with the old one is still open",
+        verify(f"{commit} has installed the servers. It broke off when the new key was in: what the colleague had open with the old one is still open",
                not s.hook and one.shared() and s.answers(one.own) and s.answers(one.over) and not s.old_path(1, one.key))
         s.tool, state = new, trees(s)
 
@@ -4032,11 +4794,13 @@ def scenario_second():
         verify("   and the colleague works", s.works("one"))
         shutil.copy(copy, record)
         out = s.admin("check")
-        verify("what bdc59db has put on record before it installed is compared to the end: nothing was started anew",
+        verify(f"what {commit} has put on record before it installed is compared to the end: nothing was started anew",
                "两台没有重新开机，容器也没有重新启动" in out and "无法判断" not in out and out.count("没有警告") == 4 and not record.exists())
         out = s.admin("setup")
         verify("setup: nothing is asked, and all is well", "开始？" not in out and "四台都装好了，没有要处理的地方" in out
                and all(same(distributed(s, r)) for r in ROLES))
+        if more:
+            more(s, two, new, old)
 
 
 def packed(folder):

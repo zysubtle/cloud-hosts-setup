@@ -107,7 +107,7 @@ class Machine(base.VM):
         cmd = ["nice", "-n", 5, tool("qemu-system-x86_64"), *firmware, "-machine", "q35", "-accel", "kvm",
                "-accel", f"tcg,thread=multi,tb-size={self.memory // 4}", "-cpu", "max", "-smp", 2, "-m", self.memory, "-display", "none",
                "-no-user-config", "-serial", f"file:{self.d}/console.log",
-               "-monitor", f"unix:{self.d}/monitor,server,nowait", "-drive", f"file={self.d}/disk.qcow2,if=virtio,cache=unsafe",
+               "-monitor", f"unix:{self.d}/monitor,server,nowait", "-drive", f"file={self.d}/disk.qcow2,if=virtio,cache=unsafe,discard=unmap",
                "-drive", f"file={self.d}/seed.iso,if=virtio,format=raw,readonly=on", "-device", "virtio-rng-pci", "-pidfile", self.d / "pid",
                "-netdev", f"user,id=ctl,hostfwd=tcp:127.0.0.1:{self.port}-:22",
                "-device", f"virtio-net-pci,id=ctl0,netdev=ctl,mac={self.mac(0)},romfile="]
@@ -350,7 +350,7 @@ class Lab:
             "jump": "jump-admin", "claude": "claude-admin", "gpu": "gpu-admin", "gpu_from": GPU, "claude_from": CLAUDE, "gpu_to": JUMP,
             "gpu_port": "22", "claude_to": JUMP, "claude_port": "22", **changes}))
 
-    def admin(self, *args, answers=(), always=(), rc=0, passwords=PASSWORDS):
+    def admin(self, *args, answers=(), always=(), rc=0, passwords=PASSWORDS, silence=200):
         """Run tp-admin.py and return what it showed. Everything here is slow: give it time."""
         t, began = None, time.time()
 
@@ -359,7 +359,7 @@ class Lab:
             t, self.pid = x, x.pid
         try:
             Terminal(Path(TOOL) / "tp-admin.py", args, self.mac, self.mac / "ssh_config", passwords, answers, [*always, SURE], timeout=1500,
-                     silence=200, started=started)
+                     silence=silence, started=started)
         finally:
             text = re.sub(r"(TPGPU1-[A-Z]+-)[A-Z2-7]+", r"\1…", t.text)
             with (self.work / "screen.log").open("a") as f:
@@ -1117,6 +1117,109 @@ def scenario_evidence(lab):
     out = lab.admin("check", rc=1)
     verify("   they have connected again, with the keys that are on the list now: nothing is unknown", lab.stays("one") and lab.works("two")
            and out.count("没有警告") == 3)
+    nothing_leaked(lab)
+
+
+def scenario_rotated(lab):
+    """The key was changed by hand, and add takes over. Between its two looks at the connections the record of the logins is put away."""
+    lab.begin("upgraded")
+    for name in ("one", "two"):
+        lab.hold(name)
+    one, two, code, on_record = lab.kept("one"), lab.kept("two"), lab.usercode("one"), []
+    lab.role(lab.vm, KITS["vm"], "1", lab.code(lab.role(lab.jump, KITS["jump"], "1", code, ""), "APPLY"), "y", "")
+    verify("another key is changed by hand; the old one opens nothing any more, but the connections that were open go on", not lab.old_way("one")
+           and lab.open_ways("one") == lab.ALL_WAYS)
+    count = "docker logs --timestamps tp-gpu-user1 2>&1 | grep -c 'Accepted publickey'"
+
+    def rotate():
+        """Docker itself throws the oldest file of the record away when there are more than five of 20 MB: the container writes that much. The stand-in
+        shows what the VM's journal has, and that is put away."""
+        on_record.append(lab.vm.run(count, rc=None).strip())
+        began = time.time()
+        lab.vm.run("docker exec tp-gpu-user1 sh -c 'yes \"$(head -c 8000 /dev/zero | tr \"\\0\" x)\" | head -c 125000000 > /proc/1/fd/2'" if lab.engine else
+                   "journalctl --rotate --vacuum-time=1s 2>&1", timeout=1200)
+        on_record.append(lab.vm.run(count, rc=None).strip())
+        print(f"   {on_record[0]} logins were on record, {on_record[1]} are now ({time.time() - began:.0f} s)")
+        return "y"
+    out = lab.admin("add", answers=[("  > ", code), (START[0], rotate)], silence=1200)
+    print(out)
+    verify("the tool has seen which connections are old, and then there is no record of them any more: every one of them ends, and nothing is asked",
+           int(on_record[0]) >= 2 and on_record[1] == "0" and "2 条开着的连接，是用别的金钥登录的" in out and lab.open_ways("one") == []
+           and "换金钥以前登录的连接都断开了，旧的金钥进不来" in out and "状态未知" not in out and not lab.old_way("one"))
+    lab.use("one", out)
+    verify("   the container, its files and the background job are as they were; the other colleague was not interrupted; the new way works",
+           lab.kept("one") == one and lab.job("one") and lab.open_ways("two") == lab.ALL_WAYS and lab.kept("two") == two and lab.works("one"))
+    # a session that is known to be good, and one that nobody can attribute any more: it begins while the record cannot be read
+    lab.stay("one")
+    time.sleep(5)
+
+    def meanwhile():
+        lab.gpu.run(f"umask 077; cat > /root/one-old", input=lab.claude.run("cat /home/one/.ssh/tp_gpu_ed25519"))
+        lab.gpu.run(f"systemd-run -q --unit=late-one {lab.switch('one', 'exec sleep 7000', '-o ControlPath=none')}; sleep 12")
+        lab.vm.run("echo '^logs ' > /run/docker-fails")
+        return "y"
+    ask = r"看不出是哪一把金钥的 1 条，也一起断开？(?s:.*?)\[y/N\]："
+    out = lab.admin("add", rc=1, answers=[("  > ", code), (START[0], meanwhile), (ask, "n")])
+    print(out)
+    late = lab.gpu.run("systemctl is-active late-one", rc=None).strip()
+    verify("somebody comes between the two looks, and Docker does not hand out the record any more: that one is asked about before he gets a way in",
+           out.index("也一起断开") < out.index("3/3") < out.index("TPGPU1-ACCESS") and "开始以前没有说过这几条，所以先不开通" in out and late == "active"
+           and lab.stays("one") and "照你选的，留着 1 条" in out and "已经进不了" not in out)
+    lab.vm.run("rm /run/docker-fails")
+    out = lab.admin("add", answers=[("  > ", code), START])
+    verify("   Docker answers again: they came with the present key. Nothing is asked, and nobody is cut off", "断开" not in out
+           and "看不出" not in out and lab.gpu.run("systemctl is-active late-one", rc=None).strip() == "active" and lab.stays("one"))
+    nothing_leaked(lab)
+
+
+def scenario_records(lab):
+    """The record of a machine is damaged or gone: from the start, or just when its script has checked everything and the tool reads the state at last."""
+    lab.begin("upgraded")
+    usual, running = lab.admin("check", rc=None).count("没有警告"), "run by the administrator with tp-admin.p[y]"
+    path = "/var/lib/tp-gpu-setup/{}.json".format
+    verify("before anything is damaged the jump, the Claude server and the VM are well", usual >= 3)
+
+    def afterwards(v, role, spoil):
+        """Do this on the machine as soon as the script has ended that the check has started there."""
+        script = (f"until pgrep -f '{running}' > /dev/null; do sleep .2; done; while pgrep -f '{running}' > /dev/null; do sleep .05; done; "
+                  f"cp -a {path(role)} /root/good; {spoil}")
+        v.run(f"rm -rf /root/good; systemctl reset-failed spoil 2>/dev/null; systemd-run -q --unit=spoil sh -c {shlex.quote(script)}")
+    for v, role, name, spoil, why, lost in (
+            (lab.jump, "jump", "跳板机", ": > {0}", "是空的", "装好的地址和设置是不是相同"),
+            (lab.vm, "vm", "VM", "ln -s /root {0}.new; mv -T {0}.new {0}", "读不到：Is a directory", "设定步骤有没有做完")):      # a folder, in one step
+        afterwards(v, role, spoil.format(path(role)))
+        out = lab.admin("check", rc=1)
+        print(out)
+        v.run(f"rm -rf {path(role)}; cp -a /root/good {path(role)}")
+        verify(f"the script on the {v.name} finds nothing wrong, and then its record cannot be used ({why}): which file, and what was not compared; the "
+               "others are checked", re.search(rf"！ *{name} +要处理的\n(?: +.*\n)*? +设定脚本的进度记录不能用，所以没有核对{lost}，状态未知。.*\n +│ {path(role)}（{why}）\n", out)
+               and out.count("没有警告") == usual - 1 and ("登记没有核对，状态未知" in out) == (role == "jump"))
+    log = "stat -c %s /var/log/tp-gpu-setup.log"
+    before = [v.run(f"mv {path(role)} /root/good; {spoil.format(path(role))}; {log}") for v, role, spoil in (
+        (lab.claude, "claude", ":"), (lab.gpu, "gpu", "head -c 40 /root/good > {0}"))]
+    out = lab.admin("check", rc=1)
+    print(out)
+    now = [v.run(f"{log}; ls -l {path(role)} 2>/dev/null | wc -l; rm -f {path(role)}; mv /root/good {path(role)}").split() for v, role in (
+        (lab.claude, "claude"), (lab.gpu, "gpu"))]
+    verify("the record of the Claude server is gone, that of the GPU server is cut off: both are named. Their scripts do not start, no new record is written",
+           re.search(rf"✗ Claude 服务器没有设定脚本的进度记录。.*已经在用、没有重装过的：先登录那台查明，有备份就放回去.*\n(?: +.*\n)*? +│ {path('claude')}（没有这个文件）", out)
+           and re.search(rf"✗ GPU 服务器设定脚本的进度记录不能用。先登录那台查明，有备份就放回去.*\n(?: +.*\n)*? +│ {path('gpu')}（格式不对", out)
+           and [x[0] for x in now] == [x.strip() for x in before] and [x[1] for x in now] == ["0", "1"])
+    verify("all of them are back: as before", lab.admin("check", rc=None).count("没有警告") == usual)
+    users, code = "/srv/tp-gpu/users.json", lab.usercode("one")
+    look = f"sha256sum {users} /srv/tp-gpu/build/compose.yaml {path('vm')}; {log}"
+    before = lab.vm.run(look)
+
+    def meanwhile():
+        lab.vm.run(f"mv {users} /root/good")
+        return "y"
+    out = lab.admin("add", rc=1, answers=[("  > ", code), (START[0], meanwhile)])
+    print(out)
+    now = lab.vm.run(f"ls {users} 2>/dev/null | wc -l; mv /root/good {users}; {look}").split("\n", 1)
+    verify("the VM's register goes while the administrator compares the fingerprint: its script is not started any more, and nothing is written there",
+           re.search(rf"不能当成没有用户.*\n +│ {users}（没有这个文件）\n", out) and "TPGPU1-ACCESS" not in out and now == ["0", before])
+    lab.use("one", lab.admin("add", answers=[("  > ", code), START, REPLACE]))
+    verify("   it is back: the same add goes through, and the colleague works", lab.works("one") and lab.admin("check", rc=None).count("没有警告") == usual)
     nothing_leaked(lab)
 
 

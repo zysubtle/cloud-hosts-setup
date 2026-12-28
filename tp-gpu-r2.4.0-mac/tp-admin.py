@@ -133,6 +133,10 @@ class Lost(Halt):
     given, lost = {}, ()
 
 
+class Bare(Halt):
+    """那台上没有角色包：还没有装过，或文件夹被删掉了。"""
+
+
 class Quit(Exception):
     """管理员选择先停下。"""
 
@@ -428,22 +432,47 @@ keys = keys or [" ".join(text(p).split()[:2]) for p in glob.glob("/etc/ssh/ssh_h
 tell(uid=os.getuid(), home=os.path.realpath(os.environ.get("HOME", "")), seen=link[0] if link else "", keys=keys)
 '''
 
+# 读那台的一份 JSON 记录。不见了、是空的、读不到、格式不对，都不能当成里面什么都没有：各是什么原因，要说得出来
+LOAD = r'''
+unread = {}                             # {哪一个没有读到: 原因}
+def load(path, must=False):
+    """平常可以没有的，没有就是空的；有，却不能用的，停在这里。must：装好以后一定有的，没有也算。原因都放进 unread，由 Mac 判断。"""
+    try:
+        with open(P(path), encoding="utf-8") as f:
+            said = f.read()
+        if said.strip():
+            data = {**json.loads(said)}
+            done = data.get("done", [])                             # 进度记录里做完了的步骤
+            if not (isinstance(done, list) and all(isinstance(x, str) for x in done)):
+                raise TypeError("done 不是步骤的清单")
+            return data
+        why = "是空的"
+    except FileNotFoundError:
+        if not must:
+            return {}
+        why = "没有这个文件"
+    except OSError as e:
+        why = f"读不到：{e.strerror}"
+    except (ValueError, TypeError, RecursionError) as e:
+        why = f"格式不对，不是一份完整的记录：{e}"
+    if not must:
+        sys.exit(f"{path}（{why}）")
+    unread[path] = why
+    return {}
+def listed(path):
+    """这份记录里登记的用户；没有读到，或里面不是用户的清单，是 None。"""
+    users = load(path, must=True).get("users")
+    return users if isinstance(users, list) and all(isinstance(x, dict) for x in users) else None
+'''
+
 # 用 sudo 只读查看：系统、磁盘、机器标识（加盐）、设定脚本的进度、不应该变的东西。不改任何东西。
 # 中间接着这一台自己要看的（LOOK）：sudo 会把整段程序记进那台的日志，所以只送和它有关的，别台的事不写给它看
-PROBE = TELL + SAME + r'''
+PROBE = TELL + SAME + LOAD + r'''
 import glob, shutil
 role, home, folder, salt, want, runs, beside, whole = sys.argv[2:10]
 base = os.path.join(home, folder)
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-def load(path):
-    try:
-        with open(P(path), encoding="utf-8", errors="replace") as f:
-            return json.loads(f.read() or "{}")
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:              # 有，但是读不到、读不懂：不能当成没有
-        sys.exit(f"{path}: {e}")
 def untidy():
     """角色包的内容相同、都是登录的账号自己的，但是和刚传送好的不一样的地方。不是自己的动不了，就不列。"""
     me, kit, at, out = int(os.environ.get("SUDO_UID") or os.getuid()), Path(base) / "tp-gpu-kit", Path(base) / beside, []
@@ -460,13 +489,21 @@ def untidy():
 osr = dict(x.split("=", 1) for x in text("/etc/os-release").splitlines() if "=" in x)
 machine = text("/etc/machine-id").strip()
 # 不应该变的东西：{种类: {哪一个: 这一次启动的记号（没有就是空的）}}；没有读到的另外说，不能当成「没有」
-kept, unread, more = {}, {}, {}
+kept, more = {}, {}
 def keep(kind, *cmd, name=None):
     said, why = run(*cmd)
     if why:
         unread[kind] = why
     else:
         kept[kind] = {name(x) if name else x.strip(): x.strip() if name else "" for x in said.splitlines() if x.strip()}
+# 设定脚本的进度记录。这一台自己的只读这一次，后面都用它；别的角色的，有就不对，不管里面是什么（脚本也这样看）
+own = f"/var/lib/tp-gpu-setup/{role}.json"
+state = {k: {} for k in ("jump", "claude", "gpu", "vm", "switch") if k != role and os.path.exists(P(f"/var/lib/tp-gpu-setup/{k}.json"))}
+mine = load(own, must=True)
+if own not in unread:
+    state[role] = mine
+elif unread[own].startswith("格式不对"):        # 被改坏了：不往下看
+    sys.exit(f"{own}（{unread[own]}）")
 @LOOK@
 pack = differs(base, json.loads(want)) if os.path.lexists(os.path.join(base, "tp-gpu-kit")) else None     # None：没有
 loose = shared(base) if pack == "" else ""
@@ -477,15 +514,14 @@ tell(root=os.geteuid() == 0, os=[osr.get(k, "").strip('"') for k in ("ID", "VERS
      python=list(sys.version_info[:2]), systemd=os.path.isdir("/run/systemd/system"), free=shutil.disk_usage(home).free,
      id=machine and digest((salt + machine).encode()),
      pack=pack, loose=loose, untidy=untidy() if pack == "" and not loose else [],
-     state={k: load(f"/var/lib/tp-gpu-setup/{k}.json") for k in ("jump", "claude", "gpu", "vm", "switch")
-            if text(f"/var/lib/tp-gpu-setup/{k}.json")}, kept=kept, unread=unread, **more)
+     state=state, kept=kept, unread=unread, **more)
 '''
 LOOK = {"claude": r'''
 more["files"] = {os.path.basename(p): digest(open(p, "rb").read()) for p in glob.glob(P("/opt/tp-gpu/") + "*") if os.path.isfile(p)}
 ''', "gpu": r'''
-# 接到哪一台跳板机：背景刚换好、脚本还没有记下的，或它记下的（和脚本里的 direct_jump 相同）
-direct, last = load("/var/lib/tp-gpu-setup/gpu.json").get("direct") or {}, load("/etc/tp-direct/last.json") or {}
-more["link"] = last.get("result") == "new" and last.get("id") != direct.get("seen") and last.get("jump") or direct.get("jump") or {}
+# 接到哪一台跳板机：背景刚换好、脚本还没有记下的，或它记下的（和脚本里的 direct_jump 相同）。没有读到它记下的，就看不出来
+direct, last = mine.get("direct") or {}, load("/etc/tp-direct/last.json")
+more["link"] = mine and (last.get("result") == "new" and last.get("id") != direct.get("seen") and last.get("jump") or direct.get("jump")) or {}
 change = load("/etc/tp-direct/request/change.json") or load("/etc/tp-direct/change.json")
 more["change"] = [change.get("new"), change.get("phase")]
 more["undone"] = [last.get("id"), *(last.get("log") or [])] if last.get("result") in ("same", "back") else []   # 上一次没有换成的话：哪一次，经过
@@ -493,7 +529,9 @@ said, unread["boot"] = run("systemctl", "is-enabled", "tp-direct@users.service",
 more["boot"] = said.split()
 said, unread["guard"] = run("systemctl", "is-active", "tp-vm-guard.timer")
 more["guard"] = said.strip()
-if shutil.which("wg") or any("DEVTYPE=wireguard" in text(p) for p in glob.glob("/sys/class/net/*/uevent")):
+def kind(p):                            # 一个网络接口的资料：读不到的，当成可能是 WireGuard；刚刚不见了的不算
+    return text(p) or os.path.exists(P(p)) and "DEVTYPE=wireguard" or ""
+if shutil.which("wg") or any("DEVTYPE=wireguard" in kind(p[len(P("")):]) for p in glob.glob(P("/sys/class/net/*/uevent"))):
     keep("WireGuard", "wg", "show", "all", "allowed-ips")
 else:                                   # 从头就不使用 Switch 的，没有 WireGuard
     kept["WireGuard"] = {}
@@ -502,11 +540,14 @@ if "路由" in kept:                       # linkdown：那个接口现在没有
     kept["路由"] = {x.replace(" linkdown", ""): "" for x in kept["路由"]}
 keep("VM", "virsh", "-c", "qemu:///system", "list", "--all", "--name")
 ''', "vm": r'''
-# 设定过的 VM 一定有这个文件，没有用户也一样。不见了的话是不知道（None），不能当成没有用户
-reg = load("/srv/tp-gpu/users.json") or ("build" in load("/var/lib/tp-gpu-setup/vm.json").get("done", []) and {"users": None}) or {}
-users = reg.get("users", [])
-more["users"] = users and [{k: u.get(k) for k in ("name", "n", "key", "tunnel", "port", "hostkey", "provisioning", "active")} for u in users]
-keep("容器", "docker", "ps", "--format", "{{.Names}}")
+# 设定过的 VM 一定有这个文件，没有用户也一样。没有读到，或里面没有用户的清单，是不知道（None），不能当成没有用户
+users = listed("/srv/tp-gpu/users.json")
+more["users"] = None if users is None else [
+    {k: u.get(k) for k in ("name", "n", "key", "tunnel", "port", "hostkey", "provisioning", "active")} for u in users]
+said, unread["容器"] = run("docker", "ps", "-a", "--format", "{{.Names}}")     # 停着的也要知道：登记里没有的话，登记就不是现在用的那一份
+if not unread["容器"]:
+    more["containers"] = said.split()
+    keep("容器", "docker", "ps", "--format", "{{.Names}}")
 if kept.get("容器"):
     keep("容器", "docker", "inspect", "--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}", *kept.pop("容器"),
          name=lambda x: x.split()[0].lstrip("/"))
@@ -600,10 +641,13 @@ tell(there=there, on=on, programs=[x[1:] for x in rows if len(x) == 3 and not re
 # 哪些程序属于一条连接，看谁拿着它的 socket，不看程序叫什么；用的是哪一把，看容器的 sshd 登录时记下的指纹。容器、文件、tp bg 的
 # 任务（没有拿着连接）和其他用户都不动。act：look 只看；old 断开用别的金钥登录的；unsure 连看不出来的也断开。line：他的金钥清单
 # （authorized_keys）应该是哪一行
+# old 后面可以接着写哪几条（见 tag）也要断开：看过一次以后，记录可能轮换掉，那时看得出来的，现在就看不出来了。写着 ? 的，现在看得出是
+# 用这一把金钥登录的就留着
 CLOSE = TELL + r'''
 import base64, datetime, hashlib, ipaddress, re, signal, time
 n, act, line = sys.argv[2:5]
-svc, tick = f"tp-gpu-user{n}", os.sysconf("SC_CLK_TCK")
+act, *named = act.split()
+svc, tick, sure = f"tp-gpu-user{n}", os.sysconf("SC_CLK_TCK"), set()
 GONE = FileNotFoundError, ProcessLookupError        # 刚好结束了的程序
 def proc(pid, name):
     with open(f"/proc/{pid}/{name}", errors="replace") as f:
@@ -681,8 +725,13 @@ def judge(have):
         # 没有它的登录记录时，要说得出为什么（刚连来，还没有登录好；或比留着的记录还早），否则就是时钟调过，时间不能算数。多留两秒，因为清单要写完才换上去
         elif not (t > written - .05 if mine else t > written + 2 and not why and (now - t < 40 or t < first and k[:2] not in said)):
             unsure.add(k)
+        elif mine or now - t >= 40:     # 刚连来、还没有登录记录的不算确定：下次再看，应该有了
+            sure.add(k)
     return old, unsure, why or ("authorized_keys 不见了或被改过，看不出是什么时候换的金钥" if written == float("inf") else
                                 "它们在现在的金钥清单写好以前就连来了，或容器的记录里没有它们的登录、时间对不上")
+def tag(k):
+    """哪一条连接：对方的 IP、端口和 socket 的编号都相同，才是同一条。"""
+    return f"{k[0]}/{k[1]}/{k[2][8:-1]}"
 def stop(pid, born, how):
     try:
         fd = os.pidfd_open(pid)
@@ -696,7 +745,8 @@ def stop(pid, born, how):
 try:
     have = links()
     old, unsure, why = judge(have)
-    want = {"look": set(), "unsure": old | unsure}.get(act, old)
+    kinds = {tag(k): "old" if k in old else "unsure" if k in unsure else "sure" if k in sure else "new" for k in have}
+    want = {"look": set(), "unsure": old | unsure}.get(act, old | {k for k in have if tag(k) in named or k in unsure and tag(k) + "?" in named})
     began, left = time.monotonic(), want
     while left and time.monotonic() < began + 15:
         for pid, born in {x for k in left for x in have[k].items()}:
@@ -704,7 +754,7 @@ try:
         time.sleep(.3)
         have = links()
         left = want & set(have)
-    tell(old=len(old), unsure=len(unsure - want), ended=len(want - left), left=len(left), why=why if unsure else "")
+    tell(old=len(old), unsure=len(unsure), left=len(left), cut=[tag(k) for k in want - left], links=kinds, why=why if unsure else "")
 except (OSError, ValueError, IndexError) as e:
     tell(error=str(e))
 '''
@@ -782,8 +832,9 @@ except OSError as e:
 # 第一行是给人看的：在服务器上查谁在执行设定脚本时，看到的就是这一行（要够长，后面的程序才不会一起显示出来）。
 BRIDGE = r'''# tp-gpu setup, run by the administrator with tp-admin.py on a Mac. It answers the questions of the script over SSH.
 import json, os, re, subprocess, sys, time, types
-''' + SAME + r'''
+''' + SAME + LOAD + r'''
 nonce, want, places, logins, script = sys.argv[1:6]
+logins, *steps = logins.split()
 answers = os.fdopen(os.dup(0), "r", encoding="utf-8", newline="\n")
 null = os.open(os.devnull, os.O_RDONLY)
 os.dup2(null, 0)
@@ -844,6 +895,18 @@ if bad:
     tell(loose=bad)
     sys.exit(2)
 real, test = subprocess.run, "" if os.getuid() == 0 else os.environ.get("TP_SETUP_TEST") or ""
+def P(path):
+    return test + path
+if steps:                       # 装好过的，这几步都要记着做完了。少了的话不执行脚本：它会接着装、从头装起（先写一份新的记录），或一开始就出错
+    own = f"/var/lib/tp-gpu-setup/{sys.argv[6]}.json"
+    mine = load(own, must=True)
+    done = [*mine.get("done", []), *(x for x in steps if x.startswith("/") and listed(x) is not None)]      # 写着路径的：登记用户的那一份也要读得到
+    step, what, name = {"jump": ("relay", "tunnel", " tunnel 这一项"), "claude": ("site", "site", "设定码")}.get(sys.argv[6], ("", "", ""))
+    if step in done and not mine.get(what):         # 脚本一启动就要用：没有的话，它把做完的步骤退回去，或出错
+        done, unread[own] = [], f"记着做完了，里面却没有{name}"
+    if set(steps) - set(done):
+        tell(record={"state": {sys.argv[6]: {"done": done}}, "unread": unread})
+        sys.exit(2)
 places = {kit + "/": "", **{test + place: name for place, name in json.loads(places).items()}}
 def programs(words):
     """这条命令要执行的，有哪些是角色包里的程序：[(在哪里, 角色包里的名称)]。启动、停止服务的话，是照角色包里的单元，服务那时要执行的那几个。"""
@@ -1097,8 +1160,13 @@ class Server:
 
     def probe(self):
         self.open()                     # 家目录要登录以后才知道
-        self.facts = self.call(PROBE.replace("@LOOK@", LOOK.get(self.key, "")), self.key, self.home, self.folder, SALT, json.dumps(expected(self)),
-                               json.dumps(packs()[self.role][3]), f"tp-{self.role}.zip", PACKS[self.role])
+        try:
+            self.facts = self.call(PROBE.replace("@LOOK@", LOOK.get(self.key, "")), self.key, self.home, self.folder, SALT, json.dumps(expected(self)),
+                                   json.dumps(packs()[self.role][3]), f"tp-{self.role}.zip", PACKS[self.role])
+        except Halt as e:
+            if re.search(rf"(?m)^/var/lib/tp-gpu-setup/{self.key}\.json（", e.said):     # 它自己的进度记录被改坏了，见 PROBE。前面可能有 sudo 的提醒
+                raise mislaid(self.key, "不能用", e.said) from None
+            raise
         return self.facts
 
 
@@ -1230,12 +1298,16 @@ class Talk:
     ran    那台执行过的命令（见 program）
     menu   要选的选单项目，照顺序写开头的文字；">" 开头的在下一层选单。(项目, 条件) 是条件成立才选
     codes  可以交给这台的代码：{种类: 代码}
+    steps  进度记录里要有的步骤：不齐全的话不执行脚本，就停下。没有指定的话，上次看的时候齐全的（VM 还有登记用户的那一份），
+           开始执行的那一刻也要齐全：中间可能等了管理员好几分钟
     strict 脚本有失败的地方，或选单没有选完，就停下
     ask    False：不问管理员，遇到不会答的就离开（检查用）
     logins True：脚本做完以后，再看有没有不知道是用哪一把金钥登录的（只有跳板机有，见 BRIDGE 的 unknown），记在 odd 和 blind"""
 
-    def __init__(self, server, table=(), menu=(), codes=None, values=None, strict=True, ask=True, logins=False):
-        self.server, self.strict, self.may_ask, self.logins = server, strict, ask, logins
+    def __init__(self, server, table=(), menu=(), codes=None, values=None, strict=True, ask=True, logins=False, steps=None):
+        if steps is None:
+            steps = [*STEPS[server.key], *[USERS] * (server.key == "vm")] if server.facts and not gap(server.key, server.facts) else ()
+        self.server, self.strict, self.may_ask, self.first = server, strict, ask, " ".join([str(int(logins)), *sorted(steps)])
         values = {k: str(v) for k, v in (values or {}).items()}
         name = re.escape(values.get("name", ""))
         self.rules = [(step, start.replace("{name}", name), answer.format(**values)) for step, start, answer in table]
@@ -1268,7 +1340,7 @@ class Talk:
         want = expected(server)
         self.trusted = want["tp-gpu-kit/" + SCRIPTS[server.key]] == KNOWN[server.role]        # 答案表是照着这一版写的
         server.open()                                           # 家目录要登录以后才知道
-        remote = server.start(BRIDGE, json.dumps(want), json.dumps(PLACES.get(server.key, {})), str(int(self.logins)),
+        remote = server.start(BRIDGE, json.dumps(want), json.dumps(PLACES.get(server.key, {})), self.first,
                               f"{server.home}/{server.script}", server.key, most=float("inf") if self.may_ask else LONGEST)
         quiet = remote.began                                    # 画面上一次有变化
         with Held() as held:
@@ -1297,11 +1369,14 @@ class Talk:
                     why.given = {} if held.pressed else self.given
                     raise why
                 if "missing" in event:
-                    raise Halt(f"{server.name}上没有角色包（~/{server.script}）：先执行 setup")
+                    raise Bare(f"{server.name}上没有角色包（~/{server.script}）：先执行 setup")
                 if "differs" in event:
                     raise other_pack(server, event["differs"], "，没有执行它")
                 if "loose" in event:
                     raise loose_pack(server, event["loose"], "，没有执行它")
+                if "record" in event:
+                    lacks, why = gap(server.key, event["record"]), event["record"]["unread"].get(USERS)
+                    raise mislaid(server.key, *lacks) if lacks else Halt(NO_REGISTER, f"{USERS}（{why or '里面没有用户的清单'}）")
                 if "begin" in event:            # 核对过了，从这里开始执行
                     server.busy = True
                     if not self.trusted and self.may_ask:
@@ -1763,14 +1838,29 @@ def write_private(path, text):
     os.replace(tmp, path)
 
 
+# 这台 Mac 上的记录坏了时，删掉它就少知道了什么；没有列的，再填一次就好
+DAMAGED = {"before.json": "安装前是怎样，没有东西可以比对了，状态未知。有备份就放回去；没有的话，先自己查过 GPU 服务器的路由、WireGuard 和 VM、VM 里的"
+                          "容器都正常，再把它删掉",
+           "unfinished.json": "里面记着哪几位的 add、remove 做到一半，现在看不出来了。把它删掉以后，最近处理过的用户，都再执行一次原来那条命令"}
+
+
+def damaged(name):
+    return Halt(f"{CONF / name} 的内容坏了。" + DAMAGED.get(name, "把它删掉，再执行一次 setup：设置要重新填一次，服务器上装好的不变"))
+
+
 def load(name):
+    """这台 Mac 上的一份记录；没有这个文件是空的。有，却不能用的，不当成没有。"""
     try:
         data = json.loads((CONF / name).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         return {}
-    except ValueError:
-        raise Halt(f"{CONF / name} 的内容坏了。把它删掉，再执行一次 setup") from None
+    except OSError as e:
+        raise Halt(f"{CONF / name} 读不到：{e.strerror}。内容可能还是好的，先不要删：看它的拥有者和权限，改到你自己读得到，再执行一次") from None
+    except (ValueError, RecursionError):
+        raise damaged(name) from None
+    if not isinstance(data, dict):
+        raise damaged(name)
+    return data
 
 
 def save(name, data):
@@ -1779,9 +1869,13 @@ def save(name, data):
 
 def marked(kind):
     """做到一半、从服务器上看不出来的，记在这台 Mac 上：{名称: 说明}。
-    remove：在跳板机上开始撤销了，容器还没有移除。close：换金钥（说明是新的指纹），连线码还没有给出去。"""
-    found = load("unfinished.json").get(kind)
-    return found if isinstance(found, dict) else {}
+    remove：在跳板机上开始撤销了，容器还没有移除。close：由这个工具换了金钥（说明是新的指纹），连线码还没有给出去。
+    cut：金钥不是由这次换的（说明是现在的指纹），用别的金钥登录、还开着的连接，要断开的还没有确认都断开。
+    open：原来就有容器的，现在这台跳板机第一次替他开通（说明是现在的指纹），连线码、旧的那台怎么处理，都还没有说。"""
+    found = load("unfinished.json")
+    if not all(isinstance(x, dict) for x in found.values()):        # 不管问的是哪一种：做到一半才发现另一种坏了，就太晚了
+        raise damaged("unfinished.json")
+    return found.get(kind, {})
 
 
 def mark(kind, name, what=None):
@@ -2090,15 +2184,54 @@ def sweep(kept=False, mine=None):
         shutil.rmtree(old, ignore_errors=True)
 
 
-NO_REGISTER = "VM 登记用户的文件（/srv/tp-gpu/users.json）不见了，或是空的，不能当成没有用户。先登录 VM 查明，不要执行它的设定脚本：它会当成没有用户，原来的用户再加，就接不回自己的容器和文件"
+USERS = "/srv/tp-gpu/users.json"
+NO_REGISTER = f"VM 登记用户的文件（{USERS}）不见了，或不能用，不能当成没有用户。先登录 VM 查明，不要执行它的设定脚本：它会当成没有用户，原来的用户再加，就接不回自己的容器和文件"
 
 # ---- 预检 ----
-STEPS = {"jump": {"claude", "relay", "site"}, "claude": {"tools", "site"}, "gpu": {"handoff"}, "vm": {"build"}}
+# 每台要记着做完的步骤。少了哪一步，脚本一启动就接着做哪一步，不管后面的做完了没有。跳板机另外还有 from，走直连的不用做
+STEPS = {"jump": {"claude", "relay", "site"}, "claude": {"tools", "site"}, "vm": {"check", "driver", "docker", "versions", "image", "build"},
+         "gpu": {"check", "packages", "vfio", "vfio_ok", "network", "switch_ip", "guard", "reserve", "image", "vm", "handoff"}}
+
+GONE = "没有这个文件"                   # 那台说的，见 LOAD
+
+
+def gap(key, facts):
+    """这台的进度记录（设定脚本每做完一步写一次）有什么不对：(怎么了, 哪个文件、为什么)。设定步骤都做完了的是空的。"""
+    state, file = facts["state"].get(key, {}), f"/var/lib/tp-gpu-setup/{key}.json"
+    left, why = sorted(STEPS[key] - set(state.get("done", []))), facts.get("unread", {}).get(file)
+    if key == "claude" and not (left or state.get("site")):         # 它的脚本一开始就要用，没有就出错
+        return "不能用", f"{file}（记着做完了，里面却没有设定码）"
+    return left and ("不见了" if why == GONE else "不能用" if why else "不完整", f"{file}（{why or '没有记着做完：' + '、'.join(left)}）")
 
 
 def complete(site, key):
-    """这台的设定步骤都做完了（脚本自己的进度记录）。"""
-    return STEPS[key] <= set(site[key].facts["state"].get(key, {}).get("done", []))
+    """这台的设定步骤都做完了。"""
+    return not gap(key, site[key].facts)
+
+
+def mislaid(key, how, what):
+    """进度记录不齐全（见 gap）的这一台，接着怎么做。看不出是重装过、还没有装完，还是正在用的、记录后来不见了：两种都说，做法相反。
+    不能用的，一定是后来坏的。改名要照着写：别的名称，设定脚本可能当成旧版的记录，又拿来用。"""
+    fresh, again = {
+        "jump": ("重装过、还没有装完的：执行 setup 接着装",
+                 "执行 setup 从头设定这一台：VM 里的容器和文件都不受影响，用户要逐位再执行一次 add，重新登记"),
+        "claude": ("重装过、还没有装完的：执行 setup 接着装", "执行 setup 重新装好"),
+        "gpu": ("还没有装好、正在重装的：照 GPU 手册装好它和 VM", ""),
+        "vm": ("还没有装好、正在重装的：照 GPU 手册装好", "")}[key]
+    return Halt(NAMES[key] + ("没有设定脚本的进度记录" if how == "不见了" else f"设定脚本的进度记录{how}") + "。" + (
+        f"{fresh}，不要放回旧的记录。已经在用、没有重装过的：" if how != "不能用" else "") + "先登录那台查明，有备份就放回去；没有的话，" + (
+        f"把它改名成 {key}.json.bad，" * (how == "不能用") + again if again else "也不要执行它的设定脚本：它会当成还没有装好"), what)
+
+
+def no_register(site):
+    """VM 登记的用户没有读到，或不是现在用的那一份（例如放回了较早的备份），说明是哪一种。还没有装好的 VM 本来就没有这个文件，不算。"""
+    f = site["vm"].facts
+    why = f.get("unread", {}).get(USERS)
+    if f["users"] is None:
+        return Halt(NO_REGISTER, f"{USERS}（{why or '里面没有用户的清单'}）") if why != GONE or complete(site, "vm") else None
+    known = {f"tp-gpu-user{number(u['n'])}" for u in f["users"] if u["active"]}         # 移除时先停掉容器，才改这份登记
+    more = sorted(x for x in {*f["kept"].get("容器", ()), *f.get("containers", ())} if re.fullmatch(r"tp-gpu-user\d{1,5}", x) and x not in known)
+    return Halt(NO_REGISTER, f"{USERS}（里面没有 {'、'.join(more)}，容器却还在：不是现在用的那一份，例如较早的备份）") if more else None
 
 
 def confirmed(site, items):
@@ -2177,7 +2310,7 @@ def untidy(site, key):
 def look(site, key):
     """这一台不合条件的地方：文字，或 Halt（附上那一台的原文）。"""
     f, out = site[key].facts, []
-    state, done = f["state"].get(key, {}), complete(site, key)      # 进度记录读不懂的话，在这里就看得出是哪一台
+    state = f["state"].get(key, {})
 
     def need(good, text):
         if not good:
@@ -2188,6 +2321,9 @@ def look(site, key):
     need(f["systemd"] and f["python"] >= [3, 10], "要有 systemd 和 Python 3.10 以上")
     need(f["free"] > 300 << 20, "家目录所在的磁盘剩不到 300 MB")
     need(f["id"], "读不到 /etc/machine-id，看不出是不是同一台")
+    lacks = gap(key, f)
+    if lacks and (key in ("gpu", "vm") or lacks[0] == "不能用"):     # 跳板机和 Claude 服务器还没有装的、没有装完的，setup 会装
+        out.append(mislaid(key, *lacks))
     if key != "vm" and f["pack"]:       # VM 上不同的，传送时会改名留着
         out.append(other_pack(site[key], f["pack"]))
     for what, why in unread(site, key):
@@ -2199,22 +2335,21 @@ def look(site, key):
              "这台设定的是经 Switch 的路线，这个工具只处理直连。照 README 的「多位管理员分工」做")
         out += recorded(site)
     if key == "gpu":
-        need(done, "GPU 服务器还没有部署完。先照 GPU 手册装好它和 VM")
         joined(site)                    # 只看读不读得懂，下面的 pasted、stale 也是；换了跳板机的，列在计划里
     if key == "vm":
-        need(done, "VM 还没有设定完。先照 GPU 手册做完")
         want = site["gpu"].facts["state"].get("gpu", {}).get("vm_hostkey")
-        if want and want not in site[key].keys:         # 只在装 VM 的时候记过一次；后来自己换过的，由管理员核对，同样的只问一次
-            pair = f"VM 的主机金钥：GPU 服务器记着 {fingerprint(want)}，登录时核对过的是 {fingerprint(site[key].checked)}"
+        if (want or complete(site, "gpu")) and want not in site[key].keys:      # 只在装 VM 的时候记过一次；后来自己换过的，由管理员核对，同样的只问一次
+            pair = "VM 的主机金钥：GPU 服务器" + (f"记着 {fingerprint(want)}，登录时核对过的是 {fingerprint(site[key].checked)}" if want else
+                                          f"没有记着，登录时核对过的是 {site[key].checked}")
             if pair not in site.s.get("sure", []):
                 mine = "、".join(fingerprint(x) for x in site[key].keys if x.startswith("ssh-ed25519 "))
-                say(f"  VM 的主机金钥，和 GPU 服务器装 VM 时记下的不同。这台 Mac 登录到的是 {mine or '（没有 ed25519 的）'}。\n"
+                say(f"  VM 的主机金钥，{'和 GPU 服务器装 VM 时记下的不同' if want else 'GPU 服务器的进度记录里没有记着'}。这台 Mac 登录到的是 {mine or '（没有 ed25519 的）'}。\n"
                     f"  在 GPU 服务器执行这一条，看里面的 VM 现在用的：ssh-keyscan -t ed25519 {VM_LOGIN.split('@')[1]} 2>/dev/null | ssh-keygen -lf -")
-                same = yes("  指纹相同，是 VM 自己换过主机金钥？")
+                same = yes("  指纹相同" + "，是 VM 自己换过主机金钥" * bool(want) + "？")
                 need(same, "Mac 登录到的 VM，不是这台 GPU 服务器里的那一个（SSH 主机金钥不同）")
                 if same:
                     confirmed(site, [pair])
-        need(f["users"] is not None, NO_REGISTER)
+        out += filter(None, [no_register(site)])
     if key == "claude":
         stale(site)
         try:
@@ -2342,6 +2477,7 @@ def precheck(site):
         raise Halt("预检没有通过，还没有登录任何服务器" + unused())
     for key in ALL:
         if key == "vm" and not site["gpu"].facts:
+            say("  ！VM 这次没有检查：要先处理好 GPU 服务器")
             continue
         try:
             with answers(key):
@@ -2463,6 +2599,8 @@ def plan(site):
     more = {"jump": "" if complete(site, "jump") else f"新增账号 tp-relay、tp-direct、tp-tunnel 和用户入口的单元 tp-entry@；"
                                                       f"从 {s['claude_from']} 只能登录 tp-relay",
             "claude": "安装 /opt/tp-gpu", "gpu": "" if joined(site) else "新增直连的两个服务，WireGuard 不动", "vm": ""}
+    if more["jump"] and (s.get("installed") or joined(site)[2:] and joined(site)[2] in site["jump"].keys):
+        more["jump"] += "。它以前装好过，进度记录却不齐全了（重装过的本来就是这样）：以前登记的用户，之后要逐位再执行一次 add"
     if complete(site, "claude"):
         new = another(site, "claude")
         more["claude"] = "；".join(x for x in (
@@ -2528,6 +2666,9 @@ def join(site, code, want):
 
     def taken():
         settle(site)
+        lacks = gap("gpu", site["gpu"].facts)
+        if lacks:                       # 它记着什么没有读到：不知道改接了没有
+            raise mislaid("gpu", *lacks)
         if joined(site) != want:
             seen, undone = talk and warnings(talk.text), site["gpu"].facts["undone"]       # 断线以后的经过，画面上看不到
             raise Halt("GPU 服务器还没有改接到现在这台跳板机。" + ("原因在上面" if seen else "换的经过："),
@@ -2651,8 +2792,15 @@ def missing(kind):
 
 def earlier():
     """安装前记下的。最早的一版写的是清单，没有启动的记号（None）；路由后面还会有 linkdown，现在的不记它（见 PROBE）。"""
-    return {key: {what: {k.replace(" linkdown", ""): v for k, v in (x if isinstance(x, dict) else dict.fromkeys(x)).items()}
-                  for what, x in kept.items()} for key, kept in load("before.json").items()}
+    try:
+        kept = {key: {what: {k.replace(" linkdown", ""): v for k, v in (x if isinstance(x, dict) else dict.fromkeys(x)).items()}
+                      for what, x in kept.items()} for key, kept in load("before.json").items()}
+        good = set(kept) == set(KEPT) and all(set(KEPT[key]) - {"开机"} <= set(x) for key, x in kept.items())
+    except (AttributeError, TypeError):
+        good = False
+    if not good:
+        raise damaged("before.json")
+    return kept
 
 
 def compare(site):
@@ -2724,7 +2872,9 @@ def setup(site, args):
         raise Quit("没有开始，没有改任何东西" + unused())
     adopt(site)
     if any(todo.values()):
-        if not load("before.json"):
+        if (CONF / "before.json").exists():
+            earlier()                   # 坏了的话停在这里，不要装到一半才发现
+        else:
             save("before.json", {k: steady(site, k) for k in KEPT})
         install(site)
     elif mend:                          # 装着的都不用动：只做传送那一步，它会补好
@@ -2764,6 +2914,8 @@ OWN = {"jump": ["relay/setup-relay.sh"], "gpu": ["host/vm-firewall.sh", "host/tp
        "vm": ["container/firewall.sh", "container/check-containers.py"]}
 # 除了「！」「✗」开头的行，这几种也表示有问题（正常时不会印出来）：各个检查程序自己的话，例如「python3: can't open file」
 DIFFERS = "要換成這一版的話選"
+# 要看进度记录才核对得了的
+NEEDS = {"jump": "装好的地址和设置是不是相同", "claude": "它记着的是不是现在这台跳板机", "gpu": "直连接到的是不是现在这台跳板机", "vm": "设定步骤有没有做完"}
 TROUBLE = re.compile(rf"\s*[a-z][a-z0-9_./-]*(: |：)|.*(規則不在|（沒有這張表）|{DIFFERS})|Traceback \(|\s*[\w.]*(Error|Exception)\b")
 # sshd 有 AllowUsers 时，跳板机的脚本每次都只提醒、不判断：它看的是从不相干的 IP 登录时的设定。工具从 Claude 服务器的 IP 再看一次
 BLOCKED = "請確認 tp-relay 沒有被擋掉"
@@ -2778,6 +2930,8 @@ def comes_back(site, key, text, own):
     if what:
         own.append(Halt(f"直连记着的跳板机，和现在这台不同（{what}）：现在的连接断了，可能就连不回来。执行 setup 换上" if key == "gpu" else
                         f"装着的设定码，不是现在这台跳板机的（{what}）。执行 setup 换上", f"记着的：{old}"))
+    if not there and site.s.get("installed") and complete(site, key):       # 装好过的一定有这一项。整份没有读到的，findings 说过了
+        own.append(f"设定脚本的进度记录里没有记着它接到哪一台跳板机，所以没有核对{NEEDS[key]}，状态未知。执行 setup，它会重新记下来，开着的连接不会断")
     if key == "claude":
         if there and site["jump"].uid is not None:
             source(site, key)
@@ -2816,9 +2970,9 @@ def start_by_hand(users):
 
 def tenants(site, found, own):
     """VM 的脚本自己不会说的：登记不见了，或有容器停着。返回去掉误报的 found：还没有用户时，它不启动容器的服务，却说成有问题。"""
-    f = site["vm"].facts
-    if f["users"] is None:
-        own.insert(0, NO_REGISTER)
+    f, unknown = site["vm"].facts, no_register(site)
+    own[:0] = filter(None, [unknown])
+    if unknown or f["users"] is None:
         return found
     users = [u for u in f["users"] if u["active"]]
     if not users:
@@ -2832,8 +2986,8 @@ def tenants(site, found, own):
 
 
 def findings(site, server, talk):
-    """这一台要处理的：(脚本的原文, 工具自己看出来的)。"""
-    key, own = server.key, []
+    """这一台要处理的：(脚本的原文, 工具自己看出来的)。检查以后再读一次这台的状态，读到了的话放在 talk.facts。"""
+    key, own, talk.facts = server.key, [], None
     by_hand = f"{server.by_hand}，进 {os.path.dirname(server.script)}，执行 sudo python3 -I {SCRIPTS[key]} {key}"
     found = warnings(talk.text)
     seen = set(found)
@@ -2867,7 +3021,11 @@ def findings(site, server, talk):
                 found = [x for x in found if BLOCKED not in x or any(x != ["allowusers tp-relay"] for x in r["limits"])]
                 if r["error"]:
                     own.append(Halt("没有查到从 Claude 服务器登录时，sshd 实际生效的设定，状态未知。没有执行成功的是：", str(r["error"])[:300]))
-            server.probe()
+            talk.facts = server.probe()
+            lacks = gap(key, server.facts)
+            if lacks and (lacks[0] == "不能用" or not (talk.stuck or talk.menu)):        # 到得了选单的，是装好的
+                own.append(Halt(f"设定脚本的进度记录{lacks[0]}，所以没有核对{NEEDS[key]}，状态未知。再执行一次 check；还是一样的话，先登录那台查明，"
+                                "有备份就放回去：", lacks[1]))
             own += [Halt(f"没有读到{what}现在是怎样，状态未知。没有执行成功的是：", why) for what, why in unread(site, key)]
             if key == "jump":
                 own += recorded(site)
@@ -2882,14 +3040,14 @@ def findings(site, server, talk):
             if key == "vm":
                 found = tenants(site, found, own)
     except Halt as e:
-        own += [e, "所以其余的没有检查完，状态未知"]
+        own += [e, "所以其余的没有检查完，状态未知" + f"，包括{NEEDS[key]}" * (talk.facts is None)]
     if key == "vm" and (CONF / "vm-half").exists():
         own.append("上次换成这一版时换到一半停下了：映像可能还没有重建，容器可能还没有重启。执行 setup，照它的说明做完")
     if any(x.startswith(PUT_BACK[0]) for x in found):
         own.append("这条限制不见了或被改过，脚本每次启动都会补回。先查明是谁改的")
     elif any(x.startswith(PUT_BACK[1]) for x in found):
         own.append("上次没有确认 sshd 载入了这条限制，这次补做了")
-    if NO_REGISTER in own:              # 先放回登记。下面两种都要执行它的脚本，这时不能执行
+    if any(str(x) == NO_REGISTER for x in own):         # 先放回登记。下面两种都要执行它的脚本，这时不能执行
         return found, own
     if any(DIFFERS in x for x in found):
         own.append(f"装着的文件和这一版不同：被改过，或上次没有换完。要换的话：{by_hand}，照上面说的选")
@@ -2901,7 +3059,10 @@ def findings(site, server, talk):
 def apart(site):
     """登录到的跳板机、GPU 服务器和 VM 不是同一套时，说明哪里不对；没有问题是空的。另一套的角色包可能是同一版，用户却是别人的。"""
     with answers("jump"):
-        if (site["jump"].facts["state"]["jump"].get("direct") or {}).get("hostkey") not in site["gpu"].keys:
+        mine = (site["jump"].facts["state"]["jump"].get("direct") or {}).get("hostkey")
+        if not mine:
+            return "跳板机的进度记录里没有直连的 GPU 服务器：还没有设定直连，或记录不完整。没有核对，状态未知。执行 setup"
+        if mine not in site["gpu"].keys:
             return ("跳板机登记的 GPU 服务器，不是现在登录到的这一台（SSH 主机金钥不同）。先看是不是哪个 SSH 别名指到了另一套；"
                     "是 GPU 服务器重装过的话，执行 setup")
     # setup 时核对过，就是这台 GPU 服务器记着的那个 VM（见 look、write_route）
@@ -2914,32 +3075,40 @@ def people(site):
     """跳板机和 VM 的登记对得上吗：({怎么了、接着做什么: [名称…]}, 现在这台跳板机还没有登记的 [名称…])。
 
     没有登记的，是还没有从旧的那台换过来，或跳板机重装过、换过一台。"""
-    here, found, waiting = dict(site["jump"].facts["state"]["jump"].get("users") or {}), {}, []
-    there = {x["name"]: x for x in site["vm"].facts["users"] if x["active"]}
+    with answers("jump"):
+        here = dict(site["jump"].facts["state"]["jump"].get("users") or {})
+        here = {str(k): {**v, "removing": dict(v.get("removing") or {})} for k, v in here.items()}
+    found, waiting, there = {}, [], {x["name"]: x for x in site["vm"].facts["users"] if x["active"]}
     for name in sorted({*here, *there}):
         j, v = here.get(name), there.get(name)
         stopped = j and j.get("removing")
-        new = v and name in marked("close") and fingerprint(v["key"]) == marked("close")[name]      # VM 里换好了，连线码还没有给过
+        half = [k for k in ("close", "cut", *["open"] * bool(j)) if v and name in marked(k) and fingerprint(v["key"]) == marked(k)[name]]   # add 停在一半
+        new = "close" in half           # VM 里换好了，连线码还没有给过
         if stopped:
             what = ("换金钥换到一半。再执行一次 add，贴这次的同事码" if stopped.get("rekey") else
                     "移除到一半。再执行一次 remove" if name in marked("remove") else        # 不是用 remove 做的，容器可能还有人在用
                     "在跳板机的选单移除到一半。在那里再选一次「移除同事」，会接着做；容器也要移除的，才执行 remove")
         elif j and not j.get("entry"):
             what = "登记了，还没有开通。再执行一次 add，贴同一个同事码。" + (
-                "VM 里已经换成新的金钥，用原来的进不来了：从旧的那台换过来、现在不换了的，照 README 第 3 节「要退回旧的那台」做" if new else
+                "VM 里已经换成新的金钥：用原来的不能再登录，以前登录的连接还没有确认都断开，可能还能用。"
+                "从旧的那台换过来、现在不换了的，照 README 第 3 节「要退回旧的那台」做" if new else
                 "不要了的话：全新的用户执行 remove；本来就在用容器的，在跳板机的选单选「移除同事」，remove 会连容器一起移除")
         elif v and v["provisioning"]:
             what = "容器还没有建好。再执行一次 add，贴同一个同事码"
         elif not j and name in marked("remove"):
             what = "移除到一半：跳板机上已经没有他的登记，容器还没有移除。再执行一次 remove；不移除了，就在它问的时候选 n"
         elif not j and new:
-            what = ("跳板机上没有登记，VM 里却已经换成新的金钥：对方现在新旧两边都进不来。执行 add，贴新的同事码；"
+            what = ("跳板机上没有登记，VM 里却已经换成新的金钥：对方现在新旧两边都不能再登录，以前登录的连接还没有确认都断开，可能还能用。执行 add，贴新的同事码；"
                     "从旧的那台换过来、现在不换了的，照 README 第 3 节「要退回旧的那台」做")
+        elif half:
+            what = "add 停在一半：以前登录的连接还没有确认都断开，或工具还没有印出连线码。再执行一次 add，贴同一个同事码（后来手工做完的也一样）"
         elif not j:
             waiting.append(name)
             continue
         elif not v:
-            what = "跳板机上开通了，VM 里没有他的容器。不要了就执行 remove，要接着用就执行 add"
+            listed = "容器" in site["vm"].facts["kept"] or "containers" in site["vm"].facts
+            what = "跳板机上开通了，VM 里没有他的容器。不要了就执行 remove，要接着用就执行 add" if listed else (
+                "跳板机上开通了，VM 的登记里没有他。Docker 没有回答，不知道有没有他的容器，状态未知。处理好上面 VM 的问题，再执行一次 check")
         elif any(j.get(k) != v[k] for k in ("key", "port", "hostkey")):
             what = "跳板机和 VM 记的金钥、端口或容器的主机金钥不同。执行 add，贴本人现在用的同事码"
         else:
@@ -2948,10 +3117,36 @@ def people(site):
     return found, waiting
 
 
+def registers(site, talks):
+    """跳板机和 VM 登记的用户对不对得上：显示要处理的。没有核对成的也算，不能当成对得上。返回 (有几处, 现在这台跳板机还没有登记的 [名称…])。"""
+    jump, line = talks.get("jump"), f"  ！{pad('用户')}"
+    with answers("jump"):
+        how = gap("jump", jump.facts) if jump and jump.facts else None
+        if not site.s.get("installed") and "jump" in talks and (not jump or how and how[0] != "不能用"):
+            return 0, []                # 这台 Mac 还没有装好过，看得出跳板机也还没有装（完）：没有登记可以核对，要做什么上面说过了
+        lacks = [] if how == [] else ["跳板机"]
+    with answers("vm"):
+        lacks += [] if talks.get("vm") and talks["vm"].facts and site["vm"].facts["users"] is not None and not no_register(site) else ["VM"]
+        if not lacks:
+            other = apart(site)
+            found, waiting = people(site) if not other else ({}, [])
+            if found or other:
+                say(line + (other or "有没做完的，或跳板机和 VM 的登记对不上的："))
+            for what, names in found.items():
+                say(f"      {'、'.join(names)}：{what}")
+            return int(bool(found or other)), waiting
+    say(f"{line}跳板机和 VM 的登记没有核对，状态未知：{'和'.join(lacks)}的登记没有读到，或不能用，原因在上面")
+    seen = [x for x in jump.text.splitlines() if x.startswith("等開通碼的同事：")] if jump else []
+    if seen:
+        say("      跳板机的脚本检查时提到的，也没有和 VM 核对过：")
+        quote("\n".join(seen))
+    return 1, []
+
+
 def examine(site):
     """四台依次执行脚本自己的检查。每台一行结论，有问题的才展开。返回有几台要处理。"""
     global UNTIL
-    bad, done, waiting = 0, set(), []
+    bad, talks, waiting = 0, {}, []
     for key, item in CHECKS.items():
         if key == "vm" and site["gpu"].uid is None:
             bad += 1
@@ -2961,15 +3156,22 @@ def examine(site):
         try:
             with answers(key):
                 site.open(key)
-                found, own = findings(site, site[key], Talk(site[key], menu=[item], strict=False, ask=False, logins=key == "jump"))
+                # 进度记录要齐全，才执行脚本：检查的时候不接着装，也分得出记录不见了和还没有装。这台 Mac 还没有装好过的话，
+                # 跳板机和 Claude 服务器本来就可能还没有装完；GPU 服务器和 VM 要先装好，才过得了预检、有设置
+                steps = STEPS[key] if site.s.get("installed") or key in ("gpu", "vm") else ()
+                talk = Talk(site[key], menu=[item], strict=False, ask=False, logins=key == "jump", steps=steps)
+                found, own = findings(site, site[key], talk)
+                talks[key] = talk
         except Halt as e:
             bad += 1
+            if isinstance(e, Bare):
+                talks[key] = None
             explain(e)
-            say(f"    {NAMES[key]}这次没有检查完，状态未知")
+            say(f"    {NAMES[key]}这次没有检查完，状态未知" + "。其他几台记着的是不是它、现在连不连得到它，也没有核对" * (
+                key == "jump" and site[key].uid is None))
             continue
         finally:
             UNTIL = float("inf")
-        done.add(key)
         if not found and not own:
             say(f"  ✓ {pad(NAMES[key])}没有警告")
             continue
@@ -2978,27 +3180,23 @@ def examine(site):
         for text in own:
             explain(text, "      ")
     try:
-        with answers("vm"):
-            if {"jump", "gpu", "vm"} <= done and all(site[k].facts and complete(site, k) for k in ("jump", "vm")) and (
-                    site["vm"].facts["users"] is not None):
-                other = apart(site)
-                found, waiting = people(site) if not other else ({}, [])
-                if found or other:
-                    bad += 1
-                    say(f"  ！{pad('用户')}{other or '有没做完的，或跳板机和 VM 的登记对不上的：'}")
-                for what, names in found.items():
-                    say(f"      {'、'.join(names)}：{what}")
+        more, waiting = registers(site, talks)
+        bad += more
     except Halt as e:
         bad += 1
-        explain(e)
+        explain(e, f"  ！{pad('用户')}登记没有核对完，状态未知。")
     if waiting:
         say("  VM 里有容器、现在这台跳板机没有登记的用户，走直连要先登记（README 第 3 节）：")
         quote("、".join(waiting))
     if site.lost and site["jump"].uid is not None:      # 跳板机也登录不了的话，先处理它
         bad += 1
         say(f"  ！{pad('这台 Mac')}经直连登录不了，原因在上面。和内网隔离以后只剩这条路：执行 setup，它会重新设好，再确认一次")
-    if load("before.json"):
-        bad += compare(site)
+    if (CONF / "before.json").exists():
+        try:
+            bad += compare(site)
+        except Halt as e:
+            bad += 1
+            explain(e, "  ！没有和安装前的比对：")
     return bad
 
 
@@ -3014,12 +3212,14 @@ def ready(site, key):
     site.open(*(("gpu", "vm") if key == "vm" else (key,)))
     with answers(key):
         facts = site[key].probe()
-        if not complete(site, key):
-            raise Halt(f"{NAMES[key]}还没有装好这一版：先执行 setup" + (
-                "。急着移除用户的话，先到他们现在用的那台跳板机，照它的手册移除" if key == "jump" else ""))
+        lacks = gap(key, facts)
+        if lacks and lacks[0] != "不能用" and key == "jump" and not site.s.get("installed"):
+            raise Halt("跳板机还没有装好这一版：先执行 setup。急着移除用户的话，先到他们现在用的那台跳板机，照它的手册移除", lacks[1])
+        if lacks:
+            raise mislaid(key, *lacks)
         wrong = (Halt(f"{NAMES[key]}上没有角色包（~/{os.path.dirname(site[key].script)}）：执行 setup 再传一次") if facts["pack"] is None else
                  other_pack(site[key], facts["pack"]) if facts["pack"] else loose_pack(site[key], facts["loose"]) if facts["loose"] else
-                 Halt(NO_REGISTER) if key == "vm" and facts["users"] is None else None)
+                 no_register(site) if key == "vm" else None)
         if wrong:
             raise Halt(f"{wrong}" + (f"。急着移除用户、setup 又过不了预检的话，这一台的可以单独传：python3 distribute.py --target jump={site[key].target}"
                                      if key == "jump" else ""), wrong.said)
@@ -3035,16 +3235,23 @@ def container(site, user):
         return bool(r["there"]), bool(r["on"]), [(str(a), str(b)) for a, b in r["programs"]]
 
 
-def logged_in(site, name, n, key, act):
-    """他的容器里开着的连接，见 CLOSE：{old: 用别的金钥登录的有几条, unsure: 看不出来、也没有断开的, ended: 这次断开了几条, why: 为什么看不出来}。
+def running(site):
+    """VM 里有哪些容器在执行，要读得到：不然登记里没有这位用户，也分不出是真的没有，还是登记不是现在用的那一份（见 no_register）。"""
+    why = dict(unread(site, "vm")).get("容器")
+    if why:
+        raise Halt("VM 里的 Docker 没有回答，看不到容器现在怎样，没有办法核对登记是不是现在用的那一份", why)
+
+
+def logged_in(site, name, n, key, act, *named):
+    """他的容器里开着的连接，见 CLOSE：({old、unsure、sure、new: {是这样的那几条}}, {这次断开了的}, 为什么有看不出来的)。
     看不到，或该断的没有断开，就停下。"""
     with answers("vm"):
-        r = site["vm"].call(CLOSE, number(n), act, f"{key} tp:{name}")
+        r = site["vm"].call(CLOSE, number(n), " ".join((act, *sorted(named))), f"{key} tp:{name}")
         if "error" in r or r["left"]:
             raise Halt(f"没有确认 {name} 换金钥以前登录的连接都断开了：旧的 Claude 服务器上开着的，可能还能用。所以先不开通" if act != "look" else
                        f"看不到 {name} 的容器里现在开着哪些连接，状态未知。没有改任何东西",
                        str(r.get("error") or f"{number(r['left'])} 条断不开")[:400])
-        return {**{k: number(r[k]) for k in ("old", "unsure", "ended")}, "why": str(r["why"])[:400]}
+        return {how: {x for x, k in r["links"].items() if k == how} for how in ("old", "unsure", "sure", "new")}, set(r["cut"]), str(r["why"])[:400]
 
 
 def add(site, args):
@@ -3059,7 +3266,7 @@ def add(site, args):
     known, users, other = ready(site, "jump"), ready(site, "vm"), apart(site)
     if other:
         raise Halt(other)
-    entry = (known.get(name) or {}).get("entry")            # 这次以前，跳板机给他开通过没有
+    first = not (known.get(name) or {}).get("entry") or name in marked("open")          # 现在这台跳板机还没有给他开通过，或上次停在开通那一步
     with answers("vm"):
         mine = next((x for x in users if x["name"] == name), None)
         near = [x["name"] for x in users if x["name"] != name and x["name"].lower() == name.lower()]
@@ -3067,8 +3274,10 @@ def add(site, args):
         half, new = there and (mine["provisioning"] or not mine["hostkey"]), there and mine["key"] != key
         n, port, was = (number(mine["n"]), number(mine["port"]), fingerprint(mine["key"])) if there else (0, 0, "")
         waiting = sorted(x["name"] for x in users if x["active"] and x["name"] not in known)
+        if not there:
+            running(site)
     ours = marked("close").get(name) == finger              # VM 里的金钥是上次由这个工具换上的，还没有确认旧的连接都断开
-    swapped = new or not entry and ours                     # 由这个工具换上的，连线码还没有给过
+    again = marked("cut").get(name) == finger               # 不是由它换上的，上次的 add 停在确认都断开以前
     say(f"\n  名称  {name}\n  指纹  {finger}")
     if not mine:
         say("  新用户：会建立新的容器")
@@ -3079,7 +3288,7 @@ def add(site, args):
         say("  以前移除过，文件还留着：等一下会问要不要接回原来的容器和文件")
     elif mine["key"] == key:
         say("  已经有这位用户的容器，金钥也相同：接着做没做完的，或再拿一次连线码")
-        if name not in known and not swapped:
+        if name not in known and not ours:
             say("  ！跳板机上没有这位用户。跳板机重装过、换过一台，或移除过又回来的，本来就是这样。现在才从旧的 Claude 服务器换过来、也没有在 VM 手工换过金钥的，\n"
                 "    不应该相同：对方把原来的金钥也复制过来了，旧的那台以后照样连得上。先选 n，请对方照 手冊-用戶.md 的「換金鑰」产生新的，再贴新的同事码")
     else:
@@ -3099,28 +3308,33 @@ def add(site, args):
         if mine["hostkey"] not in there_now:
             raise Halt(f"现在从跳板机连不到 {name} 的容器，所以先不换金钥{kept}。" + (
                 "连到的不是这个容器（SSH 主机金钥不同）" if there_now else "多半是直连没有接上") + "：执行 check 看原因，处理好以后再执行一次 add")
-    act = "old"                         # 金钥没有换：正在用的连接不动，只断开用别的金钥登录、还开着的
-    if there and not half and not new:
-        links = logged_in(site, name, n, key, "look")
-        if links["old"]:
-            say(f"  ！他的容器里有 {links['old']} 条开着的连接，是用别的金钥登录的（在 VM 手工换过金钥，或上次换到一半）：这次会断开。\n"
+    # 他的容器里现在开着的连接，一条一条记（见 CLOSE 的 tag）：两次看之间，登录的记录可能轮换掉，只看条数分不出是不是同一条。
+    # alien：看到过是用别的金钥登录的；fine：确定是用这一把登录的；odd：看不出来的，cut 是其中要断开的，stay 是管理员选了留着的
+    alien, fine, odd, cut, stay, left, why = set(), set(), set(), set(), set(), set(), ""
+
+    def settle_odd():
+        """看不出是用哪一把金钥登录的那几条，由管理员决定。"""
+        (cut if yes(f"  看不出是哪一把金钥的 {len(odd)} 条，也一起断开？金钥没有换过的选 n，照旧留着；换过、不确定都断开了的选 y，\n"
+                    "  开着的终端和正在执行的 tp run 跟着停，文件和 tp bg 的任务不受影响。") else stay).update(odd)
+    if there and not half and not new:  # 金钥没有换：正在用的连接不动，只断开用别的金钥登录、还开着的
+        links, _, why = logged_in(site, name, n, key, "look")
+        alien, odd, fine = links["old"], links["unsure"], links["sure"]
+        if alien:
+            say(f"  ！他的容器里有 {len(alien)} 条开着的连接，是用别的金钥登录的（在 VM 手工换过金钥，或上次换到一半）：这次会断开。\n"
                 "    用现在这把金钥登录的不受影响")
-        if links["unsure"]:
-            if ours:
-                act = "unsure"
-                say(f"  ！他的容器里{'另外' if links['old'] else ''}有 {links['unsure']} 条开着的连接，看不出是用哪一把金钥登录的，也会断开："
-                    "金钥是上次由这个工具换的，还没有确认旧的都断开")
-            else:
-                explain(Halt(f"他的容器里有 {links['unsure']} 条开着的连接，看不出是用哪一把金钥登录的，状态未知：", links["why"]), "  ！")
-                say("    等一下会问要不要一起断开")
-    else:
-        links = None
+        if odd and ours:
+            cut |= odd
+            say(f"  ！他的容器里{'另外' if alien else ''}有 {len(odd)} 条开着的连接，看不出是用哪一把金钥登录的，也会断开："
+                "金钥是上次由这个工具换的，还没有确认旧的都断开")
+        elif odd:
+            explain(Halt(f"他的容器里有 {len(odd)} 条开着的连接，看不出是用哪一把金钥登录的，状态未知：", why), "  ！")
+            say("    等一下会问要不要一起断开" + "。上次的 add 没有做完，还没有确认该断的都断开：可能就是这几条，不确定就选 y" * again)
     if not yes("\n和本人核对过名称和指纹了，开始？"):
         raise Quit("没有开始，没有改任何东西")
-    if links and links["unsure"] and act == "old" and yes(
-            f"  看不出是哪一把金钥的 {links['unsure']} 条，也一起断开？金钥没有换过的选 n，照旧留着；换过、不确定都断开了的选 y，\n"
-            "  开着的终端和正在执行的 tp run 跟着停，文件和 tp bg 的任务不受影响。"):
-        act = "unsure"
+    if odd and not ours:
+        settle_odd()
+    if (alien or cut) and not ours:
+        mark("cut", name, finger)       # 从这里到确认都断开了为止：停在中间的话，check 会说
 
     say("\n1/3 跳板机：登记")
     talk = Talk(site["jump"], menu=["登記同事"], codes={"USER": code})
@@ -3135,37 +3349,62 @@ def add(site, args):
     talk = Talk(site["vm"], ANSWERS["create"] + ANSWERS["rekey"] * bool(talk.given.get("jp_register")), ["新增同事"], {"APPLY": code})
     code, g = talk.code("GRANT")
     agree("GRANT", 名称=g["name"] == name, 金钥=(g["key"], g["tunnel"]) == (key, a["tunnel"]))
-    links = None
-    if there:                           # 原来就有的容器：换过金钥的话，以前登录好的连接还开着。确定是用新的金钥登录的才留着
-        changed = "已經換成新的金鑰" in talk.text or swapped or ours
-        links = logged_in(site, name, n, key, "unsure" if changed else act)
-        if links["ended"]:
-            say("  ✓ " + (f"用别的金钥登录的 {links['ended']} 条连接断开了" if links["unsure"] else
-                          "换金钥以前登录的连接都断开了，旧的金钥进不来" if changed or links["old"] else
-                          f"看不出是用哪一把金钥登录的 {links['ended']} 条连接断开了"))
+    if there:                           # 原来就有的容器：换过金钥的话，以前登录好的连接还开着。都弄清楚了，才往下开通
+        replaced, ended = new or ours or "已經換成新的金鑰" in talk.text, set()
+        if replaced and not (new or ours):
+            mark("cut", name, finger)
+        while True:                     # 由这次换的：他还没有拿到连线码，看不出来的也都断开。不是的话，只断开用别的金钥登录的，和管理员说过要断开的
+            links, gone, why = logged_in(site, name, n, key, "unsure" if new else "old", *alien, *(x + "?" for x in cut))
+            alien, ended = alien | links["old"], ended | gone
+            left = links["unsure"] - gone - fine
+            odd = left - stay
+            if not odd:
+                break
+            if not (new or ours):
+                mark("cut", name, finger)
+            explain(Halt(f"他的容器里有 {len(odd)} 条开着的连接，现在看不出是用哪一把金钥登录的，状态未知。开始以前没有说过这几条，所以先不开通：", why), "  ！")
+            settle_odd()
+        mark("cut", name)
+        by_hand, replaced = not replaced, replaced or bool(alien)
+        if ended and replaced and not left:
+            say("  ✓ 换金钥以前登录的连接都断开了，旧的金钥进不来")
+        else:
+            for which, what in ((ended & alien, "用别的"), (ended - alien, "看不出是用哪一把")):
+                if which:
+                    say(f"  ✓ {what}金钥登录的 {len(which)} 条连接断开了")
+        if stay & ended:
+            say(f"  ！你选了留着的 {len(stay & ended)} 条，后来看得出是用别的金钥登录的，也断开了")
+        if proved := cut & (links["sure"] | links["new"]):
+            say(f"  ✓ 开始前看不出来的 {len(proved)} 条，现在看得出是用这一把金钥登录的，留着")
+        if left:
+            say(f"  ！照你选的，留着 {len(left)} 条看不出是用哪一把金钥登录的，状态未知")
     say("3/3 跳板机：开通")
+    if there and first:
+        mark("open", name, finger)
     talk = Talk(site["jump"], ANSWERS["grant"], ["開通同事"], {"GRANT": code})
     code, c = talk.code("ACCESS")
     agree("ACCESS", 名称=c["name"] == name, 金钥=c["key"] == key, 容器的主机金钥=c["hostkey"] == g["hostkey"])
     if "主機金鑰和開通碼裡的相同" not in talk.text:
         raise Halt("跳板机没有确认连得到这个容器")
     say("  ✓ 从跳板机连得到这个容器，主机金钥相同")
-    mark("remove", name)
-    mark("close", name)
-    out = swapped or links and links["old"]            # 旧的金钥进不来了：由工具换的，或刚才看到用别的金钥登录的（在 VM 手工换过）
-    if there and not entry:
-        say(("    从旧的那台换过来的话：" if out else
+    for kind in ("remove", "close", "cut", "open"):
+        mark(kind, name)
+    if there and first:                 # 旧的那台还进不进得来：金钥换过、旧的连接也都断开了，才说得出进不来。不是由这里换的，不知道旧的那台有没有现在这一把
+        say(("    从旧的那台换过来的话：" if replaced else
              "    只是重新登记的（跳板机重装过、换过一台），或全新的用户，到这里就好了。现在才从旧的那台换过来的话：")
             + f"原来那台跳板机上还有 {name} 的登记，" + (
-            "已经进不了这个容器。用新的确认好了，再" if out else "金钥没有换过的话，对方在旧的 Claude 服务器上仍然连得上。要断的话，马上")
+            "金钥没有换过的话，对方在旧的 Claude 服务器上仍然连得上。要断的话，马上" if not replaced else
+            f"用旧的金钥不能再登录，但是上面留着的 {len(left)} 条，可能就是旧的 Claude 服务器上开着的，还能用。马上" if left else
+            "用原来的金钥已经进不了这个容器（对方把现在这一把也放在旧的 Claude 服务器上的话，那台仍然连得上）。用新的确认好了，再" if by_hand else
+            "已经进不了这个容器。用新的确认好了，再")
             + "到那台的选单选「移除同事」。只做这一步：VM 上的容器正在用，不要移除，也不要用这里的 remove")
     say(f"\n把下面这一行交给 {name}，只经确认过是本人的渠道。对方在 Claude 服务器上再执行一次同一条命令，问连线码时贴上就能用：\n")
     print(code + "\n", flush=True)
     if shutil.which("pbcopy") and yes("放进剪贴板？"):
         subprocess.run(["pbcopy"], input=code.encode())
-    if links and links["unsure"]:
-        explain(Halt(f"{name} 的容器里还有 {links['unsure']} 条开着的连接，看不出是用哪一把金钥登录的，状态未知，没有断开。金钥换过的话，"
-                     "再执行一次 add，贴同一个同事码，问到时选 y：", links["why"]), "  ！")
+    if left:
+        explain(Halt(f"{name} 的容器里还有 {len(left)} 条开着的连接，看不出是用哪一把金钥登录的，状态未知，没有断开。" + (
+            "金钥换过，要断开它们就" if replaced else "金钥换过的话，") + "再执行一次 add，贴同一个同事码，问到时选 y：", why), "  ！")
         return 1
     return 0
 
@@ -3216,11 +3455,13 @@ def remove(site, args):
         if not site.direct:             # 不是沿着现在这台跳板机的直连登录的，例如换跳板机还没有做完
             site["gpu"].probe()
             with answers("gpu"):
-                still = another(site, "gpu")
+                lacks, still = gap("gpu", site["gpu"].facts), another(site, "gpu")
+            if lacks:                   # 不知道直连接到哪一台
+                raise mislaid("gpu", *lacks)
             if still[:1] == ("换了一台",):
                 entry = None
                 raise Halt("GPU 服务器的直连还接在另一台跳板机，走直连的用户现在是经那台连的。先执行 setup 换过来", f"它接着的：{still[1]}")
-        now = container(site, mine) if mine else None
+        now = container(site, mine) if mine else running(site)
     except Halt as e:
         blind = e
     if blind:
@@ -3257,9 +3498,13 @@ def remove(site, args):
         # Docker 里没有看到他的容器时，不替管理员回答：由他看过脚本的原文再决定
         Talk(site["vm"], ANSWERS["stop"][:None if now[0] else 1], ["移除同事"], values={"name": name})
         with answers("vm"):
-            if any(x["name"] == name and x["active"] for x in site["vm"].probe()["users"]) or container(site, mine)[0]:
+            users, wrong = site["vm"].probe()["users"], no_register(site)
+            if users is None and wrong:
+                raise Halt(f"没有确认 {name} 的容器移除了：{wrong}", wrong.said)
+            if any(x["name"] == name and x["active"] for x in users) or container(site, mine)[0]:
                 raise Halt(f"VM 上 {name} 的容器还在")
-    mark("remove", name)
+    for kind in ("remove", "close", "cut", "open"):         # 容器没有了，开着的连接也没有了
+        mark(kind, name)
     say("  ✓ 容器已经移除" if mine else "  ✓ VM 上没有这位用户的容器")
     say(f"\n{name} 已经移除。" if gone or mine else f"\n本来就没有 {name}，跳板机和 VM 都查过了。")
     return 0

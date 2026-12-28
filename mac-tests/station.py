@@ -26,6 +26,22 @@ def finish(kind, cmd):
     sys.exit(r["rc"])
 
 
+def listed(path=".", real=os.listdir):
+    """os.listdir as root gets it, for the programs that the tool runs with sudo; here they run as an ordinary user. The difference: a process that has just
+    ended, and that nobody has waited for yet. Root sees that it has no open files any more, for all others its /proc/PID/fd is closed."""
+    try:
+        return real(path)
+    except PermissionError:
+        if not str(path).startswith("/proc/"):
+            raise
+        for _ in range(100):                            # it says that it has ended a moment after its files are gone
+            with open(os.path.dirname(path) + "/stat") as f:            # not there any more: what root is told, too
+                if f.read().rpartition(")")[2].split()[0] in "ZX":
+                    return []
+            time.sleep(.01)
+        raise
+
+
 def trick(*what):
     """What an attacker on this machine does instead, once: {"when": "start", a key of an event or a program, "text" or "stderr": what it sends,
     "wait": how many seconds it says nothing before, "drip": how many seconds it sends something useless every half a second}."""
@@ -118,7 +134,7 @@ if "runpy" in program:                                  # the first version of t
 elif not bridge:
     test(kind="program", args=sys.argv[2:], login="SSH_CONNECTION" in program)
     if os.environ.get("SIM_ROOT"):                      # the test's sudo; the real one gives root
-        os.geteuid = lambda: 0
+        os.geteuid, os.listdir = lambda: 0, listed
     if source := os.environ.get("SIM_SOURCE"):          # the address this machine is seen from
         socket.create_connection = lambda to, timeout=None: connect(to, timeout, (source, 0))
 
