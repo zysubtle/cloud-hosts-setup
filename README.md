@@ -77,7 +77,7 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 源码与验证
 
-`tp-gpu-r2.4.0-mac.zip` 的 SHA-256 为 `35aca6acaf0fd3a9c4450aa6bd96514aa80fa68db975fa1a3a3277d248dc72d3`。
+`tp-gpu-r2.4.0-mac.zip` 的 SHA-256 为 `71e2a1916b5e4579112a0f9d9d341f42cb50110e606680b91bb9743eb095cffc`。
 
 R2.4.0 以前发布过的四份都已经作废，不要再用：第一次的（SHA-256 `e5a676ebbc06d89d7688b7ddb191a7b66e3b92fae8b03eef2b0c61f1bd45b64e`）经独立审核找到 9 个问题；第二次的（SHA-256 `142b423b6c3fb55adbef350d6ebee82242240f24600dc21856dce0eb2206fcaf`）再审一次，还有 4 个没有修完；第三次的（SHA-256 `e51e0d798451d561c5acfab31590c06c7d916c90e8d243efdbb76424c06eb76d`）再审一次，其中 2 个还漏了一种情况；第四次的（SHA-256 `b2dd0b35586b413f87020e70b3e2097fd7fba928cab37c5e1cfab70ea69c13a4`）再审一次，同样 2 个又各漏了一种情况。修正的内容见[安装复核记录](tp-gpu-r2.4.0-mac/INSTALL-REVIEW.md)。
 
