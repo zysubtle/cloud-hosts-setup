@@ -76,7 +76,8 @@ def logs(n):
 
 
 def trouble():
-    """What a test wants: /run/docker-fails holds a regex, such a command fails; /run/docker-kills: the check that calls this is killed, once."""
+    """What a test wants: /run/docker-fails holds a regex, such a command fails; /run/docker-kills: the check that calls this is killed, once;
+    /run/docker-hides holds the numbers of processes that top does not show."""
     if os.path.exists("/run/docker-fails"):
         with open("/run/docker-fails") as f:
             if re.search(f.read().strip(), " ".join(args)):
@@ -85,6 +86,12 @@ def trouble():
         if os.path.exists("/run/docker-kills") and "check-containers.py" in f.read() and "/session-" in g.read():
             os.unlink("/run/docker-kills")
             os.kill(os.getppid(), signal.SIGKILL)
+    if args[:1] == ["top"] and os.path.exists("/run/docker-hides") and "SHOWN" not in os.environ:
+        with open("/run/docker-hides") as f:
+            hidden = f.read().split()
+        r = sp.run([os.path.abspath(__file__), *args], env={**os.environ, "SHOWN": "1"}, stdout=sp.PIPE, text=True)
+        print("\n".join(x for x in r.stdout.splitlines() if x.split()[0] not in hidden))           # the first column is the number
+        sys.exit(r.returncode)
 
 
 def main():

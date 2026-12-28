@@ -5,9 +5,9 @@
 
 Without a scenario all of them run, one after the other. Each has a simulated site of its own (simulated.py): the tool is
 the unmodified file, on a terminal, over real SSH. TP_ADMIN_PYTHON chooses the Python that plays the Mac's.
-The scenarios "upgrade", "second" and "third" take the first three packages of the tool from the history of this repository
-(commits c5b95ab, bdc59db and 39385ba). Without the history, TP_ADMIN_FIRST, TP_ADMIN_SECOND and TP_ADMIN_THIRD say where
-these ZIPs are.
+The scenarios "upgrade", "second", "third" and "fourth" take the first four packages of the tool from the history of this
+repository (commits c5b95ab, bdc59db, 39385ba and 10a6a9e). Without the history, TP_ADMIN_FIRST, TP_ADMIN_SECOND,
+TP_ADMIN_THIRD and TP_ADMIN_FOURTH say where these ZIPs are.
 Run only as an unprivileged Linux account that may be thrown away. Nothing outside the test folder is changed."""
 import ast
 import base64
@@ -20,6 +20,7 @@ import json
 import locale
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import signal
@@ -245,9 +246,11 @@ def scenario_table():
     started = {k: [{"own": x, "cmd": x, "why": "", "rc": 0, "said": ""} for x in v] for k, v in tool.OWN.items()}
 
     class Here(dict):
-        s = {"claude_from": "198.51.100.7,203.0.113.0/28", "claude_to": "192.0.2.9", "claude_port": "22"}
+        s = {"claude_from": "198.51.100.7,203.0.113.0/28", "claude_to": "192.0.2.9", "claude_port": "22", "gpu_from": "203.0.113.5", "gpu_to": "192.0.2.9",
+             "gpu_port": "22"}
     here = Here(jump=server)
-    server.facts["state"] = {"jump": {"done": ["claude", "relay", "site"], "claude": Here.s["claude_from"], "hop1": "192.0.2.9", "hop1_port": 22}}
+    server.facts["state"] = {"jump": {"done": ["claude", "relay", "site"], "claude": Here.s["claude_from"], "tunnel": 1, "hop1": "192.0.2.9", "hop1_port": 22,
+                                      "direct": {"from": "203.0.113.5", "jump": "192.0.2.9", "port": 22, "hostkey": "ssh-ed25519 GPU"}}}
 
     def found(text="", limits=(), end=0, error="", odd=(), blind=""):
         server.call = lambda program, *ips: {"limits": list(limits) * len(ips) if ips == ("198.51.100.7", "203.0.113.0") else [], "error": error}
@@ -325,7 +328,8 @@ def scenario_table():
         """What the plan says for the jump, with this on record there."""
         four = {k: SimpleNamespace(key=k, keys=[f"ssh-ed25519 {k.upper()}"], facts={
             "pack": "", "loose": "", "state": {}, "link": None, "change": list(change)}) for k in ("jump", "claude", "gpu", "vm")}
-        four["jump"].facts["state"] = {"jump": {"done": list(done), "direct": {"hostkey": kept}}} if done else {}
+        four["jump"].facts["state"] = {"jump": {"done": list(done), "tunnel": 1, "direct": {
+            "from": "203.0.113.5", "jump": "192.0.2.9", "port": 22, "hostkey": kept}}} if done else {}
         far = Here(four)
         far.s = {"installed": tool.FOLDER, "route": "direct", "claude_from": "198.51.100.7", "gpu_to": "192.0.2.9", "gpu_port": "22"}
         return tool.plan(far)["jump"]
@@ -3297,13 +3301,14 @@ NAMES = {"jump": "跳板机", "claude": "Claude 服务器", "gpu": "GPU 服务�
 @contextlib.contextmanager
 def spoilt(s, now, ways):
     """These files, {(machine, path): how}, are unusable: from the start (now), or from the moment when the machine's script has checked everything,
-    and the tool reads the state of the machine at last. None: as soon as what this yields is called."""
+    and the tool reads the state of the machine at last. None: as soon as what this yields is called. how: see SPOILT, or a function for the file."""
     good, left = {k: (s.machines[k[0]] / k[1][1:]) for k in ways}, dict(ways)
     kept = {k: (p.read_bytes(), p.stat().st_mode & 0o777) for k, p in good.items()}
 
     def spoil(role):
         for k in [k for k in left if role in (None, k[0])]:
-            SPOILT[left.pop(k)][0](good[k])
+            how = left.pop(k)
+            (how if callable(how) else SPOILT[how][0])(good[k])
     if now:
         spoil(None)
     elif now is not None:
@@ -3700,6 +3705,81 @@ def scenario_mislaid():
                and "three" not in str(json.loads((s.conf / "unfinished.json").read_text())))
 
 
+def lacking(entry):
+    """A progress record that says as before what is done, but this entry is not in it any more."""
+    def spoil(p):
+        record = json.loads(p.read_text())
+        p.write_text(json.dumps({**record, "direct": without(record["direct"], entry)} if entry in record["direct"] else without(record, entry)))
+    return spoil
+
+
+def scenario_hollow():
+    """The record of the jump says that all is done, but what its script needs of that is not in it. It is found when it goes in the last moment of a check, and when
+    it was not there from the start: by setup --check-only and all the others. Nothing is changed, and no script is started on it."""
+    with site() as s:
+        installed(s)
+        code = usercode(s, "three")
+        use(s, "three", s.admin("add", answers=[("  > ", code), START]))
+        settings, record, whole = s.conf / "settings.json", s.machines["jump"] / RECORD["jump"][1:], trees(s)
+        kept = settings.read_text()
+        for entry, what in (("tunnel", " tunnel 这一项"), ("claude", " claude 这一项"), ("direct", " direct 这一项"), ("from", " direct 的 from"),
+                            ("hostkey", " direct 的 hostkey"), ("first", " direct 的 first")):
+            why = rf"│ {RECORD['jump']}（记着做完了，里面却没有{what}）\n"
+            to_do = "先登录那台查明，有备份就放回去；没有的话，把它改名成 jump.json.bad，执行 setup 从头设定这一台"
+            with spoilt(s, False, {("jump", RECORD["jump"]): lacking(entry)}):
+                out = s.admin("check", rc=1)
+            verify(f"the script of the jump has found nothing wrong, and then its record has no {entry} any more: check says at the end that it cannot be used and "
+                   "why, that the users were not compared either, and its exit code is 1", re.search(
+                       rf"！ *跳板机 +要处理的\n +设定脚本的进度记录不能用，所以没有核对装好的地址和设置是不是相同，状态未知。.*\n +{why}", out)
+                   and re.search(r"！ *用户 +跳板机和 VM 的登记没有核对，状态未知：跳板机的登记没有读到，或不能用，原因在上面", out) and out.count("没有警告") == 3)
+            with spoilt(s, True, {("jump", RECORD["jump"]): lacking(entry)}):
+                lacks = record.read_bytes()
+
+                def untouched():
+                    return record.read_bytes() == lacks and "jump" not in [x[0] for x in s.asked] and not any(role == "jump" for role, _ in s.ran)
+                for cmd, answers in ((("setup", "--check-only"), []), (("setup",), []), (("add",), [("  > ", code)]), (("remove", "three"), []), (("check",), [])):
+                    s.asked.clear(), s.ran.clear()
+                    out = s.admin(*cmd, rc=1, answers=answers)
+                    verify(f"{entry} is not there from the start, {' '.join(cmd)}: the exit code is 1, with the file, the reason and what to do. The script of the "
+                           "jump is not started, and nothing is changed", re.search(why, out) and to_do in out and untouched() and "预检通过" not in out
+                           and "开始？" not in out and ("预检没有通过，没有改任何东西" in out) == (cmd[0] == "setup") and out.count("没有警告") == 3 * (cmd[0] == "check"))
+                settings.write_text(json.dumps(without(json.loads(kept), "installed")))
+                s.asked.clear(), s.ran.clear()
+                out = s.admin("check", rc=1)
+                settings.write_text(kept)
+                verify("   check, on a Mac that has not finished an installation of its own: the same. The script would take steps back that are done, and write "
+                       "that down", re.search(why, out) and to_do in out and untouched() and out.count("没有警告") == 3)
+        verify("everything is back: nothing has changed on any of the four by all this, and all is well", difference(whole, trees(s)) == {}
+               and "预检通过" in s.admin("setup", "--check-only") and s.admin("check").count("没有警告") == 4)
+        good = record.read_text()
+        record.write_text(json.dumps({**json.loads(good), "from": "192.0.2.7"}))
+        s.asked.clear()
+        verify("a jump whose Switch has been given up: its script leaves from behind in the record. That is no jump that goes over a Switch, and all is well",
+               "预检通过" in s.admin("setup", "--check-only") and s.admin("check").count("没有警告") == 4 and "jump" in [x[0] for x in s.asked])
+        out = s.admin("setup")
+        verify("   setup goes through to the end, and finds nothing to do", out.count("已经装好，只核对") == 4 and "没有要处理的地方" in out
+               and json.loads(record.read_text()) == {**json.loads(good), "from": "192.0.2.7"})
+        record.write_text(json.dumps(without(json.loads(good), "hop1")))
+        for cmd in (("setup", "--check-only"), ("check",)):
+            out = s.admin(*cmd, rc=1)
+            verify(f"the script can do without hop1, and its menu puts it right. {' '.join(cmd)} says that it is not on record, and what to do", "地址改了" in out
+                   and "改名" not in out and re.search(r"│ 跳板机给 Claude 服务器连的地址：装好的是 （没有记着），设置里是 \S+\n", out))
+        old = json.dumps(without(json.loads(good), "tunnel", "direct", **{"done": ["claude", "from", "relay", "site"], "from": "192.0.2.7"}))
+        record.write_text(old)
+        settings.write_text(json.dumps(without(json.loads(kept), "installed")))
+        for cmd, said, answers in ((("setup", "--check-only"), "这台设定的是经 Switch 的路线，这个工具只处理直连", []), (("check",), "跳板机设定的是经 Switch 的路线，这个工具只处理直连", []),
+                                   (("add",), "跳板机还没有装好这一版：先执行 setup", [("  > ", code)]), (("remove", "three"), "跳板机还没有装好这一版：先执行 setup", [])):
+            s.asked.clear()
+            out = s.admin(*cmd, rc=1, answers=answers)
+            verify(f"a jump that an early version of the kit has set up over a Switch has no tunnel on record either, and is in use. {' '.join(cmd)}: it is not "
+                   "called damaged, nobody is told to put its record away, and its script does not start and take the steps back", said in out and "改名" not in out
+                   and "jump" not in [x[0] for x in s.asked] and record.read_text() == old)
+        settings.write_text(kept)
+        out = s.admin("add", rc=1, answers=[("  > ", code)])
+        record.write_text(good)
+        verify("   the same for a Mac that has installed another one before", "跳板机设定的是经 Switch 的路线，这个工具只处理直连" in out and "改名" not in out)
+
+
 def scenario_starts():
     """What the tool does before a role script starts a program, command by command, with the real pack and its real units, but without a site."""
     tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
@@ -4067,6 +4147,299 @@ def scenario_judged():
         ends = [scope["end_of"](kernel(x, 40000)) for x in ("172.31.251.1", "::ffff:172.31.251.1", "2001:db8::7")]
         verify("addresses are read the way the kernel writes them", kernel("127.0.0.1", 2222) == "0100007F:08AE"
                and ends == [("172.31.251.1", 40000), ("172.31.251.1", 40000), ("2001:db8::7", 40000)])
+
+
+def scenario_looks():
+    """add looks at the open connections until nothing is unknown any more. Each time somebody may have come, and a part of the record of the logins may be
+    gone. What was seen once stays known: who came with another key ends, and who came with the present one is not ended, although the administrator gave them up
+    while nobody could tell. The real add and the real program for the VM; only the connections and the record are made up.
+    The names in brackets are those of the fourth review's own program."""
+    tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
+    main = tool.CLOSE.index("\ntry:\n    have = links()")
+    parts = [compile(x, "CLOSE", "exec") for x in (tool.CLOSE[:main], tool.CLOSE[main:])]
+    clock = SimpleNamespace(**{k: getattr(time, k) for k in ("time", "monotonic", "clock_gettime", "CLOCK_BOOTTIME")}, sleep=lambda seconds: None)
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        tool.CONF = Path(d) / "mac"
+        tool.CONF.mkdir()
+        new, old = lab.key(Path(d) / "new"), lab.key(Path(d) / "old")
+        keys = Path(d) / "srv/tp-gpu/user1/keys/authorized_keys"
+        keys.parent.mkdir(parents=True)
+        keys.write_text(f"{new} tp:x\n")
+        tool.read_code = lambda kind: (kind, {"name": "x", "key": new})
+        tool.ready = lambda site, key: {"x": {"entry": 1}} if key == "jump" else [
+            {"name": "x", "key": new, "active": True, "provisioning": None, "hostkey": "H", "tunnel": "T", "n": 1, "port": 2222}]
+        tool.apart, tool.container = (lambda site: ""), (lambda site, user: (True, True, []))
+
+        def added(who, *looks, say="", ours=False, again=False):
+            """One add for a colleague whose key stays the same. who: {letter: (when this connection began, when it was logged in, with which key)}, the times
+            in seconds after the list of keys was written. looks: (when, who is there, who is on record; None: the record cannot be read), the last one goes on.
+            say: the answers about those that nobody can tell, ^ is Ctrl-C. ours: the tool itself had changed the key and broke off. again: after another add."""
+            seen, sent, asked, ended, opened = [], [], [], [], []
+            if not again:
+                (tool.CONF / "unfinished.json").unlink(missing_ok=True)
+            if ours:
+                tool.mark("close", "x", fingerprint(new))
+
+            def call(program, n, act, line):
+                assert program is tool.CLOSE and not opened
+                at, there, record = looks[min(len(seen), len(looks) - 1)]
+                now, told, ends = time.time(), [], {x: ("192.0.2.7", 41000 + ord(x), f"socket:[{ord(x)}]") for x in who}
+                written = now - at
+                os.utime(keys, (written, written))
+                begun = written - now + time.clock_gettime(time.CLOCK_BOOTTIME)         # the same moment on the clock that processes are started by
+                lines = {} if record is None else {ends[x][:2]: [(written + who[x][1], fingerprint(who[x][2]))] for x in record}
+                since = min((when for v in lines.values() for when, _ in v), default=0)
+                scope, before, sys.argv = {}, sys.argv, ["-c", "nonce", str(n), act, line]
+                try:
+                    exec(parts[0], scope)
+                    scope.update(P=lambda path: d + path, time=clock, tell=lambda **said: told.append(said),
+                                 links=lambda: {ends[x]: {ord(x): begun + who[x][0]} for x in there if x not in ended},
+                                 logins=lambda: (lines, since, "docker logs (1)" if record is None else ""), stop=lambda pid, *_: ended.append(chr(pid)))
+                    exec(parts[1], scope)
+                finally:
+                    sys.argv = before
+                seen.append({chr(int(x.split("/")[2])): how for x, how in told[0]["links"].items()})
+                sent.append({chr(int(x.rstrip("?").split("/")[2])) + "?" * x.endswith("?") for x in act.split()[1:]})
+                return told[0]
+
+            class Talk:
+                text, given = "主機金鑰和開通碼裡的相同", {}
+
+                def __init__(self, server, table=(), menu=(), codes=None):
+                    opened.extend(menu if menu == ["開通同事"] else ())
+
+                def code(self, kind):
+                    return kind, {"name": "x", "key": new, "tunnel": "T", "hostkey": "H"}
+
+            def yes(prompt):
+                if not (m := re.search(r"看不出是哪一把金钥的 (\d+) 条，也一起断开？", prompt)):
+                    return True
+                asked.append(int(m[1]))
+                if say[len(asked) - 1] == "^":
+                    raise KeyboardInterrupt
+                return say[len(asked) - 1] == "y"
+            tool.Talk, tool.yes, shown = Talk, yes, io.StringIO()
+            with contextlib.redirect_stdout(shown):
+                try:
+                    rc = tool.add({"jump": None, "vm": SimpleNamespace(call=call, by_hand="")}, None)
+                except KeyboardInterrupt:
+                    rc = 130
+            sim.Site.shown = f"{shown.getvalue()}\n{seen}\nsent: {sent}\nended: {ended}, asked about: {asked}, exit code {rc}"
+            return SimpleNamespace(rc=rc, seen=seen, sent=sent, asked=asked, ended="".join(sorted(ended)), code=bool(opened), text=shown.getvalue(),
+                                   noted=bool(tool.marked("cut") or tool.marked("close")))
+        # A and B come with the present key, right after it was changed, and B takes a while to log in. D and E are the same later on; O came with the old key
+        # C came a little later: when there is no login of C yet, it is seen to be new, and that is all that can be said
+        who = {"A": (1, 2, new), "B": (1.8, 9, new), "C": (3, 28, new), "D": (1.9, 30, new), "O": (-80, -79, old)}
+        three = (1.4, "A", ""), (6, "AB", "A"), (90, "AB", "B")
+        for name, what, say, ours, good in (("rotated3", "gives A up, and then B", "yy", False, "先前看不出来的 2 条"),
+                                            ("retained", "gives A up and keeps B", "yn", False, "开始前看不出来的 1 条"),
+                                            ("resume3", "is only asked about B, because the tool had changed the key itself and broke off", "y", True,
+                                             "先前看不出来的 2 条")):
+            r = added(who, *three, say=say, ours=ours)
+            verify(f"[{name}] nobody can tell with which key A came. Then A is on record with the present one, and B has come. Then A's login is not on record any "
+                   f"more. The administrator {what}: neither of them ends", r.seen == [{"A": "unsure"}, {"A": "sure", "B": "unsure"}, {"A": "unsure", "B": "sure"}]
+                   and r.ended == "" and r.asked == [1] * len(say) and r.rc == 0 and r.code and not r.noted)
+            verify("   the decision to end A if nobody can tell is not sent any more once A is known. Both are good, and that is said", "A?" in r.sent[1]
+                   and "A?" not in r.sent[2] and f"✓ {good}，现在看得出是用这一把金钥登录的，留着" in r.text
+                   and "条连接断开了" not in r.text and "照你选的，留着" not in r.text)
+        r = added(who, *three, say="ny")
+        verify("[first_n] the administrator keeps A, and A is known later on: A is not called unknown at the end, and the exit code is 0", r.ended == ""
+               and r.rc == 0 and r.asked == [1, 1] and "照你选的，留着" not in r.text and "没有断开。" not in r.text)
+        r = added(who, (1.4, "A", ""), (6, "AB", "A"), (20, "ABD", "B"), (90, "ABD", "D"), say="yyy")
+        verify("one more comes at each look, and each time only the last login is on record: what was seen at any look counts to the end, nobody ends",
+               [x.get("A") for x in r.seen] == ["unsure", "sure", "unsure", "unsure"] and [x.get("B") for x in r.seen] == [None, "unsure", "sure", "unsure"]
+               and r.ended == "" and r.asked == [1, 1, 1] and r.rc == 0 and "先前看不出来的 3 条" in r.text)
+        r = added(who, (1.4, "A", ""), (6, "AB", "A"), (90, "AB", None), say="yy")
+        verify("the whole record cannot be read at the last look: A was seen and stays, B was never seen and ends, as the administrator said",
+               r.ended == "B" and r.rc == 0 and "✓ 看不出是用哪一把金钥登录的 1 条连接断开了" in r.text)
+        r = added(who, (1.4, "AO", None), (6, "ABO", "AO"), (90, "AB", "B"), say="yy")
+        verify("an old one is among those given up: it ends as soon as it is seen, and only that one", r.ended == "O" and r.asked == [2, 1] and r.rc == 0
+               and "换金钥以前登录的连接都断开了，旧的金钥进不来" in r.text and "先前看不出来的 2 条" in r.text)
+        for answer, ended, rc in (("n", "B", 1), ("y", "BC", 0)):
+            r = added(who, (4, "C", None), (12, "BC", ""), (20, "BC", None), say="yy" + answer)
+            verify("C was given up while the record could not be read. Then C is seen to be logging in, so it does not end, and the decision is used up: when nobody "
+                   f"can tell any more, the administrator is asked about C again ({answer})", [x["C"] for x in r.seen] == ["unsure", "new", "unsure", "unsure"]
+                   and ["C?" in x for x in r.sent] == [False, True, False, answer == "y"] and r.asked == [1, 1, 1] and (r.ended, r.rc) == (ended, rc))
+        r = added(who, (4, "C", None), (12, "BC", ""), (20, "BC", None), (60, "D", None), (90, "CD", None), say="yyyy")
+        verify("   the new decision about C is not used up by what was seen before it: C is overlooked once, and ends at the look after that, without one more "
+               "question", (r.ended, r.rc, r.asked) == ("BCD", 0, [1, 1, 1, 1]) and ["C?" in x for x in r.sent] == [False, True, False, True, True])
+        verify("   nothing untrue is said about C, who had been asked about before the start", r.text.count("状态未知。开始以前没有说过这几条，所以先不开通") == 2
+               and r.text.count("状态未知。所以先不开通") == 1)
+        r = added(who, (4, "C", None), (12, "C", ""), say="y")
+        verify("   if nobody else is unknown at that look, it is the last one, and C is not asked about again", (r.ended, r.rc, r.asked) == ("", 0, [1])
+               and "开始前看不出来的 1 条，现在看得出是用这一把金钥登录的，留着" in r.text)
+        for what, looks, say, rc, ended, asked, *more in (
+                ("[stable3] A and B stay on record: neither ends", ((1.4, "A", ""), (6, "AB", "A"), (90, "AB", "AB")), "yy", 0, "", [1, 1]),
+                ("[two] A was unknown and is on record at the second look: that is all", ((1.4, "A", ""), (6, "A", "A")), "y", 0, "", [1]),
+                ("A has only come since the start and is on record at the second look, not at the third: only B is asked about, and nobody ends",
+                 ((1.4, "", ""), (6, "AB", "A"), (90, "AB", "B")), "yy", 0, "", [1]),
+                ("[keep] nobody can ever tell about B, and the administrator keeps B: that is said, and the exit code is 1",
+                 ((1.4, "A", "A"), (6, "AB", "A"), (90, "AB", "A")), "n", 1, "", [1], "照你选的，留着 1 条看不出是用哪一把金钥登录的，状态未知"),
+                ("[cut] or gives B up: only B ends", ((1.4, "A", "A"), (6, "AB", "A"), (90, "AB", "A")), "y", 0, "B", [1]),
+                ("[swap] A was given up and has gone, B has come: just as many, but B is asked about", ((1.4, "A", ""), (6, "B", ""), (90, "B", "")),
+                 "yn", 1, "", [1, 1]),
+                ("[late] O was seen with the old key, and then its login is gone: it ends, and nothing is asked", ((300, "O", "O"), (301, "O", "")), "", 0, "O", [],
+                 "1 条开着的连接，是用别的金钥登录的"),
+                ("   nobody could tell and the administrator kept it, then it is seen: it ends, and that is said", ((300, "O", None), (301, "O", "O")), "n", 0, "O",
+                 [1], "你选了留着的 1 条，后来看得出是用别的金钥登录的，也断开了")):
+            r = added(who, *looks, say=say)
+            verify(what, (r.rc, r.ended, r.asked, r.code, r.noted) == (rc, ended, asked, True, False) and all(x in r.text for x in more))
+        r = added(who, (1.4, "A", "A"), (6, "AB", "A"), say="^")
+        verify("[cancel] Ctrl-C at the question about B: nothing has ended, nothing was opened, and it stays noted",
+               (r.rc, r.ended, r.code, r.noted) == (130, "", False, True))
+        r = added(who, (111, "AB", "AB"), again=True)
+        verify("[retry] the same add once more, and both are on record by now: nothing is asked, nobody ends, and the note is gone",
+               (r.rc, r.ended, r.asked, r.code, r.noted) == (0, "", [], True, False))
+
+        # looks of any kind: what must come of them follows from what the program for the VM saw each time
+        dice, forgotten, used, runs = random.Random(24), 0, 0, 5000
+        for run in range(runs):
+            who, looks, there, hidden, times = {}, [], "", {}, [-99, *(sorted(dice.sample((1.4, 1.6, 1.8, 33, 36, 60, 160), dice.randint(3, 6)))
+                                                                       if run % 2 else (33, 36, 60, 160))]
+            for before, at in zip(times, times[1:]):
+                for x in "ABCDEFG"[len(who):][:dice.randint(before < 0, 3)]:              # whoever is new has come since the last look
+                    began = dice.choice([x for x in (-80, -5, .5, 1, 1.3, 1.5, 1.7, 1.9, 30, 30, 30, 34, 45, 130) if before < x < at])
+                    who[x], there = (began, began + dice.choice((.05, .4, 28)), old if began < 0 and dice.random() < .5 else new), there + x
+                    hidden[x] = len(looks) + dice.randint(0, 3)                             # some are overlooked at first
+                there = "".join(x for x in there if dice.random() < .95)
+                looks.append((at, "".join(x for x in there if hidden[x] <= len(looks)),
+                              None if dice.random() < .4 else [x for x in there if who[x][1] <= at and dice.random() < .5]))
+            say = "".join(dice.choice("yyyn") for _ in range(3 * len(who)))
+            r = added(who, *looks, say=say)
+            good, bad, given, once, kept, ended, asked = set(), set(), set(), set(), set(), set(), []
+            for i, seen in enumerate(r.seen):
+                old_ones, unsure, sure, fresh = ({x for x, how in seen.items() if how == kind} for kind in ("old", "unsure", "sure", "new"))
+                forgotten, used = forgotten + bool(unsure & once & good), used + bool(unsure & once - good - given)
+                bad, good = bad | old_ones, good | sure
+                ended |= (bad | unsure & given) & {*seen} if i else set()       # the first look is before the administrator is asked
+                given, left = given - sure - fresh, unsure - good - ended       # to give somebody up is for as long as nobody can tell
+                if left - kept:
+                    asked.append(len(left - kept))
+                    (given if say[len(asked) - 1] == "y" else kept).update(left - kept)
+                    once |= given
+            if (r.ended, r.rc, r.asked) != ("".join(sorted(ended)), int(bool(left)), asked):
+                verify(f"looks of any kind, number {run}: {who} {looks} {say}. It should be {sorted(ended)} {sorted(left)} {asked}", False)
+        verify(f"{runs} adds with up to six looks of any kind: whoever was seen with the present key at any of them stays, whoever was seen with another one ends. "
+               "The administrator is asked about each of the others, and the exit code is 1 only when one of these is left. "
+               f"{forgotten} times somebody who had been given up was known by then, and could not be told any more; {used} times somebody had only been seen "
+               "logging in, and is asked about again", forgotten > 100 and used > 10)
+
+
+def without(record, *entries, **more):
+    return {**{k: v for k, v in record.items() if k not in entries}, **more}
+
+
+def scenario_agree():
+    """The progress record of a machine is judged on the Mac, when setup plans its work and when check sums up, and on the machine itself just before its script is
+    started. Whatever is in the record, all of them come to the same. The real programs, on records in a test folder, without a site."""
+    tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        home, records, script = Path(d) / "home", Path(d) / "var/lib/tp-gpu-setup", Path(d) / "tp-gpu-kit/side.py"
+        home.mkdir(), records.mkdir(parents=True), script.parent.mkdir(0o700)
+        script.write_text("print('STARTED')\n")
+        script.chmod(0o600)
+        pack = json.dumps({"tp-gpu-kit/side.py": hashlib.sha256(script.read_bytes()).hexdigest()})
+
+        def there(program, *args):
+            """What a program of the tool tells the Mac when it runs on the machine, and whether the role script was started."""
+            r = sp.run(["/usr/bin/python3", "-I", "-B", "-c", program, "nonce", *args], stdin=sp.DEVNULL, capture_output=True,
+                       env={"HOME": str(home), "TP_SETUP_TEST": d, "PATH": "/nowhere"})
+            told = [tool.tidy(tool.read_json(x.split(b"\n")[0]), False) for x in r.stdout.split(b"\x1enonce")[1:]]
+            assert told, r.stderr.decode()
+            return told[-1], b"STARTED" in r.stdout
+
+        def judged(role, record):
+            """[what the tool on the Mac makes of the record, the same from what the machine says when it does not start the script], and whether it starts it: once
+            it was installed by this Mac, and before that."""
+            file = records / f"{role}.json"
+            file.unlink(missing_ok=True)
+            if record is not None:
+                file.write_text(record if isinstance(record, str) else json.dumps(record))
+            seen, _ = there(tool.PROBE.replace("@LOOK@", tool.LOOK.get(role, "")), role, str(home), tool.FOLDER, "salt", "{}", "[]", "x.zip", "")
+            says, starts = [tool.gap(role, seen) or ()], []
+            for steps in (sorted(tool.STEPS[role]), ()):
+                told, started = there(tool.BRIDGE, pack, "{}", " ".join(("0", *steps)), str(script), role)
+                starts.append(started)
+                says += [tool.gap(role, told["record"]) or ()] if "record" in told else [()] if started else [("neither started nor explained",)]
+            return says, starts
+        jump = {"profile": "TPGPU1", "done": ["claude", "from", "relay", "site"], "claude": "198.51.100.7", "tunnel": 1, "users": {}, "hop1": "192.0.2.9",
+                "hop1_port": 22, "hop1_key": "ssh-ed25519 J", "direct": {"from": "203.0.113.5", "jump": "192.0.2.9", "port": 22, "hostkey": "ssh-ed25519 G",
+                                                                          "users": "ssh-ed25519 U", "admin": "ssh-ed25519 A", "first": 2222, "last": 2299}}
+        claude, half = {"profile": "TPGPU1", "done": ["tools", "site"], "site": "TPGPU1-SITE-X"}, without(jump, "hop1", "hop1_port", "hop1_key", route="direct")
+        switched = without(jump, "direct", switch={"host": "192.0.2.77"}, **{"from": "192.0.2.7"})
+        lacks, undone = "记着做完了，里面却没有{}".format, "没有记着做完：{}".format
+        for role, what, record, word, why in (
+                ("jump", "with everything in it", jump, "", ""), ("claude", "with everything in it", claude, "", ""),
+                *((x, "with everything in it", {"done": sorted(tool.STEPS[x])}, "", "") for x in ("gpu", "vm")),
+                *((x, "that is not there", None, "不见了", "没有这个文件") for x in tool.STEPS),
+                ("jump", "of a first installation that has not done anything yet", {"done": []}, "不完整", undone("claude、relay、site")),
+                ("jump", "of one that stopped before the accounts were made", without(half, "tunnel", "direct", done=["claude"]), "不完整", undone("relay、site")),
+                ("jump", "of one that stopped just after that", without(half, done=["claude", "relay"]), "不完整", undone("site")),
+                ("claude", "of one that stopped before the setup code came", without(claude, "site", done=["tools"]), "不完整", undone("site")),
+                *((x, f"that does not say that {step} is done", without(whole, done=[y for y in whole["done"] if y != step]), "不完整", undone(step))
+                  for x, whole in (("jump", jump), ("claude", claude), ("gpu", {"done": sorted(tool.STEPS["gpu"])}), ("vm", {"done": sorted(tool.STEPS["vm"])}))
+                  for step in sorted(tool.STEPS[x])),
+                *(("jump", f"without {x}", without(jump, x), "不能用", lacks(f" {x} 这一项")) for x in ("tunnel", "claude")),
+                *(("jump", f"in which {x} is {json.dumps(y)}", {**jump, x: y}, "不能用", lacks(f" {x} 这一项")) for x, y in (("tunnel", 0), ("claude", None))),
+                ("jump", "without tunnel, and its last step is not done", without(half, "tunnel", done=["claude", "relay"]), "不能用", lacks(" tunnel 这一项")),
+                ("jump", "without tunnel, and its first step is not done", without(jump, "tunnel", done=["relay", "site"]), "不能用", lacks(" tunnel 这一项")),
+                ("jump", "without the direct connection, although it has no Switch", without(jump, "direct"), "不能用", lacks(" direct 这一项")),
+                ("jump", "in which the direct connection is not what it should be", {**jump, "direct": "x"}, "不能用", lacks(" direct 这一项")),
+                *(("jump", f"without {x} of the direct connection", {**jump, "direct": without(jump["direct"], x)}, "不能用", lacks(f" direct 的 {x}"))
+                  for x in jump["direct"]),
+                ("jump", "with only what the tool needs of the direct connection", {**jump, "direct": without(jump["direct"], "users", "admin", "first", "last")},
+                 "", ""),
+                ("jump", "without the direct connection, but with a Switch", switched, "", ""),
+                ("jump", "with both routes, and without from of the direct one", {**switched, "direct": without(jump["direct"], "from")}, "", ""),
+                ("jump", "whose Switch was given up later: the script leaves from behind", {**jump, "from": "192.0.2.7"}, "", ""),
+                ("jump", "whose Switch was given up later, and without tunnel", without(jump, "tunnel", **{"from": "192.0.2.7"}), "不能用", lacks(" tunnel 这一项")),
+                *(("jump", f"of an early version, which goes over a Switch and never had a tunnel on record ({x})", without(jump, "tunnel", "direct", **{x: y}),
+                   "是经 Switch 的旧版", lacks(" tunnel 这一项")) for x, y in (("switch", {"host": "192.0.2.77"}), ("from", "192.0.2.7"), ("route", "switch"))),
+                ("jump", "with both routes, and without tunnel", without({**switched, "direct": jump["direct"]}, "tunnel"), "是经 Switch 的旧版",
+                 lacks(" tunnel 这一项")),
+                ("claude", "without the setup code", without(claude, "site"), "不能用", lacks("设定码")),
+                ("claude", "without the setup code, and another step is not done", without(claude, "site", done=["site"]), "不能用", lacks("设定码"))):
+            says, starts = judged(role, record)
+            want = (word, f"/var/lib/tp-gpu-setup/{role}.json（{why}）") if word else ()
+            sim.Site.shown = f"should be {want}\nthe Mac, the machine, the machine before the installation: {says}\nstarted: {starts}"
+            never = word in ("不能用", "是经 Switch 的旧版")
+            verify(f"a record of the {role} {what}: {word or 'nothing to say'}{f'（{why}）' * bool(word)}, on the Mac and on the machine. The script is "
+                   + ("started" if not word else "not started" if never else "only started by a Mac that has not installed it yet"),
+                   says[:2] == [want] * 2 and starts == [not word, not never] and says[2] == (want if never else ()))
+        says, starts = judged("jump", without(jump, "tunnel", **{"tunnel\u200b": 1}))
+        want = "不能用", f"/var/lib/tp-gpu-setup/jump.json（{lacks(' tunnel 这一项')}）"
+        verify("a record of the jump in which tunnel is spelled with a letter that nobody can see: the Mac takes that letter away, and goes by what the machine says",
+               says[1:] == [want] * 2 and not any(starts))
+        (records / "jump.json").write_text(json.dumps(without(jump, "tunnel", hop1_port=float("nan"), odd=[1.5, 10 ** 30])))
+        told, started = there(tool.BRIDGE, pack, "{}", " ".join(("0", *sorted(tool.STEPS["jump"]))), str(script), "jump")
+        verify("   without tunnel, and with numbers that the Mac does not take: what is missing is said all the same", not started
+               and tool.gap("jump", told["record"]) == want)
+
+        early = {"claude": "198.51.100.7", "done": ["claude", "from"], "from": "192.0.2.7"}
+        verify("which way the jump goes is seen as its script sees it: by the Switch on record; before it is set up, by the route that was chosen; by from only when "
+               "neither of the two is there, and no direct connection either", not any(tool.by_switch(x) for x in (
+                   {}, jump, {**jump, "from": "192.0.2.7"}, {**early, "route": "direct"}, without(early, "from"))) and all(tool.by_switch(x) for x in (
+                       switched, {**switched, "direct": jump["direct"]}, early, {**early, "route": "switch"}, without(early, "from", route="switch"))))
+
+        # what the script can do without, and puts right itself: the difference from the settings is what has to be said
+        there_is = type("Here", (dict,), {"s": {"claude_from": "198.51.100.7", "claude_to": "192.0.2.9", "claude_port": "22", "gpu_from": "203.0.113.5",
+                                                "gpu_to": "192.0.2.9", "gpu_port": "22"}})
+        for what, record, wrong in (("with everything in it", jump, ()), ("without hop1", without(jump, "hop1"), ("claude_to",)),
+                                    ("without hop1_port", without(jump, "hop1_port"), ("claude_port",)),
+                                    ("without tunnel and hop1", without(jump, "tunnel", "hop1"), ()),
+                                    ("with both routes, and without from of the direct one", {**switched, "direct": without(jump["direct"], "from")}, ("gpu_from",))):
+            says, starts = judged("jump", record)
+            seen, _ = there(tool.PROBE.replace("@LOOK@", ""), "jump", str(home), tool.FOLDER, "salt", "{}", "[]", "x.zip", "")
+            differ = tool.recorded(there_is(jump=SimpleNamespace(facts=seen)))
+            verify(f"a record of the jump {what}: compared with the settings, " + (f"{wrong[0]} is not on record, and that is said" if wrong else "nothing differs"),
+                   [x.said for x in differ] == [f"{tool.SETTINGS[x]}：装好的是 （没有记着），设置里是 {there_is.s[x]}" for x in wrong]
+                   and starts == ["tunnel" in record] * 2)
+        for how in ("empty", "a list", "cut off"):
+            text = {"empty": "", "a list": "[]", "cut off": json.dumps(jump)[:30]}[how]
+            (records / "jump.json").write_text(text)
+            told, started = there(tool.BRIDGE, pack, "{}", " ".join(("0", *sorted(tool.STEPS["jump"]))), str(script), "jump")
+            verify(f"a record of the jump that is {how}: as before, the script is not started", not started and tool.gap("jump", told["record"])[0] == "不能用"
+                   and SPOILT[how][1] in tool.gap("jump", told["record"])[1])
 
 
 def scenario_programs():
@@ -4615,6 +4988,64 @@ def scenario_newcomer():
         verify("a note of old, and in the meantime he was removed by hand: when he has his container and his code, it is gone", noted() == {} and s.works("four"))
 
 
+def scenario_verified():
+    """Real connections, and add looks three times. Nobody can tell about one at first, and the administrator gives it up. At the second look it is on record
+    with the present key, and somebody else has come. At the third its login is no longer on record: it stays all the same, only what was never known ends."""
+    with site() as s:
+        installed(s)
+        one, two = Colleague(s, "one", 1), Colleague(s, "two", 2)
+        code, unfinished = usercode(s, "one"), s.conf / "unfinished.json"
+        s.admin("add", answers=[("  > ", code), START, (put(r"換成這把新的.*\[y/N\]："), "y")])
+        verify("a colleague has come over, and what was open with the old key has ended", one.all_closed() and two.all_open())
+        keys, inside, unseen = s.machines["vm"] / "srv/tp-gpu/user1/keys/authorized_keys", s.inside, set()
+        s.inside = lambda n: [x for x in inside(n) if x not in unseen]
+
+        def came_in(wait):
+            """Somebody logs in with the present key: (the connection, its sshd processes, the line about the login)."""
+            before = {*inside(1)}
+            new = came(s, "one")[0]
+            there = [x for x in {*inside(1)} - before if Path(f"/proc/{x}/comm").exists() and Path(f"/proc/{x}/comm").read_text() == "sshd\n"]
+            line = [x for x in s.heard[1] if x[1].startswith("Accepted ")][-1]
+            time.sleep(wait)
+            return new, there, line
+
+        def three_looks():
+            """B comes before A, and the list of keys has a time between the two: B cannot be told at any look, A can as long as the login is on record. The first
+            look finds no record, and does not see B yet; at the third one the login of A is gone."""
+            (b, first, _), (a, later, line) = came_in(1.5), came_in(0)
+            began = min(int(Path(f"/proc/{x}/stat").read_text().rpartition(")")[2].split()[19]) for x in later) / os.sysconf("SC_CLK_TCK")
+            written = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + began - .5
+            os.utime(keys, (written, written))
+            unseen.update(first)
+
+            def second():
+                s.docker_fails = ""
+                unseen.clear()
+                second_look(s, lambda: s.heard[1].remove(line))
+            s.docker_fails = "logs"
+            second_look(s, second)
+            return a, b
+        for what, ours, answers, rc in (("both times the administrator says that it should end", False, "yy", 0), ("A should end, and B may stay", False, "yn", 1),
+                                        ("the tool itself had changed the key and broke off, so it only asks about B", True, "y", 0)):
+            if ours:
+                unfinished.write_text(json.dumps({"close": {"one": fingerprint((s.w / "home-one/.ssh/tp_gpu_ed25519.pub").read_text())}}))
+            a, b = three_looks()
+            out = s.admin("add", rc=rc, answers=[("  > ", code), START, *((ODD, x) for x in answers)])
+            asked = [m[1] for m in re.finditer(ODD, out)]
+            verify(f"three looks, {what}: A was seen with the present key and stays, although nobody can tell any more at the last look",
+                   not s.hook and s.answers(a) and asked == ["1"] * len(answers) and joint.codes(out, "ACCESS"))
+            fate = (s.ends_soon(b) and "照你选的，留着" not in out if rc == 0 else
+                    s.answers(b) and "照你选的，留着 1 条看不出" in out and "one 的容器里还有 1 条开着的连接" in out)
+            verify("   " + ("B ends, and it is said that one has ended and one was good" if rc == 0 else
+                            "B stays, as the administrator said, and is the only one that is unknown at the end"),
+                   fate and "开始前看不出来的 1 条，现在看得出是用这一把金钥登录的，留着" in out)
+            for x in (a, b):
+                lab.stop(x)
+        verify("the container, the files and the jobs are as they were, and the other colleague was not interrupted", one.still_there() and two.all_open()
+               and two.still_there() and s.events == ["created1", "created2"] and not any(json.loads(unfinished.read_text()).values()))
+        verify("   and check is content", s.admin("check").count("没有警告") == 4)
+
+
 ROLES = ("jump", "gpu", "claude")                       # distribute.py does not know the VM
 
 
@@ -4723,6 +5154,11 @@ def scenario_second():
 def scenario_third():
     """The same with the third version (39385ba). And what it has left open when it said that the old server cannot get in any more: this one ends it."""
     taken_over("39385ba", left_open)
+
+
+def scenario_fourth():
+    """The same with the fourth version (10a6a9e). What it has left half done, this version goes on with."""
+    taken_over("10a6a9e")
 
 
 def left_open(s, two, new, old):

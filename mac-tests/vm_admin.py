@@ -1121,7 +1121,8 @@ def scenario_evidence(lab):
 
 
 def scenario_rotated(lab):
-    """The key was changed by hand, and add takes over. Between its two looks at the connections the record of the logins is put away."""
+    """The key was changed by hand, and add takes over. Between its two looks at the connections the record of the logins is put away. Later it looks
+    three times, and what it knows about somebody after the second look still counts at the third."""
     lab.begin("upgraded")
     for name in ("one", "two"):
         lab.hold(name)
@@ -1131,7 +1132,7 @@ def scenario_rotated(lab):
            and lab.open_ways("one") == lab.ALL_WAYS)
     count = "docker logs --timestamps tp-gpu-user1 2>&1 | grep -c 'Accepted publickey'"
 
-    def rotate():
+    def rotate(answer="y"):
         """Docker itself throws the oldest file of the record away when there are more than five of 20 MB: the container writes that much. The stand-in
         shows what the VM's journal has, and that is put away."""
         on_record.append(lab.vm.run(count, rc=None).strip())
@@ -1139,8 +1140,8 @@ def scenario_rotated(lab):
         lab.vm.run("docker exec tp-gpu-user1 sh -c 'yes \"$(head -c 8000 /dev/zero | tr \"\\0\" x)\" | head -c 125000000 > /proc/1/fd/2'" if lab.engine else
                    "journalctl --rotate --vacuum-time=1s 2>&1", timeout=1200)
         on_record.append(lab.vm.run(count, rc=None).strip())
-        print(f"   {on_record[0]} logins were on record, {on_record[1]} are now ({time.time() - began:.0f} s)")
-        return "y"
+        print(f"   {on_record[-2]} logins were on record, {on_record[-1]} are now ({time.time() - began:.0f} s)")
+        return answer
     out = lab.admin("add", answers=[("  > ", code), (START[0], rotate)], silence=1200)
     print(out)
     verify("the tool has seen which connections are old, and then there is no record of them any more: every one of them ends, and nothing is asked",
@@ -1169,6 +1170,56 @@ def scenario_rotated(lab):
     out = lab.admin("add", answers=[("  > ", code), START])
     verify("   Docker answers again: they came with the present key. Nothing is asked, and nobody is cut off", "断开" not in out
            and "看不出" not in out and lab.gpu.run("systemctl is-active late-one", rc=None).strip() == "active" and lab.stays("one"))
+    finger = re.search(r"指纹 +(SHA256:\S+)", out)[1]
+
+    def sshd():
+        return {x[0] for x in lab.processes(1, "pid,comm") if x[1] == "sshd"}
+
+    def two_come():
+        """Nobody but these two is connected: one from the Claude server, and a few seconds later one from the GPU server (it stands for a second place).
+        Both have the present key. The list of keys gets a time one second before the later one: with the record of his login he can be told,
+        without it not; the earlier one never. For now Docker neither shows the earlier one nor hands out the record."""
+        lab.claude.run("systemctl stop stay-one", rc=None)
+        lab.gpu.run("systemctl stop late-one; systemctl reset-failed late-one", rc=None)
+        lab.vm.run("docker top tp-gpu-user1 -eo pid,comm | awk '$2 == \"sshd\" {print $1}' | sort -n | tail -n +2 | xargs -r kill; sleep 3")
+        found = []
+        for come in (lambda: lab.stay("one"), lambda: lab.gpu.run(
+                f"systemd-run -q --unit=late-one {lab.switch('one', 'exec sleep 7000', '-o ControlPath=none')}")):
+            before, logins, end = sshd(), lab.vm.run(count, rc=None), time.time() + 90
+            come()
+            while lab.vm.run(count, rc=None) == logins:
+                assert time.time() < end, "nobody has logged in"
+                time.sleep(1)
+            time.sleep(4)
+            found.append(sorted(sshd() - before))
+        lab.vm.run("cat > /run/time.py; python3 -I /run/time.py " + " ".join(found[1]), input=(
+            "import os, sys, time\n"
+            "began = min(int(open(f'/proc/{x}/stat').read().rpartition(')')[2].split()[19]) for x in sys.argv[1:]) / os.sysconf('SC_CLK_TCK')\n"
+            "written = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + began - 1\n"
+            "os.utime('/srv/tp-gpu/user1/keys/authorized_keys', (written, written))\n"))
+        lab.vm.run(f"echo '^logs ' > /run/docker-fails; echo {' '.join(found[0])} > /run/docker-hides")
+
+    def second():
+        lab.vm.run("rm /run/docker-fails /run/docker-hides")
+        return "y"
+    before = lab.kept("one")
+    for what, ours, answers, rc in (("the administrator gives up everybody who cannot be told", False, [(ask, "y"), (ask, rotate)], 0),
+                                    ("the tool itself had changed the key and broke off, so it asks about the other one only, and he may stay", True,
+                                     [(ask, lambda: rotate("n"))], 1)):
+        two_come()
+        if ours:
+            (lab.conf / "unfinished.json").write_text(json.dumps({"close": {"one": finger}}))
+        out = lab.admin("add", rc=rc, answers=[("  > ", code), (START[0], second), *answers], silence=1200)
+        print(out)
+        late = lab.gpu.run("systemctl is-active late-one", rc=None).strip()
+        verify("three looks: nobody can tell about one; then he is on record with the present key, and another one is there; then the record is put away. "
+               f"This time {what}: he was seen with the present key, and is not cut off", late == "active" and int(on_record[-2]) >= 2 and on_record[-1] == "0"
+               and "开始前看不出来的 1 条，现在看得出是用这一把金钥登录的，留着" in out, (late, on_record))
+        verify("   the other one " + ("ends, and only that one" if rc == 0 else "stays, and is the only one that is unknown at the end"),
+               lab.stays("one") == bool(rc) and ("看不出是用哪一把金钥登录的 1 条连接断开了" in out and "照你选的" not in out if rc == 0 else
+                    "照你选的，留着 1 条看不出是用哪一把金钥登录的" in out and "条连接断开了" not in out))
+    verify("   the container, its files and the background job are as they were, the other colleague was not interrupted, and the way in works",
+           lab.kept("one") == before and lab.job("one") and lab.open_ways("two") == lab.ALL_WAYS and lab.works("one"))
     nothing_leaked(lab)
 
 
@@ -1176,8 +1227,10 @@ def scenario_records(lab):
     """The record of a machine is damaged or gone: from the start, or just when its script has checked everything and the tool reads the state at last."""
     lab.begin("upgraded")
     usual, running = lab.admin("check", rc=None).count("没有警告"), "run by the administrator with tp-admin.p[y]"
-    path = "/var/lib/tp-gpu-setup/{}.json".format
+    path, log = "/var/lib/tp-gpu-setup/{}.json".format, "stat -c %s /var/log/tp-gpu-setup.log"
     verify("before anything is damaged the jump, the Claude server and the VM are well", usual >= 3)
+    # the same record without one entry, ready to be put in its place in one step
+    lab.jump.run("python3 -I -c \"import json; d = json.load(open('" + path("jump") + "')); d.pop('tunnel'); print(json.dumps(d))\" > /root/lacking")
 
     def afterwards(v, role, spoil):
         """Do this on the machine as soon as the script has ended that the check has started there."""
@@ -1186,6 +1239,7 @@ def scenario_records(lab):
         v.run(f"rm -rf /root/good; systemctl reset-failed spoil 2>/dev/null; systemd-run -q --unit=spoil sh -c {shlex.quote(script)}")
     for v, role, name, spoil, why, lost in (
             (lab.jump, "jump", "跳板机", ": > {0}", "是空的", "装好的地址和设置是不是相同"),
+            (lab.jump, "jump", "跳板机", "cp /root/lacking {0}.new; mv -T {0}.new {0}", "记着做完了，里面却没有 tunnel 这一项", "装好的地址和设置是不是相同"),
             (lab.vm, "vm", "VM", "ln -s /root {0}.new; mv -T {0}.new {0}", "读不到：Is a directory", "设定步骤有没有做完")):      # a folder, in one step
         afterwards(v, role, spoil.format(path(role)))
         out = lab.admin("check", rc=1)
@@ -1194,7 +1248,18 @@ def scenario_records(lab):
         verify(f"the script on the {v.name} finds nothing wrong, and then its record cannot be used ({why}): which file, and what was not compared; the "
                "others are checked", re.search(rf"！ *{name} +要处理的\n(?: +.*\n)*? +设定脚本的进度记录不能用，所以没有核对{lost}，状态未知。.*\n +│ {path(role)}（{why}）\n", out)
                and out.count("没有警告") == usual - 1 and ("登记没有核对，状态未知" in out) == (role == "jump"))
-    log = "stat -c %s /var/log/tp-gpu-setup.log"
+    lab.jump.run(f"mv {path('jump')} /root/good; cp /root/lacking {path('jump')}")
+    look = f"sha256sum {path('jump')}; {log}"
+    before = lab.jump.run(look)
+    for args in (("setup", "--check-only"), ("setup",), ("check",)):
+        out = lab.admin(*args, rc=1)
+        print(out)
+        verify(f"that of the jump has no tunnel from the start, {' '.join(args)}: the exit code is 1, with the file, the reason and what to do. The script is "
+               "not started, and nothing is written", re.search(rf"把它改名成 jump\.json\.bad，执行 setup 从头设定这一台.*\n(?: +.*\n)*? +│ {path('jump')}"
+                                                                 "（记着做完了，里面却没有 tunnel 这一项）\n", out)
+               and ("预检没有通过，没有改任何东西" in out) == (args[0] == "setup") and "预检通过" not in out and "开始？" not in out and lab.jump.run(look) == before)
+    lab.jump.run(f"cp -a /root/good {path('jump')}.new; mv -T {path('jump')}.new {path('jump')}")
+    verify("   it is back: setup --check-only passes again", "预检通过，没有改任何东西" in lab.admin("setup", "--check-only"))
     before = [v.run(f"mv {path(role)} /root/good; {spoil.format(path(role))}; {log}") for v, role, spoil in (
         (lab.claude, "claude", ":"), (lab.gpu, "gpu", "head -c 40 /root/good > {0}"))]
     out = lab.admin("check", rc=1)
