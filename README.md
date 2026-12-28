@@ -77,9 +77,9 @@ R2.2.4 起项目程序默认都在 GPU 容器执行（`gpu`），取消了按需
 
 ### 源码与验证
 
-`tp-gpu-r2.4.0-mac.zip` 的 SHA-256 为 `142b423b6c3fb55adbef350d6ebee82242240f24600dc21856dce0eb2206fcaf`。
+`tp-gpu-r2.4.0-mac.zip` 的 SHA-256 为 `e51e0d798451d561c5acfab31590c06c7d916c90e8d243efdbb76424c06eb76d`。
 
-第一次提交的那一份（SHA-256 `e5a676ebbc06d89d7688b7ddb191a7b66e3b92fae8b03eef2b0c61f1bd45b64e`）经独立审核找到 9 个问题，已经作废，不要再用；修正的内容见[安装复核记录](tp-gpu-r2.4.0-mac/INSTALL-REVIEW.md)。
+R2.4.0 以前发布过的两份都已经作废，不要再用：第一次的（SHA-256 `e5a676ebbc06d89d7688b7ddb191a7b66e3b92fae8b03eef2b0c61f1bd45b64e`）经独立审核找到 9 个问题；第二次的（SHA-256 `142b423b6c3fb55adbef350d6ebee82242240f24600dc21856dce0eb2206fcaf`）再审一次，还有 4 个没有修完。修正的内容见[安装复核记录](tp-gpu-r2.4.0-mac/INSTALL-REVIEW.md)。
 
 [tp-gpu-kit](tp-gpu-kit/) 包含总包源码、角色手册、测试和[五个角色包](tp-gpu-kit/packages/)。在仓库根目录执行以下命令核对完整性。回归测试和重新构建步骤见[复核说明](tp-gpu-kit/REVIEW.md)。`tp-admin.py` 的测试在 [mac-tests](mac-tests/)，用法写在 `test_admin.py` 和 `vm_admin.py` 的开头。
 

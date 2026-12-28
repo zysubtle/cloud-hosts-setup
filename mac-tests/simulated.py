@@ -85,6 +85,9 @@ DIRECT = {"users": 26222, "admin": 26022}       # the first port each direct con
 
 
 GOOD = "規則都在，和設定一致。\n"        # what both firewall scripts say when nothing is wrong
+# The programs of the kit that are installed on the GPU server and in the VM, and run there once a minute: where, and what they are in the pack
+PROGRAMS = {"vm-firewall.sh": ("gpu", "srv/tp-vm", "host"), "tp-vm-check.py": ("gpu", "srv/tp-vm", "host"),
+            "firewall.sh": ("vm", "srv/tp-gpu/build", "container"), "check-containers.py": ("vm", "srv/tp-gpu/build", "container")}
 
 
 class Site(first.First):
@@ -94,10 +97,11 @@ class Site(first.First):
         super().__init__(root)
         self.tool, self.mac = Path(tool), root / "mac"
         self.asked, self.ran, self.programs, self.hook = [], [], [], None
-        self.failing = {}               # {part of a command: what happens when it runs}; it then fails
+        self.failing = {}               # {part of a command: what happens when it runs}; it then fails, with the exit code that this gives back, or 1
         self.hidden = set()             # containers that Docker does not know
-        self.docker_fails, self.inspect_fails = "", {}  # part of a command that then fails; {role: (exit code, what the check says)}
-        self.inspected = []             # (role, arguments) of these checks
+        self.docker_fails = ""          # part of a command that then fails
+        self.started, self.says = [], {}        # the PROGRAMS that were started; {name: [(exit code, what it prints), ...]}, one each time
+        self.heard = {}                 # {n: [(when, a line that the container's sshd has written)]}
         self.mac.mkdir()
         lab.key(self.mac / "key")
         self.listener = socket.socket(socket.AF_UNIX)
@@ -109,6 +113,7 @@ class Site(first.First):
         self.timer = True               # the GPU server's own check, once a minute, is on
         self.vm_timer = True            # the VM's too; it is on from the first setup, with or without users
         self.strays = {}                # {n: sshd processes of a container whose parent is gone}
+        self.tasks = []                 # programs of the colleagues' that would go on after the test
         self.systemd = socket.socket(socket.AF_UNIX)
         self.systemd.bind(str(root / "systemd.sock"))
         self.systemd.listen(20)
@@ -128,13 +133,20 @@ class Site(first.First):
         """What handoff.py's adapters say to one command of a role script: (real, cmd, kw) or a finished result."""
         for what, happens in self.failing.items():
             if what in " ".join(cmd):
-                happens()
-                return {"answer": joint.result(cmd, "", 1)}
+                return {"answer": joint.result(cmd, "", happens() or 1)}
         if cmd[0] == "ssh-keyscan" and cmd[-1] == J2:               # an address the adapters do not know
             return {"answer": (cmd, dict(kw))}
         script = cmd[1] if cmd[0] == "sh" else cmd[2] if cmd[:2] == ["python3", "-I"] else ""
         if role in ("gpu", "vm") and script and not Path(script).exists():
             return {"answer": joint.result(cmd, f"{cmd[0]}: can't open file '{script}': [Errno 2] No such file or directory\n", 2)}
+        name = Path(script).name
+        if name in PROGRAMS and Path(script) == self.program(name):
+            self.started.append(name)
+            if Path(script).read_bytes() != (self.roles["gpu"] / PROGRAMS[name][2] / name).read_bytes():
+                return {"answer": (cmd, dict(kw))}                  # not the kit's: it is really executed
+            if self.says.get(name):
+                rc, said = self.says[name].pop(0)
+                return {"answer": joint.result(cmd, said, rc)}
         if role == "vm" and cmd[0] == "sh" and cmd[-1] == "status":
             return {"answer": joint.result(cmd, GOOD)}
         if role == "vm" and cmd[:2] == ["systemctl", "is-active"] and cmd[-1] == "tp-gpu-firewall.timer":
@@ -152,6 +164,18 @@ class Site(first.First):
         finally:
             self.roles = roles
         return task
+
+    def answers(self, p):
+        """One that was cut off does not answer. handoff.py only asks connections that are open."""
+        try:
+            return super().answers(p)
+        except BrokenPipeError:
+            return False
+
+    def program(self, name):
+        """Where this one of PROGRAMS is installed."""
+        role, folder, _ = PROGRAMS[name]
+        return self.machines[role] / folder / name
 
     def entry(self, action, port):
         """As systemd does it, "enable --now" leaves an entry that is running alone; in handoff.py it is started anew, and connections break."""
@@ -172,6 +196,10 @@ class Site(first.First):
         if cmd[0] == "inspect":
             assert cmd[1:3] == ("--format", "{{.Name}} {{.Id}} {{.State.StartedAt}}"), cmd
             return 0, "".join(f"/{x} {x[-1] * 64} 2026-01-01T00:00:00.{on[x].pid:09}Z\n" for x in cmd[3:]), ""
+        if cmd[0] == "logs":                    # like Docker: with the time in UTC; what the container writes to its stderr comes from docker's
+            assert cmd[1] == "--timestamps" and len(cmd) == 3, cmd
+            return 0, "", "".join(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(at))}.{int(at % 1 * 1e9):09}Z {line}"
+                                  for at, line in self.heard.get(int(cmd[2][11:]), ()))
         assert cmd[0] == "top" and cmd[2] == "-eo", cmd
         r = sp.run(["/usr/bin/ps", "-ww", "-o", cmd[3], "-p", ",".join(map(str, self.inside(int(cmd[1][11:]))))], capture_output=True, text=True)
         return r.returncode, r.stdout, r.stderr
@@ -193,6 +221,15 @@ class Site(first.First):
         new = lab.key
         lab.key = lambda p: " ".join(Path(f"{p}.pub").read_text().split()[:2]) if p.exists() else new(p)
         shutil.rmtree(self.w / f"dev{n}", ignore_errors=True)
+        said = self.w / f"dev{n}.log"           # sshd's stderr goes here
+        said.unlink(missing_ok=True)
+        os.mkfifo(said)
+
+        def listen():
+            with said.open(errors="replace", newline="\n") as f:
+                for line in f:
+                    self.heard.setdefault(n, []).append((time.time(), line))
+        threading.Thread(target=listen, daemon=True).start()
         try:
             super().endpoint(n)
         finally:
@@ -341,8 +378,9 @@ class Site(first.First):
         tools["docker"] = tools["python3"].replace("station.py", "station.py docker")
         for name in ("wg", "virsh") + (("ip",) if role == "gpu" else ()):       # fail-…: what it does instead
             tools[name] = f"#!/bin/sh\n[ ! -e {d}/fail-{name} ] || . {d}/fail-{name}\ncat {d}/kept-{name} 2>/dev/null\n"
-        if role == "jump":                          # both ends of a connection are on this machine: show the server's only
-            tools["ss"] = f'#!/bin/sh\n/usr/bin/ss "$@" | grep -v -e " {J}:[0-9]* *$" -e " {J2}:[0-9]* *$"\n'
+        if role == "jump":                          # both ends of a connection are on this computer: show the server's only, and no other program's
+            tools["ss"] = f"#!/bin/sh\n[ ! -e {d}/fail-ss ] || . {d}/fail-ss\n"
+            tools["ss"] += f'/usr/bin/ss "$@" | grep -v -e " {J}:[0-9]* *$" -e " {J2}:[0-9]* *$" -e " {OUT}:[0-9]* *{OUT}:[0-9]* *$"\n'
         for name, text in tools.items():
             (d / "admin-bin" / name).write_text(text)
             (d / "admin-bin" / name).chmod(0o755)
@@ -526,8 +564,9 @@ class Site(first.First):
             elif q["kind"] == "docker":
                 r = dict(zip(("rc", "out", "err"), self.docker(*q["cmd"]) if q["role"] == "vm" else (127, "", "docker: not here\n")))
             elif q["kind"] == "inspect":
-                self.inspected.append((q["role"], q["cmd"]))
-                rc, said = self.inspect_fails.get(q["role"], (0, ""))
+                name = Path(q["cmd"][0]).name
+                self.started.append(name)
+                rc, said = self.says[name].pop(0) if self.says.get(name) else (0, "")
                 r = {"rc": rc, "out": "", "err": said}
             else:
                 self.programs.append((q["role"], q["login"]))
@@ -537,6 +576,7 @@ class Site(first.First):
         """Run tp-admin.py on the Mac and return what it showed. rc None: any exit code, it is in self.code."""
         def started(t):
             self.pid, self.fd, self.now = t.pid, t.fd, t
+        calm = not (self.failing or self.says or self.docker_fails)
         try:
             t = Terminal(self.tool / "tp-admin.py", args, self.mac, self.mac / "ssh_config", passwords or PASSWORDS, answers, always,
                          {self.listener: self.serve}, env, started=started)
@@ -545,6 +585,8 @@ class Site(first.First):
         self.code = t.code
         if rc not in (t.code, None) or t.left:
             raise AssertionError(f"tp-admin.py {args[0]} returned {t.code} instead of {rc}, not asked for: {t.left}")
+        if t.code == 0 and calm and re.search("没有执行成|上有程序没有成功", t.text):
+            raise AssertionError(f"tp-admin.py {args[0]}: all is well, but something is said to have failed")
         return t.text
 
     def settle(self, seconds=20):
@@ -571,7 +613,7 @@ class Site(first.First):
         with contextlib.suppress(OSError):
             self.systemd.shutdown(socket.SHUT_RDWR)
         self.systemd.close()
-        for pid in self.masters():
+        for pid in (*self.masters(), *self.tasks):
             with contextlib.suppress(ProcessLookupError):       # it has just ended by itself
                 os.kill(pid, signal.SIGKILL)
         for p in reversed(lab.procs):

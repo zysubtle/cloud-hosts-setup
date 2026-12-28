@@ -1,15 +1,36 @@
-"""Runs tp-admin.py on a terminal and answers it the way an administrator would."""
+"""Runs tp-admin.py on a terminal and answers it the way an administrator would. And: the version of it that came first."""
+import hashlib
+import io
 import os
+from pathlib import Path
 import pty
 import re
 import select
 import shutil
 import signal
+import subprocess as sp
 import time
+import zipfile
 
 PYTHON = os.environ.get("TP_ADMIN_PYTHON") or shutil.which("python3")
 WHO = {"跳板机": "jump", "Claude 服务器": "claude", "GPU 服务器": "gpu"}
 ASKED = re.compile("(?m)^  (" + "|".join(WHO) + r")上 \S+ 的 sudo 密码（输入时不显示）：")       # the tool's own words start here
+
+
+WITHDRAWN = {"c5b95ab": ("TP_ADMIN_FIRST", "e5a676ebbc06d89d7688b7ddb191a7b66e3b92fae8b03eef2b0c61f1bd45b64e"),
+             "bdc59db": ("TP_ADMIN_SECOND", "142b423b6c3fb55adbef350d6ebee82242240f24600dc21856dce0eb2206fcaf")}
+
+
+def first_version(folder, repository, commit="c5b95ab"):
+    """The first version of the tool, commit c5b95ab, as it was released: unpacked there. From the repository, or the file in TP_ADMIN_FIRST.
+    The second one, bdc59db, likewise."""
+    given, digest = WITHDRAWN[commit]
+    blob = (Path(os.environ[given]).read_bytes() if os.environ.get(given) else sp.run(
+        ["git", "-C", str(repository), "show", f"{commit}:releases/tp-gpu-r2.4.0-mac.zip"], capture_output=True, check=True).stdout)
+    assert hashlib.sha256(blob).hexdigest() == digest
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        z.extractall(folder)
+    return next(folder.glob("*/tp-admin.py")).parent
 
 
 def put(question):

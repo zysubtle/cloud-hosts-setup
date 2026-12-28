@@ -2,21 +2,25 @@
 """tp-admin.py on five real Ubuntu machines (QEMU): jump host, Claude server, GPU server and, behind it, the VM; and another jump
 host, which takes the place of the first one.
 
-    python3 vm_admin.py <folder of the Mac package> --noble IMG --jammy IMG --old tp-gpu.zip [--swap] [--qemu DIR]
-                        [--work DIR] [--port 22700] [scenario ...]
+    python3 vm_admin.py <folder of the Mac package> --noble IMG --jammy IMG --old tp-gpu.zip [--swap] [--engine] [--qemu DIR]
+                        [--work DIR] [--port 22700] [--memory 1024] [scenario ...]
 
 --noble, --jammy  official Ubuntu 24.04 and 22.04 amd64 cloud images (check their signature and SHA-256 first); only read
 --old             the GPU pack the GPU server and the VM were installed with long ago (R2.2.7, from the history of the repository)
 --swap            jump on 22.04 and Claude server on 24.04 (otherwise the other way round); the GPU server is 22.04, the VM 24.04
+--engine          a real Docker in the VM: Ubuntu's docker.io, with the pack's own Dockerfile, compose.yaml and checks. The image below
+                  the containers is small (this Ubuntu, without the GPU libraries), and the NVIDIA hook does nothing
 --qemu            folder with the unpacked packages qemu-system-x86, qemu-utils, genisoimage, when QEMU is not installed
 --work            keep the machines in this folder and go on with them the next time
+--memory          MB for each machine, 640 is enough; with --engine the VM has 1536. QEMU takes about a third more
+TP_ADMIN_PYTHON and TP_ADMIN_FIRST: as in test_admin.py
 
 Real: kernel, systemd, sudo with a password, OpenSSH, apt, nftables and WireGuard of the images; the tool on a terminal; the
 released packs; the direct connection; tp as a colleague uses it; reboots; a network that goes away.
-Stand-ins: virsh on the GPU server and docker in the VM (see vm_docker.py); the Switch is a network namespace on the GPU server,
-at the other end of a real WireGuard tunnel. No GPU, no libvirt, no macOS.
-The machines need the network once, for apt. Nothing else on this computer is changed. They take 11 GB of memory, and
-without KVM about an hour."""
+Stand-ins: virsh on the GPU server and docker in the VM (see vm_docker.py; not with --engine); the Switch is a network namespace on
+the GPU server, at the other end of a real WireGuard tunnel. No GPU, no libvirt, no macOS.
+The machines need the network once, for apt. Nothing else on this computer is changed. They take 7 GB of memory,
+12 to 20 GB of disk with --work, and without KVM two to three hours."""
 import argparse
 import contextlib
 import hashlib
@@ -34,7 +38,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from terminal import Terminal, put                                                  # noqa: E402
+from terminal import Terminal, first_version, put                                   # noqa: E402
 import importlib.util                                                               # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -63,6 +67,7 @@ TOOL = None
 
 class Machine(base.VM):
     """links: [(interface, own address, address it can reach there, QEMU's socket)]. Besides, each has one for the administrator."""
+    memory = 1024
 
     def __init__(self, work, name, image, port, links):
         self.name, self.d, self.image, self.port, self.links, self.key = name, work / name, image, port, links, work / "control"
@@ -99,8 +104,9 @@ class Machine(base.VM):
 
     def start(self):
         firmware = [x for d in ("qemu", "seabios", "../lib/ipxe/qemu") if QEMU["root"] for x in ("-L", QEMU["root"] / "usr/share" / d)]
-        cmd = ["nice", "-n", 5, tool("qemu-system-x86_64"), *firmware, "-machine", "q35", "-accel", "kvm", "-accel", "tcg,thread=multi",
-               "-cpu", "max", "-smp", 2, "-m", 1024, "-display", "none", "-no-user-config", "-serial", f"file:{self.d}/console.log",
+        cmd = ["nice", "-n", 5, tool("qemu-system-x86_64"), *firmware, "-machine", "q35", "-accel", "kvm",
+               "-accel", f"tcg,thread=multi,tb-size={self.memory // 4}", "-cpu", "max", "-smp", 2, "-m", self.memory, "-display", "none",
+               "-no-user-config", "-serial", f"file:{self.d}/console.log",
                "-monitor", f"unix:{self.d}/monitor,server,nowait", "-drive", f"file={self.d}/disk.qcow2,if=virtio,cache=unsafe",
                "-drive", f"file={self.d}/seed.iso,if=virtio,format=raw,readonly=on", "-device", "virtio-rng-pci", "-pidfile", self.d / "pid",
                "-netdev", f"user,id=ctl,hostfwd=tcp:127.0.0.1:{self.port}-:22",
@@ -164,16 +170,37 @@ mkdir -p /var/lib/tp-gpu-setup; chmod 700 /var/lib/tp-gpu-setup
 OLD_VM = r'''set -eu
 printf 'AllowUsers tpadmin admin1\nPasswordAuthentication no\nPermitRootLogin no\nAllowAgentForwarding no\n' > /etc/ssh/sshd_config.d/10-tp.conf
 systemctl reload ssh
-chmod 755 /usr/bin/docker
-printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/docker.service
-systemctl daemon-reload; systemctl enable -q --now docker
-systemctl stop 'container*' || true; rm -rf /srv/tp-gpu
-mkdir -p /workspace /var/lib/tp-gpu /etc/tp-gpu/keys; touch /etc/tp-gpu/sshd_config
 cd /home/tpadmin; rm -rf tp-gpu-kit; python3 -c 'import zipfile; zipfile.ZipFile("/opt/old.zip").extractall(".")'
 chown -R tpadmin:tpadmin tp-gpu-kit; chmod -R go-w tp-gpu-kit
+@DOCKER@
 mkdir -p /var/lib/tp-gpu-setup; chmod 700 /var/lib/tp-gpu-setup
 echo '{"profile":"TPGPU1","vpn_server":"@VPN@","done":["check","driver","docker","versions","image"]}' > /var/lib/tp-gpu-setup/vm.json
 '''.replace("@VPN@", VPN)
+
+
+STAND_IN = r'''chmod 755 /usr/bin/docker
+printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/docker.service
+systemctl daemon-reload; systemctl enable -q --now docker
+systemctl stop 'container*' || true; rm -rf /srv/tp-gpu
+mkdir -p /workspace /var/lib/tp-gpu /etc/tp-gpu/keys; touch /etc/tp-gpu/sshd_config'''
+
+# A real Docker. Its image tp-gpu-base is made of this Ubuntu itself, by those steps of the pack's Dockerfile.base that need no download
+ENGINE = r'''export DEBIAN_FRONTEND=noninteractive
+printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/nvidia-container-runtime-hook; chmod 755 /usr/local/bin/nvidia-container-runtime-hook
+rm -f /usr/bin/docker; { apt-get -q update; apt-get -qy install docker.io docker-compose-v2 docker-buildx; } > /root/apt.log 2>&1
+mv /usr/bin/docker /usr/libexec/docker-real; mv /opt/docker /usr/bin/docker; chmod 755 /usr/bin/docker
+mkdir /opt/image; cp tp-gpu-kit/container/sshd_config tp-gpu-kit/container/entrypoint.sh /opt/image/; mv /opt/Dockerfile /opt/image/
+tar -C / -c $(printf -- '--exclude=usr/%s ' lib/modules lib/firmware lib/snapd src include share/doc share/man share/locale share/info 'bin/docker*' \
+  'bin/containerd*' bin/runc 'sbin/runc' libexec/docker libexec/docker-real sbin/dockerd bin/dockerd) --exclude='etc/ssh/ssh_host_*' \
+  usr bin sbin lib lib64 etc | docker import - tp-gpu-root > /dev/null
+docker build -q -t tp-gpu-base:latest /opt/image > /dev/null'''
+
+
+def small(text):
+    """Dockerfile.base for ENGINE: without the steps that load something from the network."""
+    steps = [x for x in re.split(r"(?m)^(?=[A-Z]+ )", text) if not re.search("apt-get|pip install|requirements", x)]
+    assert steps[1].startswith("ARG BASE_IMAGE=") and steps[2] == "FROM ${BASE_IMAGE}\n\n", steps[:3]
+    return "".join(["FROM tp-gpu-root\nRUN python3 -m venv --without-pip /opt/venv && install -d -m 1777 /tmp /var/tmp\n", *steps[3:]])
 
 
 def kill(*pids):
@@ -185,8 +212,8 @@ def kill(*pids):
 class Lab:
     """A GPU server in use with two colleagues, a new jump host, a new Claude server; the Mac is this computer."""
 
-    def __init__(self, work, port, images, old):
-        self.work, self.old, self.mac, self.kit = work, old, work / "mac", load("kit", KIT / "claude-side.py")
+    def __init__(self, work, port, images, old, engine=False):
+        self.work, self.old, self.mac, self.kit, self.engine = work, old, work / "mac", load("kit", KIT / "claude-side.py"), engine
         a, b, c, d, e = (f"127.0.0.1:{port + n}" for n in range(10, 15))
         self.jump = Machine(work, "jump", images["jump"], port, [("gpu", JUMP, GPU, f"listen={a}"), ("claude", JUMP, CLAUDE, f"listen={b}")])
         self.new = Machine(work, "new", images["jump"], port + 4, [("gpu", NEW, GPU, f"listen={d}"), ("claude", NEW, CLAUDE, f"listen={e}")])
@@ -195,6 +222,7 @@ class Lab:
         self.claude = Machine(work, "claude", images["claude"], port + 1, [("wan", CLAUDE, JUMP, f"connect={b}"),
                                                                            ("wan2", CLAUDE, NEW, f"connect={e}")])
         self.vm = Machine(work, "vm", images["vm"], port + 3, [("wan", VM, HOST, f"connect={c}")])
+        self.vm.memory = max(1536, self.vm.memory) if engine else self.vm.memory
         self.all = (self.jump, self.new, self.gpu, self.claude, self.vm)
 
     # ---- the machines ----
@@ -222,6 +250,11 @@ class Lab:
             for v in self.all:
                 v.monitor(step)
 
+    def clocks(self, *machines):
+        """After a snapshot a clock goes on from the time when it was made. Set it at once: otherwise the machine does it itself, in the middle of things."""
+        for v in machines:
+            v.run(f"date -u -s @{time.time():.1f}; systemctl restart systemd-timesyncd")
+
     def begin(self, name):
         """All machines, and the Mac's folder, as they were at the end of the scenario that kept them."""
         kill(*self.masters())
@@ -229,6 +262,7 @@ class Lab:
         shutil.rmtree(self.conf, ignore_errors=True)
         if (self.work / name).is_dir():
             shutil.copytree(self.work / name, self.conf)
+        self.clocks(*self.all)
         self.vm.put(HERE / "vm_docker.py", "/usr/bin/docker")       # the stand-in may have been changed since then
         self.aliases()
         self.trust()
@@ -246,7 +280,7 @@ class Lab:
 
     def role(self, machine, script, *answers):
         """A menu of the old GPU pack, the way an administrator used it on the machine itself."""
-        return machine.run(f"{script} 2>&1", input="".join(a + "\n" for a in answers))
+        return machine.run(f"{script} 2>&1", input="".join(a + "\n" for a in answers), timeout=1500)
 
     def code(self, text, kind):
         found = set(re.findall(rf"(?m)^TPGPU1-{kind}-\S+$", text))
@@ -259,9 +293,11 @@ class Lab:
     def build(self):
         for v in (self.gpu, self.vm):
             v.put(self.old, "/opt/old.zip")
-        self.vm.put(HERE / "vm_docker.py", "/usr/bin/docker")
+        self.vm.put(HERE / "vm_docker.py", "/opt/docker" if self.engine else "/usr/bin/docker")
+        if self.engine:
+            self.vm.run("cat > /opt/Dockerfile", input=small((KIT / "container/Dockerfile.base").read_text()))
         self.gpu.run(OLD_GPU, timeout=600)
-        self.vm.run(OLD_VM)
+        self.vm.run(OLD_VM.replace("@DOCKER@", ENGINE if self.engine else STAND_IN), timeout=3000)
         state = {"profile": "TPGPU1", "switch_ip": SWITCH, "vpn_server": VPN, "vm_hostkey": self.hostkey(self.vm),
                  "done": ["check", "packages", "vfio", "vfio_ok", "network", "switch_ip", "guard", "reserve", "image", "vm", "handoff"]}
         self.gpu.run("cat > /var/lib/tp-gpu-setup/gpu.json", input=json.dumps(state))
@@ -331,6 +367,8 @@ class Lab:
         self.code_, self.took = t.code, time.time() - began
         if rc not in (t.code, None) or t.left:
             raise AssertionError(f"tp-admin.py {args[0]} returned {t.code} instead of {rc}, not asked for: {t.left}\n{text[-3000:]}")
+        if t.code == 0 and re.search("没有执行成|上有程序没有成功", text):
+            raise AssertionError(f"tp-admin.py {args[0]}: all is well, but something is said to have failed\n{text[-3000:]}")
         return t.text
 
     def distribute(self, *roles, check=False):
@@ -376,13 +414,18 @@ class Lab:
         """The container: its number, when it was started, its first process; and every file but the one the job writes."""
         n = ("one", "two").index(name) + 1
         return self.vm.run(f"docker inspect --format '{{{{.Name}}}} {{{{.Id}}}} {{{{.State.StartedAt}}}}' tp-gpu-user{n}; "
-                           f"systemctl show -p MainPID --value container{n}; "
+                           f"docker top tp-gpu-user{n} -eo pid | sed -n 2p; "
                            f"find /srv/tp-gpu/user{n}/workspace -type f ! -name beat -exec sha256sum {{}} + | sort")
+
+    def processes(self, n, what="pid"):
+        """What runs in a container, with the numbers that it has outside."""
+        return [x.split() for x in self.vm.run(f"docker top tp-gpu-user{n} -eo {what}").splitlines()[1:]]
 
     def job(self, name):
         """The program in the container still runs, and gets on."""
         d = f"/srv/tp-gpu/user{('one', 'two').index(name) + 1}/workspace"
-        size = [int(x) for x in self.vm.run(f"wc -c < {d}/beat; sleep 4; kill -0 $(cat {d}/job) && wc -c < {d}/beat", rc=None).split()]
+        same = f"grep -qsE \"^NSpid:.*[[:space:]]$(cat {d}/job)$\" /proc/[0-9]*/status"          # the number it has in the container
+        size = [int(x) for x in self.vm.run(f"wc -c < {d}/beat; sleep 4; {same} && wc -c < {d}/beat", rc=None).split()]
         return len(size) == 2 and size[1] > size[0] > 0
 
     def old_way(self, *names):
@@ -553,7 +596,8 @@ def scenario_people(lab):
         lab.hold(name)
     verify("two colleagues work on the old side: a shared connection, a session over it, one of its own, a file and a background job",
            all(lab.open_ways(x) == lab.ALL_WAYS and lab.job(x) for x in ("one", "two")))
-    lab.vm.run("kill -9 $(ps -o pid= --ppid $(systemctl show -p MainPID --value container1))")
+    sshd = {pid: up for pid, up, name in lab.processes(1, "pid,ppid,comm") if name == "sshd"}
+    lab.vm.run("kill -9 " + " ".join(pid for pid, up in sshd.items() if up in sshd and sshd[up] not in sshd))
     time.sleep(3)
     verify("   one of them has ended the processes that watch over his connections (they are his own): the connections stay open",
            lab.open_ways("one", ask=False) == ["shared", "over", "own"] and lab.job("one"))
@@ -646,7 +690,7 @@ def scenario_people(lab):
     out = lab.admin("remove", "alice", rc=1, answers=[(r"移除 alice？\[y/N\]：", "y")])
     print(re.sub(r"(TPGPU1-[A-Z]+-)[A-Z2-7]+", r"\1…", out))
     verify("remove: systemd on the jump refuses to close the entry: the container and the program in it are left alone", "2/2" not in out
-           and "没有确认 alice 完全撤销了，VM 上的容器没有动" in out and lab.vm.run("systemctl is-active container3").strip() == "active"
+           and "没有确认 alice 完全撤销了，VM 上的容器没有动" in out and "tp-gpu-user3" in lab.vm.run("docker ps --format '{{.Names}}'").split()
            and lab.vm.run(program, rc=None) and lab.stays("one"))
     lab.jump.run(f"rm -r {own}; systemctl daemon-reload")
     verify("   check names the removal that is not finished", "alice：移除到一半。再执行一次 remove" in lab.admin("check", rc=1))
@@ -764,6 +808,7 @@ def scenario_reinstalled(lab):
     lab.jump.disconnect()
     for step in ("stop", "loadvm ready", "cont"):
         lab.jump.monitor(step)
+    lab.clocks(lab.jump)
     lab.jump.run("rm /etc/ssh/ssh_host_*; ssh-keygen -q -A; systemctl restart ssh")
     out = lab.admin("setup", rc=1)
     verify("another host key on the jump: no login, neither to it nor through it", "跳板机的主机金钥和这台 Mac 记录的不同" in out
@@ -858,6 +903,223 @@ def scenario_replaced(lab):
     nothing_leaked(lab)
 
 
+# When the machines, their services and the containers were started; the checks that run once a minute by themselves are left out
+STARTED = ("cat /proc/sys/kernel/random/boot_id; systemctl list-units --plain --no-legend --state=active --type=service,socket,timer 'tp-*' 'ssh*' 'docker*' "
+           "'container*' 'wg-*' | cut -d' ' -f1 | grep -v -e guard.service -e firewall.service | sort | xargs systemctl show -p Id,InvocationID,MainPID; "
+           "! [ -e /usr/bin/docker ] || docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' tp-gpu-user1 tp-gpu-user2")
+LOOKED = "不再比对。\\[y/N\\]："
+
+
+def scenario_c5b95ab(lab):
+    """The first version of the tool, c5b95ab, installs the servers: with it the next scenario begins."""
+    global TOOL
+    lab.begin("ready")
+    lab.set()
+    record, new, folder = lab.conf / "before.json", TOOL, Path(tempfile.mkdtemp(prefix="first-", dir=lab.work))
+
+    def keep():                                         # what it has put on record before it changes anything
+        shutil.copy(record, lab.work / "c5b95ab.json")
+        return "y"
+    TOOL = first_version(folder, KIT.resolve().parent)
+    try:
+        out = lab.admin("setup", rc=1, answers=[START, (CHANGES[0], keep)])
+    finally:
+        TOOL = new
+        shutil.rmtree(folder)
+    verify(f"c5b95ab has installed the four servers ({lab.took:.0f} s), and tp-r2.3.6 is on record", "装好了，但是有要处理的地方" in out
+           and json.loads((lab.conf / "settings.json").read_text())["installed"] == "tp-r2.3.6" and not record.exists() and linked(lab))
+    lab.keep("c5b95ab")
+
+
+def scenario_upgraded(lab):
+    """The first version of the tool has installed the servers. The new one finds what it left behind, and mends only that."""
+    lab.begin("c5b95ab")
+    record = lab.conf / "before.json"
+    lab.gpu.run("rm /home/ops/tp-r2.3.6/tp-gpu.zip")            # and somebody has tidied up on one of them
+    out = lab.distribute("jump", "gpu", "claude", check=True)
+    print(out)
+    verify("distribute.py takes none of the folders that it has left", "已有同版文件并已核验" not in out and "权限异常" in out, out)
+    started = {v.name: v.run(STARTED) for v in lab.all}
+    mark(lab)
+    out = lab.admin("setup", "--check-only")
+    print(out[out.index("3/11"):])
+    changed = {v.name: x for v in lab.all if (x := touched(v))}
+    verify("setup --check-only of the new version names it for all four, and changes nothing", out.count("补好角色包的权限，内容不变") == 3
+           and re.search(r"(?m)^  GPU 服务器 +补好角色包的权限和旁边的 ZIP，内容不变$", out) and "预检通过，没有改任何东西" in out and not changed, changed)
+    out = lab.admin("setup", rc=1, answers=[START])
+    print(out[out.index("3/11"):])
+    changed = {v.name: touched(v) for v in lab.all}
+    verify(f"setup mends it ({lab.took:.0f} s), and touches nothing but the packs' folders", out.count("补好了") == 4 and "5/11" not in out and all(
+        x.startswith("/home/tpadmin/tp-gpu-kit/" if name == "vm" else "/home/ops/tp-r2.3.6/") for name, d in changed.items() for x in d), changed)
+    verify("   no machine, no service and no container was started anew; nobody was interrupted; tp-r2.3.6 is still on record",
+           {v.name: v.run(STARTED) for v in lab.all} == started and lab.old_way("one", "two") and linked(lab)
+           and json.loads((lab.conf / "settings.json").read_text())["installed"] == "tp-r2.3.6" and not record.exists())
+    out = lab.distribute("jump", "gpu", "claude", check=True), lab.distribute("jump", "gpu", "claude")
+    verify("distribute.py takes over on all three", out[0].count("已有同版文件并已核验") == 3 and out[1].count("已有相同版本，已校验并跳过") == 3, out)
+    out = lab.admin("setup", rc=1)
+    verify("setup once more, after the other tool: nothing is left to do, and nothing is asked", out.count("已经装好，只核对") == 4 and "开始？" not in out
+           and lab.distribute("jump", "gpu", "claude", check=True).count("已有同版文件并已核验") == 3)
+    shutil.copy(lab.work / "c5b95ab.json", record)
+    out = lab.admin("check", rc=1, answers=[(LOOKED, "n")])
+    verify("what c5b95ab has put on record before its installation does not say when anything was started: that is said, and nothing is claimed",
+           "和安装前记下的相同" in out and "旧记录未保存启动信息，无法判断，状态未知" in out and "没有重新开机，" not in out and record.exists())
+    out = lab.admin("check", rc=1, answers=[(LOOKED, "y")])
+    verify("   until the administrator has looked", not record.exists() and out.count("没有警告") == 3)
+    lab.keep("upgraded")
+
+
+def scenario_evidence(lab):
+    """The daily check when programs were changed or cannot do their work; and connections that were made just after a key was changed."""
+    lab.begin("upgraded")
+    # the kernel keeps 15 bytes of the name of a program, here the last one is half a character; ss prints it as it is
+    for v in (lab.jump, lab.gpu):
+        v.run("systemd-run -q --unit=cut-name python3 -c " + shlex.quote(
+            "import ctypes, socket, time; ctypes.CDLL(None).prctl(15, '資料處理一二'.encode()[:14], 0, 0, 0)\n"
+            "a = socket.create_server(('127.0.0.1', 0)); b = socket.create_connection(a.getsockname()); c = a.accept(); time.sleep(9000)"))
+        time.sleep(1)
+        verify(f"ss on the {v.name} names a program whose name ends in the middle of a character: nothing below is said to have failed because of it",
+               v.run("ss -Htnp state established | iconv -f utf-8 -t utf-8 > /dev/null 2>&1; echo $?").strip() == "1")
+    # each of the programs leaves a line when it runs, and says from where: a login, or the machine's own timer
+    programs = {"vm-firewall.sh": (lab.gpu, "/srv/tp-vm", "GPU 服务器"), "tp-vm-check.py": (lab.gpu, "/srv/tp-vm", "GPU 服务器"),
+                "firewall.sh": (lab.vm, "/srv/tp-gpu/build", "VM"), "check-containers.py": (lab.vm, "/srv/tp-gpu/build", "VM")}
+    for pair in (("vm-firewall.sh", "firewall.sh"), ("tp-vm-check.py", "check-containers.py")):
+        for name in pair:
+            v, d, _ = programs[name]
+            line = (f"echo \"{name} $(tr '\\n' ' ' < /proc/self/cgroup)\" 2>/dev/null >> /root/ran || :" if name.endswith(".sh") else
+                    f"import os; os.access('/root', 2) and open('/root/ran', 'a').write('{name} ' + open('/proc/self/cgroup').read())")
+            v.run(f"cp -p {d}/{name} /var/tmp/good; head -1 /var/tmp/good > {d}/{name}; cat >> {d}/{name}; tail -n +2 /var/tmp/good >> {d}/{name}",
+                  input=line + "\n")
+        out = lab.admin("check", rc=1)
+        print(out)
+        for name in pair:
+            v, d, what = programs[name]
+            by_tool = v.run("grep -c /session- /root/ran", rc=None).strip()
+            verify(f"{name} on the {v.name} is another one: started 0 times by the check, and reported; the other servers are checked",
+                   by_tool in ("0", "") and re.search(rf"！ *{what} +要处理的\n(?: +.*\n)*? +这些检查没有通过，或没有执行成：\n"
+                                                      rf" +│ .*{d}/{name}.*（{name} 和这一版不同，没有执行它，状态未知）\n", out)
+                   and re.search(r"✓ 跳板机 +没有警告", out) and re.search(r"✓ Claude 服务器 +没有警告", out), by_tool)
+            v.run(f"cd {d} && {'sh' if name.endswith('.sh') else 'python3 -I'} {name} {dict(zip(programs, ('status', 'guard', 'status', '')))[name]}", rc=None)
+            found = v.run("cat /root/ran; rm /root/ran")
+            verify(f"   started by hand it does leave its line; so did the machine's own timer: {found.count('.service')} times", "/session-" in found, found)
+            v.run(f"cp -p /var/tmp/good {d}/{name}")
+
+    # a check that cannot do its work, with nothing on record from before the installation
+    lab.gpu.run("mv /usr/bin/virsh /usr/local/lib/virsh; cat > /usr/bin/virsh; chmod 755 /usr/bin/virsh", input=(
+        "#!/bin/sh\nif [ -e /run/virsh-kills ] && tr '\\0' ' ' < /proc/$PPID/cmdline | grep -q 'tp-vm-check.py guard' &&\n"
+        "   grep -q /session- /proc/self/cgroup; then\n  rm /run/virsh-kills; kill -9 $PPID\nfi\nexec /usr/local/lib/virsh \"$@\"\n"))
+    lab.gpu.run("touch /run/virsh-kills")
+    lab.vm.run("touch /run/docker-kills")
+    out = lab.admin("check", rc=1)
+    print(out)
+    verify("both checks are killed the first time, without a word, and would be well the second time: that is not passed over", all(re.search(
+        rf"！ *{what} +要处理的\n(?: +.*\n)*? +这些检查没有通过，或没有执行成：\n +│ .*{name}.*（结束码 137，没有说明原因，状态未知）\n", out)
+        for name, what in (("tp-vm-check.py", "GPU 服务器"), ("check-containers.py", "VM"))) and out.count("没有警告") == 2
+        and lab.gpu.run("ls /run/virsh-kills", rc=None) + lab.vm.run("ls /run/docker-kills", rc=None) == "")
+    lab.gpu.run("mv /usr/bin/wg /root/wg")
+    lab.vm.run("echo '^ps --format' > /run/docker-fails")
+    out = lab.admin("check", rc=1)
+    lab.gpu.run("mv /root/wg /usr/bin/wg")
+    verify("wg and docker ps do not answer: which command, on which machine, and that nothing is known", not (lab.conf / "before.json").exists() and re.search(
+        r"！ *GPU 服务器 +要处理的\n(?: +.*\n)*? +没有读到 WireGuard 现在是怎样，状态未知。没有执行成功的是：\n +│ wg show all allowed-ips（没有这个命令）\n", out) and re.search(
+        r"！ *VM +要处理的\n(?: +.*\n)*? +没有读到容器现在是怎样，状态未知。没有执行成功的是：\n +│ docker ps .*Cannot connect to the Docker daemon", out)
+        and out.count("没有警告") == 2)
+
+    # a colleague comes over; the VM has the new key, but Docker does not answer when the old connections should be ended
+    for name in ("one", "two"):
+        lab.hold(name)
+        lab.gpu.run(lab.switch(name, "cp /usr/bin/sleep /workspace/sshd-monitor; (nohup setsid /workspace/sshd-monitor 7000 > /dev/null 2>&1 < /dev/null &)",
+                               lab.OVER.format(f"/root/shared-{name}")))
+    lab.vm.run("echo '^top .*pid,comm' > /run/docker-fails")
+    one, two, code = lab.kept("one"), lab.kept("two"), lab.usercode("one")
+    out = lab.admin("add", rc=1, answers=[("  > ", code), START, REPLACE])
+    verify("the key is changed, but nobody can see which connections are open: they are, that is said, and no access code is given", not lab.old_way("one")
+           and lab.open_ways("one") == lab.ALL_WAYS and "没有确认 one 换金钥以前登录的连接都断开了" in out and "TPGPU1-ACCESS" not in out)
+    lab.vm.run("rm /run/docker-fails")
+
+    def come(name):
+        """With the new key, one and three seconds after the list of keys was written. When they were seen to begin is returned."""
+        n = ("one", "two").index(name) + 1
+        lab.gpu.run(f"umask 077; cat > /root/{name}-new", input=lab.claude.run(f"cat /home/{name}/.ssh/tp_gpu_ed25519"))
+        ask = lab.switch(name, "exec sleep 7000", "-o ControlPath=none").replace(f"/root/{name}-old", f"/root/{name}-new")
+        lab.vm.run(f"touch /srv/tp-gpu/user{n}/keys/authorized_keys")
+        lab.gpu.run(f"systemctl stop {name}-1 {name}-3 2>/dev/null; systemctl reset-failed {name}-1 {name}-3 2>/dev/null; for s in 1 3; do "
+                    f"systemd-run -q --unit={name}-$s /bin/sh -c {shlex.quote('sleep $0; exec ' + ask)} $s; done; sleep 12")
+        return lab.vm.run("python3 -c " + shlex.quote(
+            f"import os, time; t = os.stat('/srv/tp-gpu/user{n}/keys/authorized_keys').st_mtime; b = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)\n"
+            f"for p in os.popen('docker top tp-gpu-user{n} -eo pid').read().split()[1:]:\n"
+            "    s = open(f'/proc/{p}/stat').read(); at = b + int(s.rpartition(')')[2].split()[19]) / os.sysconf('SC_CLK_TCK') - t\n"
+            "    if at > 0 and s.split('(')[1].startswith('sshd)'): print(f'{at:.1f}')")).split()
+
+    def there(name):
+        return lab.gpu.run(f"systemctl is-active {name}-1 {name}-3", rc=None).split() == ["active"] * 2
+    began = come("one")
+    verify(f"the colleague logs in with the new key, just after the change ({', '.join(began)} seconds)", there("one"))
+    out = lab.admin("add", answers=[("  > ", code), START])
+    lab.use("one", out)
+    verify(f"the same code once more: what was open with the old key ends, also the shared connection; who came with the new one stays ({lab.took:.0f} s)",
+           lab.open_ways("one") == [] and there("one") and not lab.old_way("one") and "换金钥以前登录的连接都断开了" in out)
+    program = "pgrep -fx '/workspace/sshd-monitor 7000' | wc -l"
+    verify("   the container, its files, the background job and a program called sshd-monitor are as they were; the other colleague was not interrupted",
+           lab.kept("one") == one and lab.job("one") and lab.vm.run(program).strip() == "2" and lab.open_ways("two") == lab.ALL_WAYS and lab.kept("two") == two)
+    lab.stay("one")
+    for _ in range(2):
+        out = lab.admin("add", answers=[("  > ", code), START])
+        verify("the same code again: only the access code is given, nobody is cut off",
+               "断开" not in out and there("one") and lab.stays("one") and lab.kept("one") == one)
+
+    # the list of her keys is gone; the jump cannot read with which key she is logged in there
+    path = "/srv/tp-gpu/user1/keys/authorized_keys"
+    good = lab.vm.run(f"cat {path}; rm {path}")
+    out = lab.admin("add", rc=1, answers=[("  > ", code), START, (r"看不出是哪一把金钥的 \d+ 条，也一起断开？(?s:.*)\[y/N\]：", "n")])
+    verify("the list of keys in the VM is gone, and the same code comes again: the list is written again, whoever is logged in is asked about and stays",
+           lab.vm.run(f"cat {path}") == good and "TPGPU1-ACCESS" in out and "authorized_keys 不见了或被改过" in out and "用别的金钥" not in out
+           and there("one") and lab.stays("one") and lab.works("one") and lab.kept("one") == one)
+    lab.jump.run("mv /usr/bin/journalctl /root/journalctl; ln -s /bin/false /usr/bin/journalctl")
+    out, gone = lab.admin("check", rc=1), lab.admin("remove", "nobody", rc=1, answers=[(r"名称没有打错？选 y，.*\[y/N\]：", "y")])
+    lab.jump.run("rm /usr/bin/journalctl; mv /root/journalctl /usr/bin/journalctl")
+    said = r"\n +│ journalctl -b -o json .*（结束码 1，没有说明原因，状态未知）"
+    verify("the jump cannot read its journal: check says so, and nobody is called removed", re.search(
+        r"！ *跳板机 +要处理的\n(?: +.*\n)*? +脚本有命令没有执行成功，它们要看的状态未知.*：" + said, out)
+        and re.search("跳板机没有确认 nobody 完全撤销了.*：" + said, gone) and "查过了" not in gone)
+    verify("   it answers again: nobody of that name", "本来就没有 nobody" in lab.admin("remove", "nobody", answers=[(r"名称没有打错？选 y，.*\[y/N\]：", "y")]))
+
+    # by hand, with the packs' own menus
+    lab.claude.run("id two >/dev/null 2>&1 || useradd -m -s /bin/bash two")
+    code = lab.usercode("two")
+    lab.role(lab.vm, KITS["vm"], "1", lab.code(lab.role(lab.jump, KITS["jump"], "1", code, ""), "APPLY"), "y", "")
+    began = come("two")
+    verify(f"another key is changed by hand; the old connections stay open, new ones are made ({', '.join(began)} seconds after it)", not lab.old_way("two")
+           and lab.open_ways("two") == lab.ALL_WAYS and there("two"))
+    out = lab.admin("add", answers=[("  > ", code), START])
+    lab.use("two", out)
+    verify("the tool takes over: the old ones end, the new ones stay; container, files and job are as they were; the first colleague was not interrupted",
+           "条开着的连接，是用别的金钥登录的" in out and lab.open_ways("two") == [] and there("two") and lab.kept("two") == two and lab.job("two")
+           and lab.vm.run(program).strip() == "2" and there("one") and lab.stays("one") and lab.works("two"))
+    out = lab.admin("check", rc=1)
+    verify("check is content with all of it", out.count("没有警告") == 3 and "还没有开通" not in out)
+
+    # the jump has put away its old journal: nothing tells any more with which key those came who logged in before the list of keys was last changed
+    lab.claude.run("systemd-run -q --unit=idle-one --uid=one --setenv=HOME=/home/one /usr/bin/ssh -F /home/one/.ssh/tp-gpu.conf -o BatchMode=yes "
+                   "-o ControlPath=none -N tp-hop1; sleep 4; systemctl is-active idle-one")
+    lab.jump.run("f=/etc/ssh/tp-relay/authorized_keys; chmod --reference=$f $f; journalctl --rotate --vacuum-time=1s 2>&1")
+    came, who = r"\n +│ 从 [\d.]+:\d+ 连来的登录（PID \d+）", (r"名称没有打错？选 y，.*\[y/N\]：", "y")
+    out, gone = lab.admin("check", rc=1), lab.admin("remove", "nobody", rc=1, answers=[who])
+    print(out, gone)
+    verify("there is no record any more of the logins on the jump: check says that nobody can tell their keys, and whose entry each of them uses", re.search(
+        r"！ *跳板机 +要处理的\n(?: +.*\n)*? +有开着的用户登录，不知道是用哪一把金钥登录的，状态未知.*：" + came, out)
+        and len(re.findall(came + "，连着 one 的入口\n", out)) >= 1 and len(re.findall(came + "\n", out)) == 1)
+    verify("   nobody is called removed: they may be from the time before the entries were given to those two", re.search(
+        "跳板机没有确认 nobody 完全撤销了.*可能是他的.*：" + came, gone) and sorted(re.findall(came + ".*", gone)) == sorted(re.findall(came + ".*", out))
+        and "查过了" not in gone and lab.stays("one"))
+    lab.claude.run("systemctl stop stay-one idle-one; pkill -x -u one ssh; pkill -x -u two ssh; sleep 2", rc=None)
+    lab.stay("one")
+    time.sleep(5)
+    out = lab.admin("check", rc=1)
+    verify("   they have connected again, with the keys that are on the list now: nothing is unknown", lab.stays("one") and lab.works("two")
+           and out.count("没有警告") == 3)
+    nothing_leaked(lab)
+
+
 def main():
     global TOOL, LAB
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -866,12 +1128,14 @@ def main():
     p.add_argument("--jammy", type=Path, required=True)
     p.add_argument("--old", type=Path, required=True)
     p.add_argument("--swap", action="store_true")
+    p.add_argument("--engine", action="store_true")
     p.add_argument("--qemu", type=Path)
     p.add_argument("--work", type=Path)
     p.add_argument("--port", type=int, default=22700)
+    p.add_argument("--memory", type=int, default=1024)
     p.add_argument("scenario", nargs="*")
     args = p.parse_intermixed_args()
-    TOOL, names = args.tool.resolve(), args.scenario or list(SCENARIOS)
+    TOOL, names, Machine.memory = args.tool.resolve(), args.scenario or list(SCENARIOS), args.memory
     if set(names) - set(SCENARIOS):
         p.error(f"scenarios: {' '.join(SCENARIOS)}")
     os.environ.pop("CLAUDECODE", None)
@@ -883,7 +1147,7 @@ def main():
     images = {"jump": old if args.swap else new, "claude": new if args.swap else old, "gpu": old, "vm": new}
     work = (args.work or Path(tempfile.mkdtemp(prefix="tp-mac-vm-"))).resolve()
     work.mkdir(exist_ok=True)
-    LAB = Lab(work, args.port, images, args.old.resolve())
+    LAB = Lab(work, args.port, images, args.old.resolve(), args.engine)
     try:
         began = time.time()
         if not (work / "ready").exists():

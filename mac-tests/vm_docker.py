@@ -1,13 +1,16 @@
 #!/usr/bin/python3
 """A stand-in for docker in the test VM of vm_admin.py: only what the pack's VM role calls.
-A container is the pack's own entrypoint.sh and sshd_config, run as the colleague's UID in a sandbox of systemd."""
+A container is the pack's own entrypoint.sh and sshd_config, run as the colleague's UID in a sandbox of systemd.
+With a real Docker in the VM (--engine) it only makes the trouble that a test wants, and leaves everything else to the real one."""
 import json
 import os
 import re
+import signal
 import subprocess as sp
 import sys
+import time
 
-BUILD, args = "/srv/tp-gpu/build", sys.argv[1:]
+BUILD, REAL, args = "/srv/tp-gpu/build", "/usr/libexec/docker-real", sys.argv[1:]
 
 
 def out(*cmd):
@@ -62,7 +65,32 @@ def ps(a):
             print(form.replace("{{.Names}}", f"tp-gpu-user{n}").replace("{{.Status}}", "Up 2 minutes").replace("\\t", "\t"))
 
 
+def logs(n):
+    """What the container has written to its stderr, as docker logs --timestamps shows it."""
+    for x in out("journalctl", "-b", "-o", "json", "--no-pager", "-u", f"container{n}").splitlines():
+        e = json.loads(x)
+        if e.get("_TRANSPORT") == "stdout":             # not what systemd says about it
+            at, line = int(e["__REALTIME_TIMESTAMP"]), e["MESSAGE"]
+            print(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at // 10**6)) + f".{at % 10**6:06}000Z",
+                  line if isinstance(line, str) else bytes(line).decode(errors="replace"), file=sys.stderr)
+
+
+def trouble():
+    """What a test wants: /run/docker-fails holds a regex, such a command fails; /run/docker-kills: the check that calls this is killed, once."""
+    if os.path.exists("/run/docker-fails"):
+        with open("/run/docker-fails") as f:
+            if re.search(f.read().strip(), " ".join(args)):
+                sys.exit("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+    with open(f"/proc/{os.getppid()}/cmdline") as f, open("/proc/self/cgroup") as g:
+        if os.path.exists("/run/docker-kills") and "check-containers.py" in f.read() and "/session-" in g.read():
+            os.unlink("/run/docker-kills")
+            os.kill(os.getppid(), signal.SIGKILL)
+
+
 def main():
+    trouble()
+    if os.path.exists(REAL):
+        os.execv(REAL, ["docker", *args])
     if args[:1] == ["compose"]:
         what, svcs = args[1], [x for x in args[2:] if x.startswith("tp-gpu-user")]
         if what == "up":
@@ -88,6 +116,9 @@ def main():
         assert args[2:] == ["/usr/sbin/sshd", "-T", "-f", "/etc/tp-gpu/sshd_config"], args
         os.execv("/usr/sbin/sshd", ["/usr/sbin/sshd", "-T", "-f", f"/run/container{n}/sshd_config",
                                     "-o", f"HostKey=/srv/tp-gpu/user{n}/state/ssh_host_ed25519_key"])
+    elif args[:1] == ["logs"]:
+        assert args[1:2] == ["--timestamps"] and len(args) == 3, args
+        logs(int(args[2].removeprefix("tp-gpu-user")))
     elif args[:1] == ["top"]:
         n = int(args[1].removeprefix("tp-gpu-user"))
         with open(f"/sys/fs/cgroup/system.slice/container{n}.service/cgroup.procs") as f:
