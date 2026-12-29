@@ -571,6 +571,11 @@ def scenario_first(lab):
     out = lab.distribute("jump", "gpu", "claude", check=True), lab.distribute("jump", "gpu", "claude")
     verify("distribute.py, the other tool, finds its own version on all three", out[0].count("已有同版文件并已核验") == 3
            and out[1].count("已有相同版本，已校验并跳过") == 3, out)
+    for v in (lab.jump, lab.claude, lab.gpu):               # what the real sudo has put on record, of the account with a password
+        told = [x for x in v.run("journalctl --no-pager -o cat -t sudo | grep -a 'ops : '", rc=None).splitlines() if "COMMAND=" in x or "continued" in x]
+        verify(f"the {v.name}: sudo was given {len(told)} commands, all of them short, and none has a program of the tool in it", told
+               and any("python3 -I -B -c" in x for x in told) and max(map(len, told)) < 1200
+               and not any("def differs" in x for x in told) and all(x.endswith("-side.py") for x in told if "continued" in x))      # a line of sudo has 900
     came = set(re.findall(r"Accepted publickey for ops from (\S+)", lab.claude.run("journalctl --no-pager -o cat -t sshd")))
     verify("the Claude server has seen the administrator come from the jump only", came == {JUMP}, came)
     nothing_leaked(lab)

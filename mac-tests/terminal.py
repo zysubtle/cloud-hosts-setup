@@ -20,12 +20,13 @@ ASKED = re.compile("(?m)^  (" + "|".join(WHO) + r")上 \S+ 的 sudo 密码（输
 WITHDRAWN = {"c5b95ab": ("TP_ADMIN_FIRST", "e5a676ebbc06d89d7688b7ddb191a7b66e3b92fae8b03eef2b0c61f1bd45b64e"),
              "bdc59db": ("TP_ADMIN_SECOND", "142b423b6c3fb55adbef350d6ebee82242240f24600dc21856dce0eb2206fcaf"),
              "39385ba": ("TP_ADMIN_THIRD", "e51e0d798451d561c5acfab31590c06c7d916c90e8d243efdbb76424c06eb76d"),
-             "10a6a9e": ("TP_ADMIN_FOURTH", "b2dd0b35586b413f87020e70b3e2097fd7fba928cab37c5e1cfab70ea69c13a4")}
+             "10a6a9e": ("TP_ADMIN_FOURTH", "b2dd0b35586b413f87020e70b3e2097fd7fba928cab37c5e1cfab70ea69c13a4"),
+             "689e9fe": ("TP_ADMIN_FIFTH", "71e2a1916b5e4579112a0f9d9d341f42cb50110e606680b91bb9743eb095cffc")}
 
 
 def first_version(folder, repository, commit="c5b95ab"):
     """The first version of the tool, commit c5b95ab, as it was released: unpacked there. From the repository, or the file in TP_ADMIN_FIRST.
-    Those that came after it, bdc59db, 39385ba and 10a6a9e, likewise."""
+    Those that came after it, bdc59db, 39385ba, 10a6a9e and 689e9fe, likewise."""
     given, digest = WITHDRAWN[commit]
     blob = (Path(os.environ[given]).read_bytes() if os.environ.get(given) else sp.run(
         ["git", "-C", str(repository), "show", f"{commit}:releases/tp-gpu-r2.4.0-mac.zip"], capture_output=True, check=True).stdout)

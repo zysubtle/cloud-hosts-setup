@@ -539,4 +539,4 @@ Host gpu-admin
 
 ## 测试状态
 
-**还没有在 macOS 和真正的服务器上用过。** 第一次使用时，先执行 `selftest` 和 `setup --check-only`，再安装；第一位用户做完验收，再加其他人。做过的测试见 `INSTALL-REVIEW.md`。
+**还没有在真正的服务器上安装过。** 上一份（`689e9fe`）在 Mac 上执行过 `selftest` 和只读预检，跳板机的预检因为 SSH 命令的长度没有通过；这一版已经修正，还要在 Mac 上再确认。上一份填好的 `~/.tp-admin` 可以直接用，不用重新填写。第一次使用时，先执行 `selftest` 和 `setup --check-only`，再安装；第一位用户做完验收，再加其他人。做过的测试见 `INSTALL-REVIEW.md`。

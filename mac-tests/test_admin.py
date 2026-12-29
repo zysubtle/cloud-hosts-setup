@@ -5,9 +5,9 @@
 
 Without a scenario all of them run, one after the other. Each has a simulated site of its own (simulated.py): the tool is
 the unmodified file, on a terminal, over real SSH. TP_ADMIN_PYTHON chooses the Python that plays the Mac's.
-The scenarios "upgrade", "second", "third" and "fourth" take the first four packages of the tool from the history of this
-repository (commits c5b95ab, bdc59db, 39385ba and 10a6a9e). Without the history, TP_ADMIN_FIRST, TP_ADMIN_SECOND,
-TP_ADMIN_THIRD and TP_ADMIN_FOURTH say where these ZIPs are.
+The scenarios "upgrade", "second", "third", "fourth", "fifth" and "long" take the first five packages of the tool from the history
+of this repository (commits c5b95ab, bdc59db, 39385ba, 10a6a9e and 689e9fe). Without the history, TP_ADMIN_FIRST, TP_ADMIN_SECOND,
+TP_ADMIN_THIRD, TP_ADMIN_FOURTH and TP_ADMIN_FIFTH say where these ZIPs are.
 Run only as an unprivileged Linux account that may be thrown away. Nothing outside the test folder is changed."""
 import ast
 import base64
@@ -5161,6 +5161,11 @@ def scenario_fourth():
     taken_over("10a6a9e")
 
 
+def scenario_fifth():
+    """The same with the fifth version (689e9fe), whose programs were in the SSH commands. Its settings on the Mac are used as they are."""
+    taken_over("689e9fe")
+
+
 def left_open(s, two, new, old):
     """39385ba: the record of the logins is rotated away between its two looks, and one of the two old connections stays open."""
     code = by_hand(s, "two", 2)
@@ -5322,6 +5327,221 @@ def scenario_ranges():
         verify("settings of an earlier version with such ranges: the installation goes through, and nobody is asked for them again", "装好了" in out
                and s.state("jump")["claude"] == f"{OUT}/32" and s.state("jump")["direct"]["from"] == f"{G}/32" and "由你决定" not in out.split("6/11")[1]
                and s.admin("check").count("没有警告") == 4)
+
+
+NARROW = """#!/usr/bin/python3 -I
+# ssh as on a Mac where a request over a shared connection fails when it is of certain lengths (MOST: or longer than that)
+import os, sys
+said = sys.argv[-1].encode()
+if "-oControlMaster=no" in sys.argv and "-W" not in sys.argv and ({low} <= len(said) <= {high} or len(said) > {most}):
+    print("mux_client_request_session: send fds failed", file=sys.stderr)
+    sys.exit(255)
+os.execv("/usr/bin/ssh", ["/usr/bin/ssh", *sys.argv[1:]])
+"""
+
+
+def narrow(s, tool, low=0, high=0, most=1 << 30):
+    """A copy of this tool that uses such an ssh."""
+    folder = s.w / f"narrow{len(list(s.w.glob('narrow*')))}"
+    folder.mkdir()
+    (folder / "ssh").write_text(NARROW.format(low=low, high=high, most=most))
+    (folder / "ssh").chmod(0o755)
+    (folder / "ssh-keygen").symlink_to("/usr/bin/ssh-keygen")
+    for p in Path(TOOL).glob("*.zip"):
+        (folder / p.name).symlink_to(p)
+    text = tool.replace('SSH = "/usr/bin/ssh" ', f'SSH = "{folder}/ssh" ')
+    assert text != tool
+    (folder / "tp-admin.py").write_text(text)
+    return folder
+
+
+def scenario_long():
+    """No long SSH commands: a Mac where some lengths fail, as it was with 689e9fe; and how a program gets to a server instead."""
+    tool = sim.load("tp_admin", Path(TOOL) / "tp-admin.py")
+    new = (Path(TOOL) / "tp-admin.py").read_text()
+    Halt, Lost = tool.Halt, tool.Lost
+
+    with tempfile.TemporaryDirectory(prefix="tp-mac-") as d:
+        d = Path(d)
+
+        class Line(tool.Local):
+            """No SSH: the command runs here. through: what its input goes through on the way; sudo: as for an account with a password, or without."""
+            def __init__(self, through="", sudo=None):
+                super().__init__("jump", "local", d / "local")
+                self.through, self.home = through, str(d)
+                self.uid = 0 if sudo is None else 1000
+                (d / "jump.password").write_text(sudo or "")
+                self.password = sudo or None
+
+            def ssh(self, *more):
+                return ["/bin/sh", "-c", f'PATH="{d}/bin:$PATH" SIM_ROLE=jump SIM_PLACE="{d}"; export PATH SIM_ROLE SIM_PLACE; {self.through} eval "$1"']
+        (d / "bin").mkdir()
+        (d / "bin/sudo").write_text(sim.SUDO)
+        (d / "bin/sudo").chmod(0o755)
+        echo = tool.TELL + ("import hashlib\nsee = lambda x: [len(x), hashlib.sha256(x.encode('utf-8', 'surrogatepass')).hexdigest()]\n"
+                            "tell(ready=1)\ntell(args=[see(x) for x in sys.argv[2:]], code=see(more), line=json.loads(sys.stdin.readline())['x'], rest=os.read(0, 1).decode())\n")
+
+        def see(x):
+            return [len(x), hashlib.sha256(x.encode("utf-8", "surrogatepass")).hexdigest()]
+        pack = tool.packs()["gpu"]
+        lists = [json.dumps(pack[2]), json.dumps(pack[3]), json.dumps({f"文件 '{i}' \"$x\" `y`": "f" * 64 for i in range(3000)}, ensure_ascii=False),
+                 "a\nb\\ \x01'\"", "", "\udce4"]
+        for how, sudo in (("as root", None), ("sudo without a password", ""), ("sudo with a password", "jump-Secret 1'\"$密")):
+            for size in (8 << 10, 16 << 10, 32 << 10, 300 << 10):
+                server, more = Line(sudo=sudo), "程" + "p" * size
+                remote = server.start(f"more = {more!r}\n" + echo, *lists)
+                assert remote.read(20)[1] == {"ready": 1}
+                sent = remote.sent
+                remote.send(x="answer")
+                remote.p.stdin.close()
+                got = remote.read(20)[1]
+                verify(f"{how}: a program of {size >> 10} KB and arguments of {sum(map(len, lists)) >> 10} KB arrive as they are, nothing else mixed in; the "
+                       f"command has {len(remote.p.args[-1].encode())} bytes", got == {"args": [see(x) for x in lists], "code": see(more), "line": "answer",
+                       "rest": ""} and sent == bool(sudo) and len(remote.p.args[-1].encode()) < 1024 and remote.read(20)[1] is None)
+        verify("nothing of the program or its arguments is in the command", "see = lambda" not in remote.p.args[-1] and "ffff" not in remote.p.args[-1]
+               and "Secret" not in remote.p.args[-1])
+
+        ran, mark = d / "ran", "x" * 200000
+        program = f"open({str(ran)!r}, 'w').close()\n" + echo + f"more = {mark!r}\n"
+
+        def fails(through, kind=Halt, sudo=None, **more):
+            server = Line(through, sudo)
+            try:
+                server.call(program, "a", most=20, **more)
+            except kind as e:
+                return "" if ran.exists() else f"{e} {e.said}"
+            return ""
+        cut = f"{sys.executable} -c 'import os, sys; n = int(sys.argv[1])\nwhile n > 0 and (x := os.read(0, n)): n -= len(x); os.write(1, x)' "
+        for n in (0, 1, 512, 8192, 40000):
+            verify(f"the input ends after {n} bytes: nothing is executed", "没有收完整，没有执行" in fails(f"{cut} {n} |"))
+        other = f"{sys.executable} -c 'import os, signal, sys\nsignal.alarm(3)\nwhile x := os.read(0, 65536): os.write(1, x.replace(*map(str.encode, sys.argv[1:3])))' "
+        for a, b in (("x", "y"), ("w", "a"), ("{", "[")):
+            verify(f"the input is altered on the way ({a} is {b}): nothing is executed", "核对不符，没有执行" in fails(f"{other} '{a}' '{b}' |"))
+        verify("   the same with sudo", "核对不符，没有执行" in fails(f"{other} x y |", sudo="secret") and "没有收完整" in fails(f"{cut} 5000 |", sudo="secret"))
+        wrong = Line(sudo="secret")
+        (d / "jump.password").write_text("another")          # it was changed there
+        try:
+            wrong.call(program, "a")
+            said = ""
+        except Halt as e:
+            said = str(e)
+        verify("a wrong password: said after one try, and the program is not sent", "sudo 密码不对" in said and not ran.exists() and wrong.password is None
+               and (d / "sudo.log").read_text().count("\n") >= 1)
+        for what, first_ in (("another event", '{"ready": 1}'), ("a result", '{"uid": 0}'), ("no JSON", "{"), ("a list", "[1]")):
+            fake = f"""python3() {{ : > {d}/got; printf '\\036%s%s\\n' "$5" '{first_}'; cat > {d}/got; }};"""
+            verify(f"{what} comes before the program was asked for: cut off, nothing is sent", "看不懂" in fails(fake) and (d / "got").read_bytes() == b"")
+        tool.SILENT = 5
+        verify("a server that asks for the program and then does not take it", "没有收完要执行的程序" in fails(
+            """python3() { printf '\\036%s{"load": 1}\\n' "$5"; exec sleep 100; };""", Lost))
+        tool.SILENT = 300
+        began = time.time()
+        p = sp.Popen(["/usr/bin/python3", "-I", "-B", "-c", tool.LOADER.replace("alarm(300)", "alarm(1)"), "n", "5000", "0" * 64], stdin=sp.PIPE, stdout=sp.PIPE)
+        p.stdin.write(b"x" * 100)
+        p.stdin.flush()
+        verify("a server that waits for a Mac that has gone ends by itself", p.wait(20) == -signal.SIGALRM and time.time() - began < 15)
+        p.stdin.close()
+        p.stdout.close()
+
+        # the real programs that take something from their input afterwards
+        blob, _, files, _ = tool.packs()["jump"]
+        for how, sudo in (("without", ""), ("with", "jump-Secret-1")):
+            home = d / f"home-{how}"
+            home.mkdir()
+            args = (home, "tp-r2.3.6", "tp-jump.zip", tool.PACKS["jump"])
+            one, two = (Line(sudo=sudo).call(tool.PUT, *args, send={"zip": base64.b64encode(blob).decode()}, most=60) for _ in range(2))
+            verify(f"PUT, sudo {how} a password: the pack is taken, and is the same afterwards", one == {"done": "new", "old": ""} and two == {"done": "same"}
+                   and all(hashlib.sha256((home / "tp-r2.3.6" / n).read_bytes()).hexdigest() == x for n, x in files.items()))
+            bad = Line(sudo=sudo).call(tool.PUT, d / "none", *args[1:], send={"zip": base64.b64encode(blob[:-1]).decode()}, most=60)
+            verify("   a pack that is not whole is not taken, as before", "不完整" in bad.get("error", "") and not (d / "none").exists())
+            text = ("import sys\ndef yes(title):\n    return input(title)\ndef main():\n"
+                    "    got = [yes(f'{i}？') for i in range(300)]\n    print('all', got == [f'回答 {i}' * (i % 7 * 200 + 1) for i in range(300)])\nmain()\n")
+            kit = home / "kit/tp-gpu-kit"
+            kit.mkdir(parents=True)
+            (kit / "claude-side.py").write_text(text)
+            script = str(kit / "claude-side.py")
+            remote = Line(sudo=sudo).start(tool.BRIDGE, json.dumps({"tp-gpu-kit/claude-side.py": hashlib.sha256(text.encode()).hexdigest()}), "{}", "0",
+                                           script, "jump", shown=[script])
+            asked, shown = 0, ""
+            while True:
+                said, event = remote.read(20)
+                shown += said
+                if event is None or event == "idle" or "end" in event:
+                    break
+                if "q" in event:
+                    remote.send(a=f"回答 {asked}" * (asked % 7 * 200 + 1))
+                    asked += 1
+            verify(f"BRIDGE, sudo {how} a password: 300 questions, every answer arrives at its own", asked == 300 and "all True" in shown and event["end"] == 0)
+            verify("   whoever looks on the server for a running script finds it: who runs it, and which", remote.p.args[-1].count(script) == 1
+                   and tool.BRIDGE.split("\n")[0] in remote.p.args[-1])
+            remote.cut()
+
+    with site() as s:
+        before = trees(s)
+        s.tool = console.first_version(s.w / "689e9fe", sim.KIT.resolve().parent, "689e9fe")
+        old = (s.tool / "tp-admin.py").read_text()
+        s.admin("setup", "--check-only")
+        sizes = {}
+        for role, command, *_ in s.commands():
+            sizes.setdefault(role, []).append(len(command.encode()))
+        bad = max(sizes["jump"])                                            # the PROBE; "low" to "high" as wide as on macOS
+        others = [n for r in ("claude", "gpu", "vm") for n in sizes[r]]
+        low, high = bad - 20, bad + 20
+        assert not any(low <= n <= high for n in others) and max(others) > high, (bad, sorted(others))
+        s.tool = narrow(s, old, low, high)
+        out = s.admin("setup", "--check-only", rc=1)
+        verify(f"689e9fe on a Mac where commands of about {bad} bytes fail: only the check of the jump does, though others are longer ({max(others)})",
+               "跳板机的连接断了" in out and all(f"✓ {x}" in out for x in ("Claude 服务器", "GPU 服务器", "VM")))
+        run = [sim.PYTHON, "-I", s.tool / "tp-admin.py", "selftest"]
+        env = {**os.environ, "HOME": str(s.mac), "LANG": "C.UTF-8"}
+        code, out = terminal(run, env)
+        verify("   and its selftest says nothing of it: none of its commands has such a length", code == 0 and "自检通过" in out)
+        s.tool = narrow(s, new, low, high)
+        verify("this version there: all four pass, nothing is changed", "预检通过，没有改任何东西" in s.admin("setup", "--check-only")
+               and difference(before, trees(s)) == {} and not s.ran)
+        s.tool = narrow(s, new, most=2048)
+        code, out = terminal([sim.PYTHON, "-I", s.tool / "tp-admin.py", "selftest"], env)
+        verify("selftest where every command over 2048 bytes fails", code == 0 and "✓ 长的程序和参数" in out)
+        text = new.replace('"-c", title + LOADER,', '"-c", title + LOADER + "#" * 4000,')
+        assert text != new
+        code, out = terminal([sim.PYTHON, "-I", narrow(s, text) / "tp-admin.py", "selftest"], env)
+        verify("   it notices when the commands get long again, on any system", code == 1 and "SSH 命令太长" in out)
+        (s.w / "commands").unlink()
+
+        def halfway(where, act):
+            """The tool, but this happens when a part of the program for the jump with this text in it has been sent."""
+            line = "                        self.write(body)\n"
+            assert new.count(line) == 1
+            return narrow(s, new.replace(line, f"""                        self.write(body[:3000])
+                        if self.server.key == "jump" and b"{where}" in body:
+                            {act}
+                        self.write(body[3000:])
+"""))
+        for what, where, args in (("the check", "os-release", ("setup", "--check-only")), ("the pack", ".tp-delivery-", ("setup",))):
+            more = {"answers": [START]} if len(args) == 1 else {}
+            s.tool = halfway(where, "self.server.close()")
+            out = s.admin(*args, rc=1, **more)
+            verify(f"the line breaks while the program for {what} is on its way: said, and it was not executed", "跳板机的连接断了" in out
+                   and difference(before, trees(s)) == {} and not s.ran)
+            s.tool = halfway(where, "raise KeyboardInterrupt")
+            out = s.admin(*args, rc=130, **more)
+            verify("   the same with Ctrl-C", "已经停下" in out and difference(before, trees(s)) == {} and not s.ran and not s.masters())
+
+        s.tool = narrow(s, new, most=2048)
+        out = s.admin("setup", answers=[START, CHANGES])
+        verify("the whole installation where every command over 2048 bytes fails", "装好了" in out)
+        verify("   the programs on the servers are only asked for by their short commands, nothing is left on the disks", not [
+            p for r in ("jump", "claude", "gpu", "vm") for p in (s.w / f"admin-{r}").rglob("*") if p.is_file() and "tp-gpu-kit" not in p.parts
+            and p.name not in ("tp-jump.zip", "tp-claude.zip", "tp-gpu.zip")])
+        verify("   check", s.admin("check").count("没有警告") == 4)
+        out = s.admin("add", answers=[("  > ", usercode(s, "three")), START])
+        use(s, "three", out)
+        verify("   add", s.works("three"))
+        s.admin("remove", "three", answers=[(r"移除 three？\[y/N\]：", "y"), (put(r"也刪除.*\[y/N\]："), "n")])
+        verify("   remove", not s.works("three"))
+        sent = s.commands()
+        verify(f"   {len(sent)} commands, the longest has {max(len(c.encode()) - 6 for _, c, *_ in sent)} bytes, for programs of up to {max(x[3] for x in sent)}",
+               all(c.startswith("short ") for _, c, *_ in sent) and {r for r, *_ in sent} == {"jump", "claude", "gpu", "vm"})
+        verify("   no password and no code in them", not any(x in c for _, c, *_ in sent for x in (*sim.PASSWORDS.values(), "TPGPU1-")) and secrets_kept(s))
 
 
 SCENARIOS = {k[9:]: v for k, v in list(globals().items()) if k.startswith("scenario_")}

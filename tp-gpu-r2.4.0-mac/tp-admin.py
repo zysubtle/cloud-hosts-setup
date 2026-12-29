@@ -356,8 +356,30 @@ def read_code(want):
 
 
 # ---- 送到服务器上执行的程序 ----
-# 都用 python3 -I -B -c 执行，不在服务器上留下文件。双方一行一行地传 JSON；服务器送来的事件前面有这次才产生的记号，
+# 都由下面的 LOADER 收下、核对、在内存里执行，不在服务器上留下文件。双方一行一行地传 JSON；服务器送来的事件前面有这次才产生的记号，
 # 不会和其他文字混在一起。环境变量 TP_SETUP_TEST 只给自动测试用（和角色包里的脚本相同），以 root 执行时不看。
+# SSH 命令里只有这一小段（python3 -I -B -c），程序和它的参数由标准输入送来：整个程序放在命令里的话，在 macOS 上经共用的连接执行，
+# 有的长度会失败（跳板机的预检 8092 字节，ssh 马上以 255 结束；更长的反而可以）。
+# 它起动时 sudo 已经问完密码，才说可以送了；只读讲好的那么多字节，一个都不多读，后面的留给程序自己。少了、SHA-256 不对，就不执行。
+# 五分钟还没有收完（Mac 睡眠了、断线了）就自己结束。
+LOADER = r'''
+import hashlib, json, os, signal, sys
+nonce, size, digest = sys.argv[1:4]
+print("\x1e" + nonce + json.dumps({"load": 1}), flush=True)
+signal.alarm(300)
+data = b""
+while len(data) < int(size):
+    part = os.read(0, int(size) - len(data))
+    if not part:
+        sys.exit("程序没有收完整，没有执行")
+    data += part
+signal.alarm(0)
+if hashlib.sha256(data).hexdigest() != digest:
+    sys.exit("收到的程序核对不符，没有执行")
+data = json.loads(data)
+sys.argv = ["-c", nonce, *data["args"]]
+exec(compile(data["program"], "<string>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__})
+'''
 TELL = r'''
 import json, os, subprocess, sys
 def tell(**event):
@@ -483,7 +505,7 @@ def hollow(role, record):
 exec(HOLDS)
 
 # 用 sudo 只读查看：系统、磁盘、机器标识（加盐）、设定脚本的进度、不应该变的东西。不改任何东西。
-# 中间接着这一台自己要看的（LOOK）：sudo 会把整段程序记进那台的日志，所以只送和它有关的，别台的事不写给它看
+# 中间接着这一台自己要看的（LOOK）：只送和它有关的，别台的事不送给它
 PROBE = TELL + SAME + LOAD + r'''
 import glob, shutil
 role, home, folder, salt, want, runs, beside, whole = sys.argv[2:10]
@@ -846,7 +868,7 @@ except OSError as e:
 # 脚本接着执行的检查程序和防火墙脚本，有的在角色包里，有的装在那台（places，见 PLACES）：每一次都先和核对过的比对，不同就不执行；
 # 脚本启动、停止的服务要执行它们的，也一样。那台的定时器每分钟自己执行的，不经过这里。
 # 上半部只转送画面：SSH 断了它照样读完，所以做到一半的步骤不会被中断；下一个提问读不到答案，脚本就自己保存进度停下。
-# 第一行是给人看的：在服务器上查谁在执行设定脚本时，看到的就是这一行（要够长，后面的程序才不会一起显示出来）。
+# 第一行是给人看的，也留在 SSH 命令里（见 Remote）：在服务器上查谁在执行设定脚本时，看到的就是这一行（要够长，后面的程序才不会一起显示出来）。
 BRIDGE = r'''# tp-gpu setup, run by the administrator with tp-admin.py on a Mac. It answers the questions of the script over SSH.
 import json, os, re, subprocess, sys, time, types
 ''' + SAME + LOAD + HOLDS + r'''
@@ -1154,8 +1176,9 @@ class Server:
             self.password = getpass.getpass(f"  {self.name}上 {self.user} 的 sudo 密码（输入时不显示）：")
         return self.password
 
-    def start(self, program, *args, root=True, most=float("inf")):
-        return Remote(self, program, args, root and self.uid != 0, most)
+    def start(self, program, *args, root=True, most=float("inf"), shown=()):
+        """shown：另外写在命令最后、给人看的，程序收不到。"""
+        return Remote(self, program, args, root and self.uid != 0, most, shown)
 
     def call(self, program, *args, root=True, send=None, most=240):
         """执行一段程序，返回它送来的最后一个事件。最多等 most 秒。"""
@@ -1200,13 +1223,15 @@ UNTIL = float("inf")                    # 检查一台时，不管执行几段�
 class Remote:
     """在一台服务器上执行一段程序。sudo 真的问密码时才把密码送过去；密码只在内存里。"""
 
-    def __init__(self, server, program, args, sudo, most):
+    def __init__(self, server, program, args, sudo, most, shown=()):
         if server.uid is not None:      # 还在登录的时候（open 里面）不用
             server.open()
         nonce = secrets.token_hex(8)
         self.server, self.mark, self.prompt, self.sent = server, b"\x1e" + nonce.encode(), f"[tp-sudo-{nonce}]".encode(), False
+        self.body = json.dumps({"program": program, "args": [str(x) for x in args]}).encode()       # 等 LOADER 说可以送了才送，见 read
+        title = program.partition("\n")[0] if program[:1] == "#" else ""
         words = [*(["sudo", "-k", "-S", "-p", self.prompt.decode()] if sudo else []),
-                 "python3", "-I", "-B", "-c", program, nonce, *map(str, args)]
+                 "python3", "-I", "-B", "-c", title + LOADER, nonce, str(len(self.body)), hashlib.sha256(self.body).hexdigest(), *shown]
         # 自己一组：在终端按 Ctrl-C 时，这条 SSH 不会跟着断
         self.p = subprocess.Popen([*server.over(), server.target, shlex.join(words)], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=ENV)
@@ -1228,6 +1253,15 @@ class Remote:
                 line, self.buf = self.buf[at + len(self.mark):].split(b"\n", 1)
                 try:
                     event = read_json(line)
+                    if self.body:               # 第一个一定是 LOADER 的。这时 sudo 已经问完，程序还没有开始：送的不会和密码、回答混在一起
+                        if event != {"load": 1}:
+                            raise ValueError
+                        body, self.body, self.buf = self.body, b"", text + self.buf
+                        self.write(body)
+                        if self.p.returncode is not None:
+                            raise Lost(f"{self.server.name}一直没有收完要执行的程序，已经断开，没有执行它")
+                        limit = time.monotonic() + wait
+                        continue
                     if isinstance(event, dict):
                         return clean(text.decode("utf-8", "replace")), tidy(event, "q" in event)
                 except (ValueError, RecursionError):
@@ -1362,7 +1396,8 @@ class Talk:
         self.trusted = want["tp-gpu-kit/" + SCRIPTS[server.key]] == KNOWN[server.role]        # 答案表是照着这一版写的
         server.open()                                           # 家目录要登录以后才知道
         remote = server.start(BRIDGE, json.dumps(want), json.dumps(PLACES.get(server.key, {})), self.first,
-                              f"{server.home}/{server.script}", server.key, most=float("inf") if self.may_ask else LONGEST)
+                              f"{server.home}/{server.script}", server.key, most=float("inf") if self.may_ask else LONGEST,
+                              shown=[f"{server.home}/{server.script}"])       # 在那台用 ps 找设定脚本的，照样找得到
         quiet = remote.began                                    # 画面上一次有变化
         with Held() as held:
             while True:
@@ -3688,6 +3723,25 @@ def selftest():
         servers.append(Server("jump", "tp-selftest", tmp / "b", ["-F", str(tmp / "config")], via=servers[0]).open())
         talk(servers[1])
 
+    def long():
+        """各种长度的程序和参数：送过去的一个字节都不差，后面接着送的不混在一起，SSH 命令一直是短的。"""
+        if len(servers) < 2:
+            raise Skip("要先登录得了")
+        program = TELL + "import hashlib\ntell(ready=1)\ntell(got=[hashlib.sha256(x.encode()).hexdigest() for x in (more, sys.argv[2], sys.stdin.readline())])\n"
+        for server in servers:
+            for size in (*range(7800, 8300, 50), 16 << 10, 32 << 10, 200 << 10):
+                texts = ["程" + "p" * size, "参'" + "a" * size, json.dumps({"x": "i" * size}) + "\n"]
+                remote = server.start(f"more = {texts[0]!r}\n" + program, texts[1])
+                assert len(remote.p.args[-1].encode()) < 2048, "SSH 命令太长"
+                event = remote.read(20)[1]
+                if event == {"ready": 1}:
+                    remote.send(x="i" * size)
+                    event = remote.read(20)[1]
+                if event is None:
+                    raise remote.why()
+                remote.cut()
+                assert event == {"got": [hashlib.sha256(x.encode()).hexdigest() for x in texts]}, f"{size} 字节的没有原样送到"
+
     def cut():
         if len(servers) < 2:
             raise Skip("要先登录得了")
@@ -3721,6 +3775,7 @@ def selftest():
         test("自动回答一个脚本的提问", lambda: talk(Local("jump", "local", tmp / "local")))
         test("和这一版不同的脚本不执行", changed)
         test("经 SSH 登录、共用连接、再经它登录下一台", login)
+        test("长的程序和参数，经共用连接原样送到", long)
         test("提问时断线，脚本自己停下", cut)
         test("主机金钥不同时不登录", stranger)
         test("防止闲置睡眠和剪贴板", mac)

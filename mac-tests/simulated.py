@@ -585,9 +585,18 @@ class Site(first.First):
         self.code = t.code
         if rc not in (t.code, None) or t.left:
             raise AssertionError(f"tp-admin.py {args[0]} returned {t.code} instead of {rc}, not asked for: {t.left}")
+        long = [len(c) - 6 for _, c, *_ in self.commands() if c.startswith("short ") and len(c.encode()) - 6 > 2048]
+        if long:
+            raise AssertionError(f"tp-admin.py {args[0]}: SSH commands of {long} bytes")
         if t.code == 0 and calm and re.search("没有执行成|上有程序没有成功", t.text):
             raise AssertionError(f"tp-admin.py {args[0]}: all is well, but something is said to have failed")
         return t.text
+
+    def commands(self):
+        """Every SSH command the machines were told to run: [machine, "short " and the command, first line of the program, its length].
+        Versions of the tool that put the whole program into the command: without "short "."""
+        p = self.w / "commands"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
     def settle(self, seconds=20):
         """Let a role script that lost its connection go on until it ends by itself."""

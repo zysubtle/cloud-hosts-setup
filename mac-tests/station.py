@@ -120,9 +120,16 @@ if sys.argv[1:4] != ["-I", "-B", "-c"]:
         finish("inspect", sys.argv[2:])
     os.execv("/usr/bin/python3", ["python3", *sys.argv[1:]])
 program, sys.argv = sys.argv[4], ["-c", *sys.argv[5:]]
+command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+if '{"load": 1}' in program:                            # it takes the program itself from its input: that part is really executed, up to what it would start
+    got = []
+    exec(program, {"__name__": "__main__", "compile": lambda text, *_: text, "exec": lambda text, scope: got.append(text)})
+    program, command = got[0], "short " + command
+with open(f"{PLACE}/commands", "a") as f:               # what sshd was told to run, on one line
+    f.write(json.dumps([ROLE, command, program.strip().split("\n")[0], len(program)]) + "\n")
 if ROLE == "claude":                                    # what somebody sees who reads the records of this machine
     with open(f"{PLACE}/claude.sent", "a") as f:
-        f.write("\n".join([program, *sys.argv[1:], *(f"{k}={v}" for k, v in os.environ.items() if k.startswith("LC_")), ""]))
+        f.write("\n".join([command, program, *sys.argv[1:], *(f"{k}={v}" for k, v in os.environ.items() if k.startswith("LC_")), ""]))
 json.dumps = dumps
 if said := trick("start").get("stderr"):
     sys.exit(said)
